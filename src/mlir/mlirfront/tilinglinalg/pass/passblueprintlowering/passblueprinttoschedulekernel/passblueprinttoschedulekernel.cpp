@@ -4,6 +4,10 @@
  ******************************************************************************/
 
 #include "passblueprinttoschedulekernel.h"
+// Shared core-tile lowering: under KERNELCONFIGOFFLOAD this pass emits the core's
+// DMA config using the SAME emitter as the host path, so the two descriptions
+// cannot drift. See passblueprintlowering/README.md.
+#include "../helper/flowtransfer_internal.h"
 #include "dfscheblueprintmanager.h"
 #include "dfschedulemanager.h"
 #include "hw/ResourceManager.h"
@@ -95,10 +99,29 @@ class KernelResourceManager {
     // locks are accessed at ID 48+N where N is the host-side lock ID.
     static constexpr int32_t LOCK_BASE = 48;
 
-    KernelResourceManager() : nextBdId(0), nextLockId(0), nextLockOffset(0) {}
+    // Convert a kernel-intrinsic lock id (LOCK_BASE + N) back to the hardware
+    // lock index N used by register-level programming. The memory-module lock
+    // array is LOCK0_VALUE..LOCK15_VALUE (0x1F000 + id*0x10), and the DMA BD
+    // LOCK_ACQ_ID / LOCK_REL_ID fields are 4 bits wide, so anything written at
+    // register level must be the 0..15 hardware index, never the 48+N intrinsic
+    // id. Returns -1 for ids outside the intrinsic range so callers can reject
+    // them rather than silently aliasing into an unrelated register.
+    static int32_t toHardwareLockId(int32_t intrinsicLockId) {
+        int32_t hw = intrinsicLockId - LOCK_BASE;
+        return (hw >= 0 && hw <= 15) ? hw : -1;
+    }
+
+    KernelResourceManager() : nextBdId(0), nextLockId(0), nextLockOffset(0), nextCoreWindowBdId(0) {}
 
     // Allocate next BD ID (0, 1 for ping-pong)
     int32_t allocateBdId() { return nextBdId++; }
+
+    // Allocate the next core-tile BD id for a KERNELCONFIGOFFLOAD input window.
+    // Deliberately a separate counter from allocateBdId(): that one numbers the
+    // per-flow core-tile config BDs, and inputs must land at 0..2*nIn-1 (the
+    // range the host reserves for them) independently of how many flows were
+    // walked first.
+    int32_t allocateCoreWindowBdId() { return nextCoreWindowBdId++; }
 
     // Allocate next Lock ID
     int64_t allocateLockId() { return nextLockId++; }
@@ -122,12 +145,14 @@ class KernelResourceManager {
         nextBdId = 0;
         nextLockId = 0;
         nextLockOffset = 0;
+        nextCoreWindowBdId = 0;
     }
 
   private:
     int32_t nextBdId;
     int64_t nextLockId;
-    int32_t nextLockOffset; // Sequential offset from LOCK_BASE (48)
+    int32_t nextLockOffset;     // Sequential offset from LOCK_BASE (48)
+    int32_t nextCoreWindowBdId; // KERNELCONFIGOFFLOAD input-window BD ids (0..2*nIn-1)
 };
 
 // Generic template function to look up any operation by symbol reference
@@ -210,7 +235,9 @@ static bool hasDSKernelReceiver(Operation *rootOp, StringRef kernelName) {
 }
 
 // Helper function to check if kernel module already exists in the module
-static bool hasKernelModule(Operation *rootOp, StringRef moduleName) {
+// Look up the generated kernel module by name, or null. Used both as the
+// "already built?" guard and to retarget emission INTO the module body.
+static dfschedule::KernelModuleOp findKernelModule(Operation *rootOp, StringRef moduleName) {
     // Find the module-level operation
     Operation *moduleOp = rootOp;
     while (moduleOp->getParentOp()) {
@@ -223,13 +250,17 @@ static bool hasKernelModule(Operation *rootOp, StringRef moduleName) {
             for (Operation &op : block) {
                 if (auto kernelModule = dyn_cast<dfschedule::KernelModuleOp>(&op)) {
                     if (kernelModule.getSymName() == moduleName) {
-                        return true;
+                        return kernelModule;
                     }
                 }
             }
         }
     }
-    return false;
+    return nullptr;
+}
+
+static bool hasKernelModule(Operation *rootOp, StringRef moduleName) {
+    return findKernelModule(rootOp, moduleName) != nullptr;
 }
 
 // Helper function to get the module-level insertion point
@@ -276,6 +307,20 @@ struct KernelParamInfo {
     int funcArgIndex = -1;      // Function argument index (0=A, 1=B, 2=C)
     bool singleBuffer = false;  // Single-buffer (no pong) mode, e.g. spatial-halo IFM slab
                                 // that is received once per invocation (numRounds==1).
+    int32_t channel = 0;        // Core-tile DMA channel (S2MM for input, MM2S for output).
+                                // Plumbed onto window_def so KERNELCONFIGOFFLOAD kernel.cc
+                                // codegen can emit the S2MM channel-start for this window.
+
+    // --- KERNELCONFIGOFFLOAD register-level programming (inputs only) ---
+    // Allocated here rather than recomputed downstream so this pass stays the
+    // single owner of core-tile BD ids and lock numbering.
+    int32_t pingBdId = -1;      // Hardware BD index backing the ping buffer.
+    int32_t pongBdId = -1;      // Hardware BD index backing the pong buffer (-1 if single-buffer).
+    int32_t acquireLockHwId = -1; // acquireLockId as a 0..15 hardware lock index, for MMIO
+    int32_t releaseLockHwId = -1; // releaseLockId likewise. The acquireLockId/releaseLockId
+                                  // fields above stay the 48+N *intrinsic* ids the kernel's
+                                  // acquire/release builtins take; only register-level
+                                  // encoding uses these.
 };
 
 // Structure to hold kernel generation parameters
@@ -296,7 +341,58 @@ struct KernelGenParams {
 
     // Dynamic parameter list - when non-empty, overrides the hardcoded lock IDs
     SmallVector<KernelParamInfo> kernelParams;
+
+    // KERNELCONFIGOFFLOAD (routing.kernel_config_offload): the core self-programs
+    // its incoming S2MM DMA from kernel.cc via raw MMIO instead of the host
+    // programming it over the config bus. Decided once in runOnOperation and
+    // stamped onto the generated KernelModuleOp, so downstream emission reads it
+    // off the kernel module rather than reaching back up to the top-level
+    // ModuleOp (the kernel module is the unit those passes actually operate on).
+    bool kernelConfigOffload = false;
 };
+
+// KERNELCONFIGOFFLOAD: copy the host path's per-tile plan onto the kernel module
+// as `dfschedule.core_offload_plan`, an array of dictionaries (one per core tile
+// and direction).
+//
+// Why an attr and not a direct read at emission time: the emitter is a conversion
+// pattern operating on the KernelModuleOp, and keeping every fact it needs on that
+// op is the same discipline `dfschedule.kernel_config_offload` follows. It also
+// makes the plan visible in the ir/*.mlir dumps, which is the only way to debug a
+// wrong per-tile MM2S arm after the fact.
+//
+// Source is ResourceMgr::instance() — the singleton — because the host path ran on
+// a different module clone and its pass-local ResourceMgr is long gone.
+static void attachCoreOffloadPlan(ConversionPatternRewriter &rewriter, dfschedule::KernelModuleOp kernelModuleOp) {
+    std::vector<CoreOffloadTileConfig> plan;
+    try {
+        plan = ResourceMgr::instance()->coreOffloadPlan();
+    } catch (...) {
+        // init() never called (standalone unit tests). Emission validates for an
+        // empty/missing plan, so leave the attr off rather than fabricating one.
+        return;
+    }
+    if (plan.empty())
+        return;
+
+    SmallVector<Attribute> entries;
+    entries.reserve(plan.size());
+    for (const auto &e : plan) {
+        NamedAttrList d;
+        d.append("col", rewriter.getI32IntegerAttr(e.col));
+        d.append("row", rewriter.getI32IntegerAttr(e.row));
+        d.append("is_output", rewriter.getBoolAttr(e.isOutput));
+        d.append("channel", rewriter.getI32IntegerAttr(e.channel));
+        d.append("packet_id", rewriter.getI32IntegerAttr(e.packetId));
+        d.append("enable_packet", rewriter.getBoolAttr(e.enablePacket));
+        d.append("ooo_bd_id", rewriter.getI32IntegerAttr(e.oooBdId));
+        d.append("bd_len_bytes", rewriter.getI32IntegerAttr(e.bdLenBytes));
+        d.append("pp_depth", rewriter.getI32IntegerAttr(e.ppDepth));
+        entries.push_back(rewriter.getDictionaryAttr(d));
+    }
+    kernelModuleOp->setAttr("dfschedule.core_offload_plan", rewriter.getArrayAttr(entries));
+    llvm::errs() << "[KernelConfigOffload] attached core_offload_plan with " << entries.size() << " tile entries\n";
+}
 
 // Generate dfschedule.module with kernel_config, locks, buffers, windows, kernel_decl, and main
 // This is the general-purpose kernel module that can be lowered by different passes
@@ -327,6 +423,14 @@ static void generateKernelModule(ConversionPatternRewriter &rewriter, Location l
 
     // Create the dfschedule.module operation
     auto kernelModuleOp = rewriter.create<dfschedule::KernelModuleOp>(loc, rewriter.getStringAttr(moduleName));
+
+    // KERNELCONFIGOFFLOAD: record the decision on the kernel module so kernel.cc
+    // emission reads it from the op it actually operates on, instead of walking
+    // up to the top-level ModuleOp for routing.kernel_config_offload.
+    if (params.kernelConfigOffload) {
+        kernelModuleOp->setAttr("dfschedule.kernel_config_offload", rewriter.getI64IntegerAttr(1));
+        attachCoreOffloadPlan(rewriter, kernelModuleOp);
+    }
 
     // Create the body block for the module
     Block *body = &kernelModuleOp.getBody().emplaceBlock();
@@ -402,6 +506,21 @@ static void generateKernelModule(ConversionPatternRewriter &rewriter, Location l
             winAttrs.append("buffer_size", rewriter.getI32IntegerAttr(paramInfo.bufferSize));
             if (paramInfo.numRounds > 0)
                 winAttrs.append("num_rounds", rewriter.getI32IntegerAttr(paramInfo.numRounds));
+            // KERNELCONFIGOFFLOAD: the core's own DMA channel + single/ping-pong mode,
+            // so kernel.cc can emit the BD chain + channel-start MMIO.
+            winAttrs.append("dma_channel", rewriter.getI32IntegerAttr(paramInfo.channel));
+            winAttrs.append("single_buffer", rewriter.getBoolAttr(paramInfo.singleBuffer));
+            // KERNELCONFIGOFFLOAD register-level resources, resolved by this pass so
+            // kernel.cc emission only formats them. Both directions now: S2MM is
+            // uniform across tiles and emits straight-line, MM2S is per-tile and
+            // emits under a get_coreid() dispatch, but the window-level ids here
+            // are the same for every tile in both cases.
+            if (params.kernelConfigOffload) {
+                winAttrs.append("ping_bd_id", rewriter.getI32IntegerAttr(paramInfo.pingBdId));
+                winAttrs.append("pong_bd_id", rewriter.getI32IntegerAttr(paramInfo.pongBdId));
+                winAttrs.append("acquire_lock_hw_id", rewriter.getI32IntegerAttr(paramInfo.acquireLockHwId));
+                winAttrs.append("release_lock_hw_id", rewriter.getI32IntegerAttr(paramInfo.releaseLockHwId));
+            }
             winAttrs.append("async", rewriter.getBoolAttr(true));
 
             rewriter.create<dfschedule::WindowDefOp>(loc, rewriter.getStringAttr(paramInfo.windowName),
@@ -576,7 +695,7 @@ static void generateDSKernelReceiver(ConversionPatternRewriter &rewriter, Locati
                                      StringRef kernelName, RankedTensorType tensorType, int64_t bufferLen,
                                      uint32_t basePacketId, int64_t coreChannel, uint32_t flowIndex,
                                      KernelResourceManager &resourceMgr, double bufferRatio, int64_t maxPingPongBytes,
-                                     const routing::GemmTilingScalars &tiling) {
+                                     const routing::GemmTilingScalars &tiling, bool kernelConfigOffload) {
 
     // Build kernel generation parameters
     KernelGenParams params;
@@ -587,6 +706,7 @@ static void generateDSKernelReceiver(ConversionPatternRewriter &rewriter, Locati
     params.elementType = rewriter.getI32Type();
     params.vectorWidth = 4;
     params.iterationStyle = "internal"; // Legacy style: loop inside kernel
+    params.kernelConfigOffload = kernelConfigOffload;
 
     // Lock IDs (fallback - used when kernelParams is empty)
     // Sequential allocation from lock base 48: input pair (48,49), output pair (50,51)
@@ -795,6 +915,12 @@ static SmallVector<KernelParamInfo> analyzeKernelParams(Operation *rootOp, Kerne
             // Get element type and partition size from the core FlowConfig's view
             // (not the full tensor from declare_data, which is the root tensor)
             auto coreFlowConfig = isInput ? toFlowConfig : fromFlowConfig;
+            // Core-tile DMA channel (S2MM for input / MM2S for output). Same source
+            // FlowTransferConversion uses for the create_io channel (coreDmaChannels[0]).
+            if (auto coreDma = coreFlowConfig.getDma()) {
+                auto chans = coreDma.getChannels();
+                paramInfo.channel = chans.empty() ? 0 : static_cast<int32_t>(chans[0]);
+            }
             Value viewValue = coreFlowConfig.getView();
             Type viewType = viewValue ? viewValue.getType() : Type();
             if (auto tensorType = dyn_cast_or_null<RankedTensorType>(viewType)) {
@@ -1092,6 +1218,21 @@ static SmallVector<KernelParamInfo> analyzeKernelParams(Operation *rootOp, Kerne
         p->bufferPongName = p->singleBuffer ? p->bufferPingName : "buf_in_pong_" + std::to_string(sortedInputCount);
         p->acquireLockId = resourceMgr.allocateInputAcquireLock();
         p->releaseLockId = resourceMgr.allocateInputReleaseLock();
+        p->acquireLockHwId = KernelResourceManager::toHardwareLockId(p->acquireLockId);
+        p->releaseLockHwId = KernelResourceManager::toHardwareLockId(p->releaseLockId);
+        // KERNELCONFIGOFFLOAD ping/pong BD ids. Inputs are numbered first and
+        // contiguously from 0, so a single-buffer port still consumes its pong
+        // slot — that keeps input i at bd 2*i/2*i+1 regardless of the mix.
+        //
+        // These ids are allocated here, on the kernel module clone, while the
+        // host allocates core-tile BDs out of its own per-tile pool on the host
+        // clone — two allocators over one physical BD bank. They stay disjoint
+        // because the host reserves (allocate-and-discard) the BDs it skips
+        // emitting: see reserveOffloadedCoreBds in helper/flowtransfer_kernel.cpp.
+        // Keep the two counts in step if either side's BD shape changes.
+        p->pingBdId = resourceMgr.allocateCoreWindowBdId();
+        int32_t pongBd = resourceMgr.allocateCoreWindowBdId();
+        p->pongBdId = p->singleBuffer ? -1 : pongBd;
         sortedInputCount++;
     }
     int sortedOutputCount = 0;
@@ -1101,6 +1242,14 @@ static SmallVector<KernelParamInfo> analyzeKernelParams(Operation *rootOp, Kerne
         p->bufferPongName = "buf_out_pong_" + std::to_string(sortedOutputCount);
         p->acquireLockId = resourceMgr.allocateOutputAcquireLock();
         p->releaseLockId = resourceMgr.allocateOutputReleaseLock();
+        p->acquireLockHwId = KernelResourceManager::toHardwareLockId(p->acquireLockId);
+        p->releaseLockHwId = KernelResourceManager::toHardwareLockId(p->releaseLockId);
+        // KERNELCONFIGOFFLOAD MM2S ping/pong BD ids. Outputs continue the SAME
+        // counter the inputs used, so they land above [0, 2*nIn) and never alias
+        // an input BD on the same tile. The host mirrors this numbering when it
+        // reserves the ids it no longer emits (reserveOffloadedCoreBds).
+        p->pingBdId = resourceMgr.allocateCoreWindowBdId();
+        p->pongBdId = resourceMgr.allocateCoreWindowBdId();
         sortedOutputCount++;
     }
 
@@ -1134,12 +1283,28 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
     double bufferRatio;
     int64_t maxPingPongBytes;
     routing::GemmTilingScalars tiling;
+    // KERNELCONFIGOFFLOAD state, cached by the pass before conversion (module
+    // attrs may be stripped during applyPartialConversion).
+    bool kernelConfigOffload;
+    // Shared with the core-tile emitter. Carries the tiling scalars AND the
+    // constant->memref lowering (rootMemref), which gates the per-tile buffer/BD
+    // block inside emitCoreBufferDma.
+    std::shared_ptr<blueprint_sched::BlueprintPassState> passState;
 
-    FlowTransferConversion(MLIRContext *ctx, double ratio, int64_t maxPPBytes, routing::GemmTilingScalars tiling)
+    FlowTransferConversion(MLIRContext *ctx, double ratio, int64_t maxPPBytes, routing::GemmTilingScalars tiling,
+                           bool kernelConfigOffload, std::shared_ptr<blueprint_sched::BlueprintPassState> passState)
         : OpConversionPattern<dfscheblueprint::FlowTransferOp>(ctx), bufferRatio(ratio), maxPingPongBytes(maxPPBytes),
-          tiling(tiling) {}
+          tiling(tiling), kernelConfigOffload(kernelConfigOffload), passState(std::move(passState)) {}
 
     mutable KernelResourceManager resourceMgr;
+
+    // Cross-flow buffer-index bookkeeping for the SHARED core-tile emitter
+    // (blueprint_sched::emitCoreTileConfigs). The host pattern owns equivalents;
+    // this pass keeps its own so the two walks never alias each other's state.
+    mutable std::unordered_map<int32_t, int> coreDataIdToInputIdx;
+    mutable std::unordered_map<int32_t, int> coreDataIdToOutputIdx;
+    mutable int coreNextInputIdx = 0;
+    mutable int coreNextOutputIdx = 0;
 
     LogicalResult matchAndRewrite(dfscheblueprint::FlowTransferOp op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
@@ -1215,78 +1380,113 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
         if (!hasDSKernelReceiver(op.getOperation(), kernelName)) {
             generateDSKernelReceiver(rewriter, loc, op.getOperation(), kernelName, kernelTensorType, bufferLen,
                                      basePacketId, coreChannel, flowIndex, resourceMgr, bufferRatio, maxPingPongBytes,
-                                     tiling);
+                                     tiling, kernelConfigOffload);
         }
 
-        // --- Core tile DMA IO configuration (create_io + start_io) ---
-        {
-            ArrayAttr coreTilesAttr = coreTileGroup.getTiles();
-            auto coreDmaDir = coreDmaAttr.getDirection();
-            StringRef coreDmaDirection = (coreDmaDir == dfscheblueprint::bp_direction::MM2S) ? "MM2S" : "S2MM";
-            StringRef coreIoOperation = (coreDmaDir == dfscheblueprint::bp_direction::MM2S) ? "SEND" : "RECV";
-
-            int64_t numCoreTiles = coreTilesAttr.size();
-            int64_t perTileLen = (numCoreTiles > 0) ? bufferLen / numCoreTiles : bufferLen;
-            Type elemType = kernelTensorType.getElementType();
-
-            int tileIdx = 0;
-            for (auto tileAttr : coreTilesAttr) {
-                auto tileArray = dyn_cast<ArrayAttr>(tileAttr);
-                if (!tileArray || tileArray.size() < 2)
-                    continue;
-
-                int64_t col = cast<IntegerAttr>(tileArray[0]).getInt();
-                int64_t row = cast<IntegerAttr>(tileArray[1]).getInt();
-
-                auto coreTileOp = rewriter.create<dfschedule::DeclareTileOp>(
-                    loc, dfschedule::TileType::get(rewriter.getContext()), rewriter.getI32IntegerAttr(col),
-                    rewriter.getI32IntegerAttr(row));
-
-                MemRefType coreBufType = MemRefType::get({perTileLen}, elemType);
-                Value coreBuf = rewriter.create<memref::AllocOp>(loc, coreBufType);
-
-                auto bdIdConst = rewriter.create<arith::ConstantOp>(
-                    loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(resourceMgr.allocateBdId()));
-
-                auto kernelOffsetConst =
-                    rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
-                auto coreBdOp = rewriter.create<dfschedule::ConfigDmaBdOp>(
-                    loc, dfschedule::BdHandleType::get(rewriter.getContext()), coreBuf, coreTileOp.getTile(), bdIdConst,
-                    kernelOffsetConst.getResult(), rewriter.getI32IntegerAttr(perTileLen), rewriter.getBoolAttr(true),
-                    rewriter.getI32IntegerAttr(basePacketId + tileIdx), rewriter.getI32IntegerAttr(4294967295),
-                    rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0),
-                    rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(-1), Value(),
-                    rewriter.getI32IntegerAttr(-1), // out_of_order_bd_id
-                    /*dim_strides=*/nullptr, /*dim_wraps=*/nullptr,
-                    rewriter.getI32IntegerAttr(0),  // iter_step_size (no iteration)
-                    rewriter.getI32IntegerAttr(0)); // iter_wrap (no iteration)
-
-                auto createIoOp = rewriter.create<dfschedule::ConfigCreateIoOp>(
-                    loc, dfschedule::IoHandleType::get(rewriter.getContext()), coreBdOp.getBdHandle(),
-                    coreTileOp.getTile(), rewriter.getI32IntegerAttr(coreChannel),
-                    rewriter.getStringAttr(coreDmaDirection), rewriter.getStringAttr(coreIoOperation),
-                    rewriter.getBoolAttr(false)); // enable_out_of_order
-
-                auto getBdIdOp =
-                    rewriter.create<dfschedule::GetBdIdOp>(loc, rewriter.getI32Type(), coreTileOp.getTile());
-
-                // Core MM2S (output) repeat: when tile_m < tileRows, the kernel
-                // outputs mRounds sub-tiles. The DMA must repeat accordingly.
-                int32_t coreRepeatCount = 1;
-                if (coreDmaDir == dfscheblueprint::bp_direction::MM2S) {
-                    int64_t tileM = tiling.tileM;
-                    int64_t tileRows = tiling.tileRows;
-                    if (tileM > 0 && tileM < tileRows) {
-                        coreRepeatCount = static_cast<int32_t>(tileRows / tileM);
+        // --- Core tile DMA config (KERNELCONFIGOFFLOAD only) ---
+        //
+        // Under offload the core programs its own DMA, so these ops belong to the
+        // kernel module — the unit that represents what the core does for itself.
+        //
+        // This calls the SAME emitter the host path uses
+        // (helper/flowtransfer_kernel.cpp emitCoreTileConfigs). That matters: this
+        // block used to be a hand-rolled second implementation that produced a
+        // single un-chained BD at offset 0 with zero lock ids and a kernel-local
+        // BD counter — values that did not describe any real DMA. Sharing the host
+        // emitter gives the real ping/pong chain, the real CoreMemAllocator L1
+        // offsets, the real lock ids, and the real per-tile BD ids.
+        //
+        // When offload is OFF this emits nothing: the host path owns core config.
+        if (kernelConfigOffload) {
+            auto kernelModuleForIo = findKernelModule(op.getOperation(), "kernel_driver_" + kernelName.str());
+            if (kernelModuleForIo) {
+                // Emit inside the kernel module body, ahead of dfschedule.main, so
+                // the config reads before the entry point. Without this retarget the
+                // ops land at the rewriter's current point — inside func.func @main —
+                // and are erased by this pass's end-of-run cleanup.
+                Block &kmBody = kernelModuleForIo.getBody().front();
+                dfschedule::KernelMainOp kmMain = nullptr;
+                for (Operation &inner : kmBody)
+                    if (auto m = dyn_cast<dfschedule::KernelMainOp>(&inner)) {
+                        kmMain = m;
+                        break;
                     }
+                if (kmMain)
+                    rewriter.setInsertionPoint(kmMain);
+                else
+                    rewriter.setInsertionPointToEnd(&kmBody);
+
+                blueprint_sched::FlowLoweringCtx fc(rewriter, loc, op);
+                fc.shimFlowConfig = shimFlowConfig;
+                fc.coreFlowConfig = coreFlowConfig;
+                fc.shimIsSender = (fromType && *fromType == "shim");
+                fc.shimTileGroup = shimTileGroup;
+                fc.coreTileGroup = coreTileGroup;
+                fc.basePacketId = basePacketId;
+                fc.flowIndex = flowIndex;
+                fc.viewValue = viewValue;
+                fc.viewType = viewType;
+                fc.bufferLen = bufferLen;
+                fc.numCoreTiles = coreTileGroup.getTiles().size();
+                fc.offloadCoreDmaConfig = true;
+                // NO DDR memref on this path — deliberately.
+                //
+                // The emitted BD address does not come from DDR: BindCoreBufferOp
+                // lowers to `(void*)<l1Offset>` (passdfscheduletoapi.cpp), discarding
+                // both the token and its type, and memref_mapping lowers to a no-op.
+                // The real address is t.pingL1Offset from CoreMemAllocator. The DDR
+                // chain only ever supplied the per-tile SHAPE, which emitCoreBufferDma
+                // now takes from tileExtractSlice directly (see the shape-first path
+                // there). Reconstructing DDR geometry here would produce a value that
+                // is thrown away.
+                //
+                // partExtractSlice IS still set: it selects the per-tile offset
+                // interpretation and carries the #routing.tiling attr.
+                fc.partExtractSlice = viewValue.getDefiningOp<tensor::ExtractSliceOp>();
+                fc.shimTensorType = dyn_cast<RankedTensorType>(viewType);
+                // memrefType is read only for element size and rank.
+                fc.memrefType = MemRefType::get(kernelTensorType.getShape(), kernelTensorType.getElementType());
+                // transferType drives the many_to_one gather split; data_id keys the
+                // cross-flow input/output index bookkeeping. Both read exactly as the
+                // host prologue reads them (flowtransfer_host.cpp emitShimTileAndParams).
+                fc.transferType = op.getType();
+                auto dataIdOpt = shimFlowConfig.getDataId();
+                fc.dataId = dataIdOpt.has_value() ? static_cast<int32_t>(*dataIdOpt) : -1;
+
+                blueprint_sched::CoreTileEmitDeps deps;
+                try {
+                    deps.resourceMgr = ResourceMgr::instance();
+                } catch (...) {
+                    // ResourceMgr::init() never called (standalone unit tests).
                 }
+                // Built once at pass entry (see BlueprintToScheduleKernelPass::
+                // runOnOperation). Must be non-null: the emitter dereferences it for
+                // the tiling scalars, and `rootMemref` gates the whole per-tile
+                // buffer/BD block — without it emitCoreBufferDma emits nothing.
+                deps.passState = passState;
+                deps.bufferRatio = bufferRatio;
+                deps.maxPingPongBytes = maxPingPongBytes;
+                deps.dataIdToInputIdx = &coreDataIdToInputIdx;
+                deps.dataIdToOutputIdx = &coreDataIdToOutputIdx;
+                deps.nextInputIdx = &coreNextInputIdx;
+                deps.nextOutputIdx = &coreNextOutputIdx;
+                deps.emitCoreDma = true; // this caller IS the emitter
 
-                rewriter.create<dfschedule::StartIoOp>(loc, dfschedule::EventType::get(rewriter.getContext()),
-                                                       createIoOp.getIoHandle(), getBdIdOp.getBdId(),
-                                                       rewriter.getI32IntegerAttr(flowIndex),
-                                                       rewriter.getI32IntegerAttr(coreRepeatCount));
+                if (failed(blueprint_sched::emitCoreTileConfigs(fc, deps)))
+                    return failure();
 
-                tileIdx++;
+                // The shared emitter DEFERS core start_io (on the host path it is
+                // flushed after load_kernel_group, so ELF BSS init cannot clobber
+                // programmed DMA state). The kernel path has no such flush point —
+                // and no such hazard, since these ops sit in the kernel module
+                // rather than in the host's startup sequence — so flush here.
+                for (auto &deferred : fc.deferredCoreStartIos)
+                    rewriter.create<dfschedule::StartIoOp>(
+                        loc, dfschedule::EventType::get(rewriter.getContext()), deferred.ioHandle, deferred.bdId,
+                        rewriter.getI32IntegerAttr(deferred.flowIdx), rewriter.getI32IntegerAttr(deferred.repeatCount));
+
+                // Restore the insertion point to the op being replaced.
+                rewriter.setInsertionPoint(op);
             }
         }
 
@@ -1341,11 +1541,17 @@ void BlueprintToScheduleKernelPass::runOnOperation() {
     // them from the routing.partitiontensor #routing.tiling op (still live here,
     // before conversion). The flat module attrs remain the fallback for conv.
     routing::GemmTilingScalars tiling;
+    // KERNELCONFIGOFFLOAD: cached alongside the tiling scalars, for the same
+    // reason — read the module attr once here, before conversion can strip it.
+    // This pass is the single decision point; it stamps the result onto the
+    // generated KernelModuleOp for kernel.cc emission to consume.
+    bool kernelConfigOffload = false;
     if (auto moduleOp = dyn_cast<ModuleOp>(getOperation())) {
         auto getI64 = [&](StringRef name) -> int64_t {
             auto attr = moduleOp->getAttrOfType<IntegerAttr>(name);
             return attr ? attr.getInt() : 0;
         };
+        kernelConfigOffload = getI64("routing.kernel_config_offload") != 0;
         tiling.tileM = getI64("routing.tile_m");
         tiling.tileRows = getI64("routing.tile_rows");
         tiling.tileN = getI64("routing.tile_n");
@@ -1358,10 +1564,37 @@ void BlueprintToScheduleKernelPass::runOnOperation() {
             tiling = ir;
     }
 
+    // KERNELCONFIGOFFLOAD: state for the SHARED core-tile emitter
+    // (blueprint_sched::emitCoreTileConfigs), mirroring what BlueprintToSchedulePass
+    // builds for the host path. Two parts matter:
+    //   - the tiling scalars, which the emitter dereferences unguarded;
+    //   - preprocessConstantToMemref, which lowers the data constants to real
+    //     memrefs and fills rootMemref. That field GATES the whole per-tile
+    //     buffer/BD block in emitCoreBufferDma, so without it the emitter walks
+    //     every tile and emits nothing.
+    // Built only under offload; the non-offload kernel path never calls the emitter.
+    auto kernelPassState = std::make_shared<blueprint_sched::BlueprintPassState>();
+    if (kernelConfigOffload) {
+        if (failed(blueprint_sched::preprocessConstantToMemref(getOperation(), kernelPassState))) {
+            signalPassFailure();
+            return;
+        }
+        kernelPassState->tileM = tiling.tileM;
+        kernelPassState->tileRows = tiling.tileRows;
+        kernelPassState->tileN = tiling.tileN;
+        kernelPassState->tileCols = tiling.tileCols;
+        kernelPassState->effectiveK = tiling.effectiveK;
+        kernelPassState->fullK = tiling.fullK;
+        kernelPassState->kRounds = tiling.kRounds;
+        kernelPassState->tilingScalars = tiling;
+        kernelPassState->kernelConfigOffload = true;
+    }
+
     RewritePatternSet patterns(context);
     // FlowTransferConversion converts flow_transfer to dfschedule operations
     // It reads from FlowConfigOps to get DMA configuration
-    patterns.add<FlowTransferConversion>(context, bufferRatio_, maxPingPongBytes_, tiling);
+    patterns.add<FlowTransferConversion>(context, bufferRatio_, maxPingPongBytes_, tiling, kernelConfigOffload,
+                                         kernelPassState);
     // DataSliceOp replaces with input tensor
     patterns.add<DataSliceOpConversion>(context);
     // Use unified erase pattern for ops that just need to be removed
@@ -1377,8 +1610,16 @@ void BlueprintToScheduleKernelPass::runOnOperation() {
     }
 
     // Kernel-only: remove all top-level ops that are not dfschedule kernel logic.
-    // Keep DSKernelReceiverOp, KernelModuleOp, and DMA IO config ops
-    // (DeclareTile, ConfigDmaBd, ConfigCreateIo, GetBdId, StartIo + their operand producers).
+    //
+    // This walks ONLY the top-level block and tests each DIRECT child, so an op
+    // nested inside a non-kept parent dies with that parent — `func.func @main` is
+    // not on the keep-list, so everything under it goes. That is why the core-tile
+    // DMA config is emitted into the KernelModuleOp body (which IS kept) rather
+    // than at the rewriter's natural insertion point inside func.func.
+    //
+    // The DeclareTile/ConfigDmaBd/ConfigCreateIo/GetBdId/StartIo entries below are
+    // therefore only reachable for ops sitting at top level; nothing currently
+    // places them there. They are kept as a guard in case that changes.
     Operation *root = getOperation();
     while (root->getParentOp())
         root = root->getParentOp();

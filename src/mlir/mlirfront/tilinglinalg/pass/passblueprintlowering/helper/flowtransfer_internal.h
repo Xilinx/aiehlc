@@ -5,6 +5,17 @@
 
 // Shared internal header for the split FlowTransferConversion implementation.
 //
+// Lives in passblueprintlowering/helper/ — one level ABOVE the two passes that
+// use it, because the host path (passblueprinttoschedule) and the kernel path
+// (passblueprinttoschedulekernel) lower the SAME core/kernel-tile DMA, lock and
+// buffer configuration and must agree on it. Anything describing core-tile
+// config that both paths need belongs here, not inside either pass.
+//
+//   passblueprintlowering/
+//     helper/                        — this shared layer
+//     passblueprinttoschedule/       — host path  → host.cc
+//     passblueprinttoschedulekernel/ — kernel path → kernel.cc
+//
 // The single ~2200-line FlowTransferConversion::matchAndRewrite has been broken
 // into a thin dispatcher (passblueprinttoschedule.cpp) plus host / kernel helper
 // member methods defined across:
@@ -74,7 +85,18 @@ struct BlueprintPassState {
     // partitiontensor op during conversion. Empty for conv, mirroring the old
     // !isFullConnectAuto Match/1/1 behavior.
     routing::GemmTilingScalars tilingScalars;
+    // KERNELCONFIGOFFLOAD (routing.kernel_config_offload): when set, the AIE core
+    // self-programs its own incoming (S2MM) DMA from kernel.cc via raw MMIO, so the
+    // host must NOT emit the S2MM core-tile DMA chain. emitCoreBufferDma reads this
+    // to skip the S2MM BD + create_io + start_io for core tiles.
+    bool kernelConfigOffload = false;
 };
+
+// KERNELCONFIGOFFLOAD: lowest tile row that is a compute core able to run
+// kernel.cc and therefore self-program its own DMA. Rows below this are the
+// shim (0) and memtiles (1), which have no core to execute the offloaded MMIO
+// block, so their DMA config always stays host-side.
+inline constexpr int64_t kOffloadCoreRowMin = 2;
 
 // === Tiling Classification ===
 // Determines whether the M/N-dimension tiling requires host-side SCF loops.
@@ -291,14 +313,27 @@ struct FlowLoweringCtx {
     bool isInput = false;
     int funcArgIdx = -1;
     int dirIdx = 0;
-    SmallVector<Attribute> tileConfigDicts;
     SmallVector<DeferredCoreStartIo> deferredCoreStartIos;
     int tileIndex = 0;
+    // KERNELCONFIGOFFLOAD gate for this flow, decided once by the orchestrator
+    // (BlueprintToSchedulePass::matchAndRewrite) from
+    // BlueprintPassState::kernelConfigOffload. When true the host must not emit
+    // this flow's core-tile DMA *configuration* (BD chain + create_io +
+    // start_io); the core self-programs it from kernel.cc via raw MMIO.
+    //
+    // Scope note: BOTH directions are offloadable. S2MM config is identical on
+    // every core tile and emits straight-line; MM2S carries per-tile packet_id /
+    // ooo_bd_id and emits under a get_coreid() dispatch built from the plan this
+    // host walk publishes (ResourceMgr::coreOffloadPlan).
+    //
+    // DeclareTileOp is never suppressed: it feeds `coreTiles` ->
+    // load_kernel_group, i.e. it is what puts the kernel ELF on the core. The
+    // offload depends on that ELF running, so dropping it would remove the very
+    // code meant to replace the host configuration.
+    bool offloadCoreDmaConfig = false;
 
     // --- kernel_config finalize + schedule ---
-    SmallVector<Attribute> kernelConfigSymbols;
     SmallVector<Attribute> calleeAttrs;
-    SmallVector<Attribute> computeKernelAttrs;
     TilingClassification classification;
     bool needsOuterLoop = false;
     bool fullConnect = true;
@@ -339,12 +374,50 @@ struct CoreTileCtx {
     int32_t coreBdPacketId = 0;
     int32_t coreOooBdId = -1;
     Value firstCoreBdHandle;
+    // KERNELCONFIGOFFLOAD: BD ids reserved for the chain the CORE programs itself
+    // (reserveOffloadedCoreBds). -1 when not offloaded or reservation failed.
+    // Recorded so the provenance map can describe that chain to the debug UI.
+    int32_t offloadPingBdId = -1;
+    int32_t offloadPongBdId = -1;
 };
 
 // ---------------------------------------------------------------------------
 // The conversion pattern. Extracted helper member methods are declared here and
 // defined across flowtransfer_host.cpp / flowtransfer_kernel.cpp.
 // ---------------------------------------------------------------------------
+// Everything the core-tile emitters need that is NOT per-flow state.
+//
+// Exists so the core-tile lowering can be called from BOTH blueprint-lowering
+// passes: the host path (BlueprintToSchedulePass) and, under
+// #pragma KERNELCONFIGOFFLOAD, the kernel path (BlueprintToScheduleKernelPass),
+// where the core programs its own DMA and the ops belong in the kernel module.
+// Sharing the emitter — rather than each pass growing its own copy — is what
+// makes the two descriptions agree by construction: one ping/pong chain shape,
+// one set of L1 offsets, one lock convention.
+//
+// `emitCoreDma` is the who-emits switch. Under offload the HOST still reserves
+// BD ids and publishes ResourceMgr::coreOffloadPlan (the provenance map runs on
+// hostModule before the kernel pass, and the BD bank is shared hardware), but
+// does not emit; the KERNEL emits. Without offload the host emits as before and
+// the kernel emits nothing.
+struct CoreTileEmitDeps {
+    std::shared_ptr<ResourceMgr> resourceMgr;
+    std::shared_ptr<BlueprintPassState> passState;
+    double bufferRatio = 0.5;
+    int64_t maxPingPongBytes = 0;
+    // Buffer index mapping keyed by data_id, carried across flows within one pass.
+    std::unordered_map<int32_t, int> *dataIdToInputIdx = nullptr;
+    std::unordered_map<int32_t, int> *dataIdToOutputIdx = nullptr;
+    int *nextInputIdx = nullptr;
+    int *nextOutputIdx = nullptr;
+    // true  -> this caller emits the core-tile DMA ops
+    // false -> this caller only does accounting (reserve + publish)
+    bool emitCoreDma = true;
+};
+
+// Core-tile lowering, shared by the host and kernel blueprint passes.
+LogicalResult emitCoreTileConfigs(FlowLoweringCtx &c, const CoreTileEmitDeps &d);
+
 struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::FlowTransferOp> {
     std::shared_ptr<ResourceMgr> resourceMgr;
     std::shared_ptr<BlueprintPassState> passState;
@@ -355,6 +428,21 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
     mutable std::unordered_map<int32_t, int> dataIdToOutputIdx;
     mutable int nextInputIdx = 0;
     mutable int nextOutputIdx = 0;
+
+    // Bundle this pattern's members for the shared core-tile emitters.
+    CoreTileEmitDeps coreDeps(bool emitCoreDma) const {
+        CoreTileEmitDeps d;
+        d.resourceMgr = resourceMgr;
+        d.passState = passState;
+        d.bufferRatio = bufferRatio;
+        d.maxPingPongBytes = maxPingPongBytes;
+        d.dataIdToInputIdx = &dataIdToInputIdx;
+        d.dataIdToOutputIdx = &dataIdToOutputIdx;
+        d.nextInputIdx = &nextInputIdx;
+        d.nextOutputIdx = &nextOutputIdx;
+        d.emitCoreDma = emitCoreDma;
+        return d;
+    }
 
     FlowTransferConversion(MLIRContext *ctx, std::shared_ptr<ResourceMgr> mgr,
                            std::shared_ptr<BlueprintPassState> state, double ratio, int64_t maxPPBytes)
@@ -378,20 +466,32 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
     void emitScheduleOooOutput(FlowLoweringCtx &c) const;
     void emitScheduleStraightLine(FlowLoweringCtx &c) const;
 
-    // --- kernel helpers (flowtransfer_kernel.cpp) ---
-    LogicalResult emitCoreTileConfigs(FlowLoweringCtx &c) const;
-    LogicalResult emitCoreTileParams(FlowLoweringCtx &c, CoreTileCtx &t) const;
-    // Sub-helper of emitCoreTileParams: clamp buffer + compute numIterations
-    // (halo / K-round / K-split) + validate pp_depth=1. No op emission.
-    LogicalResult computeCoreIterations(FlowLoweringCtx &c, CoreTileCtx &t) const;
-    LogicalResult emitCoreBufferDma(FlowLoweringCtx &c, CoreTileCtx &t) const;
-    // Sub-helper of emitCoreBufferDma: CoreMemAllocator ping/pong address
-    // allocation (first tile only) + per-tile ping/pong L1 offset assignment.
-    void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t) const;
-    void emitCoreSingleBufferBd(FlowLoweringCtx &c, CoreTileCtx &t) const;
-    void emitCorePingPongBd(FlowLoweringCtx &c, CoreTileCtx &t) const;
+    // --- kernel helpers: see the free functions below ---
     void finalizeKernelConfig(FlowLoweringCtx &c) const;
 };
+
+// ---------------------------------------------------------------------------
+// Core-tile lowering (flowtransfer_kernel.cpp)
+// ---------------------------------------------------------------------------
+// Free functions, not members, so BOTH blueprint passes can call them — see
+// CoreTileEmitDeps above. They take their dependencies explicitly rather than
+// reading a pattern's members.
+LogicalResult emitCoreTileParams(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
+// Sub-helper of emitCoreTileParams: clamp buffer + compute numIterations
+// (halo / K-round / K-split) + validate pp_depth=1. No op emission.
+LogicalResult computeCoreIterations(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
+LogicalResult emitCoreBufferDma(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
+// Sub-helper of emitCoreBufferDma: CoreMemAllocator ping/pong address
+// allocation (first tile only) + per-tile ping/pong L1 offset assignment.
+void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
+void emitCoreSingleBufferBd(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
+void emitCorePingPongBd(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
+// KERNELCONFIGOFFLOAD counterpart of the two emitCore*Bd helpers: claims the
+// same per-tile BD ids from the pool WITHOUT emitting any op, for the case
+// where the core self-programs those BDs from kernel.cc. Keeps the host's
+// allocator honest so a host-programmed flow on the same tile (e.g. MM2S
+// output) is never handed a BD the core is already using.
+void reserveOffloadedCoreBds(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d);
 
 } // namespace blueprint_sched
 
