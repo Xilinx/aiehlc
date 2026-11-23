@@ -20,7 +20,7 @@ run_cmd() {
 }
 
 usage() {
-    echo "Usage: $0 --runtime-source-file <path> --aie-version <version> [--kernel-count <count>] [--kernel <source> [<directory>]] [--aielib-only] [--prettydebug] [-gdb] [--profiling] [--skip-bss|--skip-port-bss] [-serialize] [-fast] [--rebuild-alib]"
+    echo "Usage: $0 --runtime-source-file <path> --aie-version <version> [--kernel-count <count>] [--kernel <source> [<directory>]] [--aielib-only] [--prettydebug] [-gdb] [--profiling] [--skip-bss|--skip-port-bss] [-serialize] [-fast] [--rebuild-alib] [--warm-launch] [--persistent]"
     echo "  --platform    baremetal (default) | sim | linux | baremetal_debug"
     echo "                'baremetal_debug' builds a baremetal ELF and writes sim_config.sh so the debug"
     echo "                UI can run either a hardware test or a simulator run from one build."
@@ -34,11 +34,24 @@ usage() {
     echo "                AIEHLC_ALIB_REBUILD=1). Default: skipped when alib/.aiehlc_libcache_key matches."
     echo "  -fast         faster rebuilds, same output: share compiled kernel .o across build dirs (AIEHLC_FAST=1;"
     echo "                cache AIEHLC_KOBJ_CACHE, default ~/.cache/aiehlc/kobj, capped at AIEHLC_KOBJ_CACHE_MAX_MB=4096)"
+    echo "  --persistent  load + launch the kernel once; later launches only re-arm shim BDs"
+    echo "                (script/persist_transform.py; needs #pragma KERNELCONFIGOFFLOAD)"
+    echo "  --warm-launch cheap relaunch of the same kernel ELF: --skip-bss + hardware DM zeroisation,"
+    echo "                program memory kept warm, whole-register core/DMA reset (baremetal HW only)"
     return 1
 }
 
 # shellcheck disable=SC1090
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sim/write_sim_config.sh"
+
+# Debug UI (aiedbg) lives in-repo at tool/aiegdb. Its bin/ wrappers run the
+# console scripts (aiedbg, aiedbg-ui, aiegdb, ...) from this tree uninstalled,
+# so the UI's `aiedbg` subprocesses never pick up a different pip-installed clone.
+aiegdb_run() {
+    local root
+    root="$(cd "${AIEHLC_DIR}" && pwd)"
+    PATH="${root}/tool/aiegdb/bin:${PATH}" AIEDBG_PRODUCER_ROOT="${root}" "$@"
+}
 
 prepare_raw_xaie_debug_view() {
     local host_src="$1"
@@ -55,7 +68,7 @@ prepare_raw_xaie_debug_view() {
     echo "$app_src" > "$worklocal/app_source.txt" 2>/dev/null || true
 
     echo "Generating static provenance (raw-XAie flow)..."
-    if ! python3 "${AIEHLC_DIR}/src/tool/debug/xaiehost2provenance.py" \
+    if ! aiegdb_run python3 "${AIEHLC_DIR}/tool/aiegdb/src/aiedbg/debugui/xaiehost2provenance.py" \
             "$worklocal/host.cc" --out-dir "$worklocal" \
             --aie-version "$aie_version" --platform "$platform" \
             --artifacts-dir "$artifacts_dir"; then
@@ -67,7 +80,7 @@ prepare_raw_xaie_debug_view() {
     fi
 
     echo "Generating readable schedule view..."
-    if ! python3 "${AIEHLC_DIR}/src/tool/debug/schedule_view.py" "$worklocal"; then
+    if ! aiegdb_run aiedbg-view "$worklocal"; then
         echo "    warning: schedule_view.py failed (non-fatal); skipping view."
         return 0
     fi
@@ -366,11 +379,6 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export AIEHLC_DIR="${SCRIPT_DIR}/../"
 
-# aiedbg pip install PATH (written by ensure_aiedbg.py on first bootstrap)
-if [[ -f "${AIEHLC_DIR}.aiehlc/aiedbg_env.sh" ]]; then
-    # shellcheck disable=SC1091
-    source "${AIEHLC_DIR}.aiehlc/aiedbg_env.sh"
-fi
 runtime_source_file=""
 aie_version="2"
 use_llvm_aie="false"
@@ -383,16 +391,23 @@ USE_LOCAL_AIERT_BSP=0
 PRETTY_DEBUG=0
 SIM_TILES=""
 GDB_MODE=0
+GEN_ONLY=0   # --gen-only: stop after code generation (host.cc / kernel*.cc / routing*.cc under aout/)
 # Reset every run: this script is sourced, so a flag from a previous invocation
 # in the same shell would otherwise persist.
 PROFILING=0
 SKIP_BSS=0
+WARM_LAUNCH=0
+PERSISTENT=0
 FAST=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -help)
             usage
             return 0
+            ;;
+        --gen-only)
+            GEN_ONLY=1
+            shift
             ;;
         --runtime-source-file)
             runtime_source_file="$2"
@@ -456,6 +471,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-bss)
             SKIP_BSS=1
+            shift
+            ;;
+        --persistent)
+            PERSISTENT=1
+            shift
+            ;;
+        --warm-launch)
+            SKIP_BSS=1
+            WARM_LAUNCH=1
             shift
             ;;
         -fast|--fast)
@@ -696,6 +720,13 @@ AIEHLC_ARGS+=(
     # header (Gen5 / cortexa78) the earlier -I dirs still win.
     --extra-arg="-I${AIEHLC_DIR}/include/bspcompat"
 )
+# Split-layout BSP: per-CPU timestamp name xtime_l.h expects (bspcompat_defs.sh).
+source "${AIEHLC_DIR}/script/bspcompat_defs.sh"
+if [[ "$aie_version" == "1" || "$aie_version" == "2" ]]; then
+    for _def in $(bspcompat_defs "${ARCH_APU_AINC}"); do
+        AIEHLC_ARGS+=(--extra-arg="${_def}")
+    done
+fi
 if [ -n "$AIEHLC_SIM_DEFINE" ]; then
     AIEHLC_ARGS+=("$AIEHLC_SIM_DEFINE")
 fi
@@ -753,6 +784,10 @@ if [ "$GDB_MODE" -eq 1 ]; then
     echo "gdb session finished (-gdb): skipping kernel/host build. Generated IR is under aout/."
     return 0
 fi
+if [ "$GEN_ONLY" -eq 1 ]; then
+    echo "[aiehlc] --gen-only: code generated under $(pwd)/aout/ (kernel / host builds skipped)."
+    return 0
+fi
 
 HOST_BUILD_DIR=$(pwd)/aout/
 mkdir -p $HOST_BUILD_DIR
@@ -790,7 +825,7 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
     # Non-fatal: header generation must never break the build (set -e is active).
     if [ -f "${WORKLOCAL_DIR}/routingresourcemap.json" ]; then
         echo "Generating routing resource map header..."
-        if python3 "${AIEHLC_DIR}/src/tool/debug/resource_json_to_header.py" \
+        if python3 "${AIEHLC_DIR}/script/resource_json_to_header.py" \
                 "${WORKLOCAL_DIR}/routingresourcemap.json" \
                 --out "${WORKLOCAL_DIR}/aie_resource_map.h"; then
             echo "    ${WORKLOCAL_DIR}/aie_resource_map.h"
@@ -799,10 +834,16 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
         fi
     fi
 
+    if [ "${PERSISTENT}" -eq 1 ]; then
+        python3 "${AIEHLC_DIR}/script/persist_transform.py" "${WORKLOCAL_DIR}" || return 1
+    fi
     # Run hostcompile.sh with WORKLOCAL_DIR pointing at aout/worklocal.
     hc_extra_defs="${EXTRA_DEFS:-}"
     if [ "${SKIP_BSS}" -ne 0 ]; then
         hc_extra_defs="${hc_extra_defs} -DAIEHLC_SKIP_BSS_DEFAULT=${SKIP_BSS}"
+    fi
+    if [ "${WARM_LAUNCH}" -eq 1 ]; then
+        hc_extra_defs="${hc_extra_defs} -DAIEHLC_WARM_TEXT -DAIEHLC_HW_ZERO_BSS -DAIEHLC_PLAIN_WRITE_RESET"
     fi
     aiehlc_ts host_link_begin
     # KERNEL_DIR: hostcompile.sh cd's into WORKLOCAL_DIR before it sources kc.sh,
@@ -847,7 +888,7 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
     # Non-fatal: view generation must never break the build (set -e is active).
     if [ -f "${WORKLOCAL_DIR}/dfscheduleprovenancemap.json" ] && [ -f "${WORKLOCAL_DIR}/host.cc" ]; then
         echo "Generating readable schedule view..."
-        if python3 "${AIEHLC_DIR}/src/tool/debug/schedule_view.py" "${WORKLOCAL_DIR}"; then
+        if aiegdb_run aiedbg-view "${WORKLOCAL_DIR}"; then
             echo "    ${WORKLOCAL_DIR}/host_schedule.html"
         else
             echo "    warning: schedule_view.py failed (non-fatal); skipping view."
@@ -871,16 +912,6 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
     # live. Runs in the foreground for the interactive debug session; Ctrl-C to stop.
     if [ "$PRETTY_DEBUG" -eq 1 ]; then
         if [ -f "${WORKLOCAL_DIR}/host_schedule.html" ]; then
-            if ! command -v aiedbg &>/dev/null; then
-                echo "aiedbg not found — bootstrapping (clone + pip install)..."
-                python3 "${AIEHLC_DIR}src/tool/debug/ensure_aiedbg.py" \
-                    --repo-root "${AIEHLC_DIR}" || \
-                    echo "    warning: aiedbg bootstrap failed; live HW reads disabled."
-                if [[ -f "${AIEHLC_DIR}.aiehlc/aiedbg_env.sh" ]]; then
-                    # shellcheck disable=SC1091
-                    source "${AIEHLC_DIR}.aiehlc/aiedbg_env.sh"
-                fi
-            fi
             echo "Launching live schedule-debug server (--prettydebug)..."
             PD_ELF_ARGS=()
             if [ -f "${HOST_BUILD_DIR}/main.elf" ]; then
