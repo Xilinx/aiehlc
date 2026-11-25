@@ -30,14 +30,13 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffunction-sections -fdata-sections -fvi
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -ffunction-sections -fdata-sections -fvisibility=hidden")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -Wl,--icf=all -fuse-ld=gold")
 
-# LLVM/Clang/MLIR location: -DLLVM_INSTALL_DIR=..., else $ENV{LLVM_INSTALL_DIR}
-# (exported by script/setup.sh), else <main checkout>/thirdparty/llvm-project/build
-# (what script/llvm/build.sh produces; every git worktree of the repo shares
-# the main checkout's LLVM), else this tree's own thirdparty/llvm-project/build,
-# else an older sibling ../llvm-project/build, else /usr/local. If none of them holds a usable
-# LLVM (llvm-config + Clang/MLIR cmake packages), script/llvm/build.sh is run at
-# configure time to fetch and build LLVM 19.1.4 into AIEHLC_LLVM_SRC_DIR/build
-# (about an hour). -DAIEHLC_AUTO_BUILD_LLVM=OFF turns that into an error.
+# LLVM/Clang/MLIR 24+ (the .td files use LLVM 24 TableGen options): -DLLVM_INSTALL_DIR=...,
+# else $ENV{LLVM_INSTALL_DIR}, else the first usable candidate below. A usable LLVM has
+# llvm-config, the Clang/MLIR cmake packages and major version >= 24; an older one is skipped
+# (it stays at thirdparty/llvm-project for checkouts still on LLVM 19). If none is usable,
+# script/llvm/build.sh builds the pinned LLVM 24 into AIEHLC_LLVM_SRC_DIR/build (about an
+# hour, shared by every git worktree). -DAIEHLC_AUTO_BUILD_LLVM=OFF turns that into an error.
+set(AIEHLC_LLVM_MIN_MAJOR 24)
 option(AIEHLC_AUTO_BUILD_LLVM "Build LLVM with script/llvm/build.sh when none is found" ON)
 # Main checkout of this repo: the parent of `git rev-parse --git-common-dir`
 # (the same .git for every worktree). Not a git checkout -> this source tree.
@@ -52,8 +51,9 @@ if(_git_common_rc EQUAL 0 AND NOT "${_git_common_dir}" STREQUAL "")
     get_filename_component(_aiehlc_main_dir "${_git_common_dir}" DIRECTORY)
   endif()
 endif()
-set(_llvm_src_default "${_aiehlc_main_dir}/thirdparty/llvm-project")
-set(_llvm_src_own "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/llvm-project")
+set(_llvm_src_default "${_aiehlc_main_dir}/thirdparty/llvm-project-24")
+set(_llvm_src_own "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/llvm-project-24")
+set(_llvm_src_main19 "${_aiehlc_main_dir}/thirdparty/llvm-project")
 get_filename_component(_llvm_src_sibling "${CMAKE_CURRENT_SOURCE_DIR}/../llvm-project" ABSOLUTE)
 set(AIEHLC_LLVM_SRC_DIR "${_llvm_src_default}" CACHE PATH "llvm-project checkout used by the LLVM auto-build")
 # A build dir configured by an older CMakeLists caches an old default (the
@@ -61,7 +61,8 @@ set(AIEHLC_LLVM_SRC_DIR "${_llvm_src_default}" CACHE PATH "llvm-project checkout
 # the new shared default. An LLVM already built at either place is still found
 # through the candidate list below.
 if("${AIEHLC_LLVM_SRC_DIR}" STREQUAL "${_llvm_src_sibling}"
-   OR "${AIEHLC_LLVM_SRC_DIR}" STREQUAL "${_llvm_src_own}")
+   OR "${AIEHLC_LLVM_SRC_DIR}" STREQUAL "${_llvm_src_own}"
+   OR "${AIEHLC_LLVM_SRC_DIR}" STREQUAL "${_llvm_src_main19}")
   set(AIEHLC_LLVM_SRC_DIR "${_llvm_src_default}" CACHE PATH "llvm-project checkout used by the LLVM auto-build" FORCE)
 endif()
 
@@ -69,7 +70,15 @@ function(aiehlc_llvm_usable dir out)
   if(EXISTS "${dir}/bin/llvm-config"
      AND EXISTS "${dir}/lib/cmake/clang/ClangConfig.cmake"
      AND EXISTS "${dir}/lib/cmake/mlir/MLIRConfig.cmake")
-    set(${out} TRUE PARENT_SCOPE)
+    execute_process(COMMAND "${dir}/bin/llvm-config" --version OUTPUT_VARIABLE _ver
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    string(REGEX MATCH "^[0-9]+" _major "${_ver}")
+    if(_major AND NOT _major LESS AIEHLC_LLVM_MIN_MAJOR)
+      set(${out} TRUE PARENT_SCOPE)
+    else()
+      message(STATUS "Skipping LLVM ${dir} (${_ver}): aiehlc needs ${AIEHLC_LLVM_MIN_MAJOR}+")
+      set(${out} FALSE PARENT_SCOPE)
+    endif()
   else()
     set(${out} FALSE PARENT_SCOPE)
   endif()
@@ -82,9 +91,21 @@ if(DEFINED LLVM_INSTALL_DIR AND NOT "${LLVM_INSTALL_DIR}" STREQUAL "")
 elseif(DEFINED ENV{LLVM_INSTALL_DIR} AND NOT "$ENV{LLVM_INSTALL_DIR}" STREQUAL "")
   set(_llvm_explicit TRUE)
   set(_llvm_dir "$ENV{LLVM_INSTALL_DIR}")
-else()
+endif()
+# an LLVM 19 build cached by an older configure, or exported by an LLVM 19 environment
+if(_llvm_explicit AND EXISTS "${_llvm_dir}/bin/llvm-config")
+  aiehlc_llvm_usable("${_llvm_dir}" _ok)
+  if(NOT _ok)
+    set(_llvm_explicit FALSE)
+  endif()
+endif()
+if(NOT _llvm_explicit)
   set(_llvm_dir "")
-  foreach(_cand "${AIEHLC_LLVM_SRC_DIR}/build" "${_llvm_src_own}/build" "${_llvm_src_sibling}/build" "/usr/local")
+  foreach(_cand "${AIEHLC_LLVM_SRC_DIR}/build" "$ENV{AIEHLC_LLVM_BUILD}" "/scratch/staff/$ENV{USER}/llvm-project/build"
+                "${_llvm_src_own}/build" "${_llvm_src_main19}/build" "${_llvm_src_sibling}/build" "/usr/local")
+    if("${_cand}" STREQUAL "")
+      continue()
+    endif()
     aiehlc_llvm_usable("${_cand}" _ok)
     if(_ok)
       set(_llvm_dir "${_cand}")
@@ -96,13 +117,13 @@ endif()
 if(_llvm_explicit)
   aiehlc_llvm_usable("${_llvm_dir}" _ok)
   if(NOT _ok)
-    message(FATAL_ERROR "LLVM_INSTALL_DIR=${_llvm_dir} has no llvm-config + Clang/MLIR cmake "
+    message(FATAL_ERROR "LLVM_INSTALL_DIR=${_llvm_dir} has no llvm-config + Clang/MLIR 24+ cmake "
                         "packages. Fix the path, or unset it to let cmake build LLVM "
                         "(script/llvm/build.sh) into ${AIEHLC_LLVM_SRC_DIR}/build.")
   endif()
 elseif("${_llvm_dir}" STREQUAL "")
   if(NOT AIEHLC_AUTO_BUILD_LLVM)
-    message(FATAL_ERROR "No LLVM/Clang/MLIR found. Run: bash script/llvm/build.sh, "
+    message(FATAL_ERROR "No LLVM/Clang/MLIR 24+ found. Run: bash script/llvm/build.sh, "
                         "or pass -DLLVM_INSTALL_DIR=<llvm build>.")
   endif()
   # Fail before the (long) build if the LLVM location cannot be written:
@@ -121,7 +142,7 @@ elseif("${_llvm_dir}" STREQUAL "")
         "or use an existing LLVM build: cmake .. -DLLVM_INSTALL_DIR=<llvm build dir>")
     endif()
   endforeach()
-  message(STATUS "No LLVM found: building LLVM with script/llvm/build.sh into "
+  message(STATUS "No LLVM 24+ found: building LLVM with script/llvm/build.sh into "
                  "${AIEHLC_LLVM_SRC_DIR}/build (this takes a while)")
   execute_process(
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/script/llvm/build.sh" "${AIEHLC_LLVM_SRC_DIR}"
@@ -133,10 +154,11 @@ elseif("${_llvm_dir}" STREQUAL "")
   endif()
 endif()
 set(LLVM_INSTALL_DIR "${_llvm_dir}" CACHE PATH "Root of an LLVM/Clang/MLIR install" FORCE)
+unset(LLVM_CONFIG CACHE)
 message(STATUS "Found LLVM ${LLVM_INSTALL_DIR}/bin/")
 
 set(CMAKE_PREFIX_PATH "${LLVM_INSTALL_DIR}/bin/" ${CMAKE_PREFIX_PATH})
-find_program(LLVM_CONFIG ${LLVM_INSTALL_DIR}/bin/llvm-config REQUIRED)
+find_program(LLVM_CONFIG llvm-config PATHS "${LLVM_INSTALL_DIR}/bin" NO_DEFAULT_PATH REQUIRED)
 #find_package(LLVM REQUIRED CONFIG)
 
 message(STATUS "Found LLVM ${LLVM_CONFIG}")
