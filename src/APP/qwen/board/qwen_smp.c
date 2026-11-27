@@ -233,8 +233,9 @@ void qw_smp_run(qw_part_fn fn, void *ctx) {
     const int n = s_workers + 1;
     struct qs_job j = {fn, ctx, 0};
     __asm__ volatile("mrs %0, fpcr" : "=r"(j.fpcr));
-    for (int w = 0; w < s_workers; w++)
+    for (int w = 0; w < s_workers; w++) {
         post(w, tramp, &j, w + 1, n);
+    }
     fn(ctx, 0, n);
     for (int w = 0; w < s_workers; w++)
         wait_done(w, 0);

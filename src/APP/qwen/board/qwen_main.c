@@ -193,8 +193,12 @@ int main(void) {
     {
         const int nw = qw_smp_init(QW_WORKERS);
         printf("QW SMP %d worker core(s)\n", nw);
-        if (nw > 0)
+        if (nw > 0) {
             m.par = qw_smp_run;
+#ifdef QW_AIE
+            actx.par = qw_smp_run; /* the launch glue: x quantized in parts */
+#endif
+        }
     }
 #endif                                    /* drafts per step: verify 1 + QW_MTP_K tokens in one weight pass */
     const int stop[] = {248046, 248044};  /* <|im_end|>, <|endoftext|> */

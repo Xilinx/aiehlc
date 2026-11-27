@@ -132,3 +132,13 @@ qwen_ref.py: torch reference      AIE (persistent kernel): small-M GEMM -- int4 
     (37 GB/s, per-column DRAM-channel placement) 113 ms. With ~1.85 tokens per pass (k = 2) the DDR alone caps
     decode at ~11.5 tok/s today and ~16 tok/s at 37 GB/s, before any CPU time. 20 tok/s needs fewer bytes per
     token (lower-bit weights, a smaller model) or better drafts -- not reachable by scheduling alone.
+* 2026-11-27: worker A78 cores (`board/qwen_smp.c`, skill a78workercores): the six cores of clusters 1..3 run
+  DeltaNet's per-head pass and conv, the a / b projection, the MLP activation, the attention heads, the partial
+  commit's replay and the x quantization in parts. Tokens and MTP acceptance identical to the single-core run:
+  en / zh / poem 8.04 / 7.85 / 6.91 tok/s (single core, k = 2: 6.59 / 6.45 / 5.68), prefill 1.35 / 1.14 /
+  0.97 s. Per run: AIE launches 7.85 s of 9.18 s (85 %), glue 0.51 s, DeltaNet 0.39 s (was 1.89), attention
+  0.09 s (was 0.33). Tried and dropped: a worker scattering y while the next launch runs (wrong tokens: a
+  second core reading the output buffer sees stale lines at its tail; not root-caused).
+  With the CPU at 15 %, decode is the DDR read: 4.2 GB per verify pass at ~26 GB/s. Next levers: per-column
+  DRAM-channel placement of the weight reads (the PDI team's 30 -> 37 GB/s), fewer launches per pass (the
+  ~13 % fixed part of a launch), and anything that reads fewer bytes per token.
