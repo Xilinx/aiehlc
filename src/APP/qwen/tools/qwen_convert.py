@@ -19,7 +19,8 @@ Types:
             (src/APP/qwen/aie/qwen_gemv_kernel.cc), put into the DDR order the dataflow plan's shim BDs read by
             the compiler's own aiehlc_plan_arrange (--plan-header: the aiehlc_plan.h of the qwen_gemv library
             build), so the AIE reads the blob as it is and no order is written down here.
-  QW_I32    int32 (lm_perm: lm_head row -> token id, when lm_head's rows are in frequency order)
+  QW_I32    int32 (lm_perm: lm_head row -> token id, when lm_head's rows are in frequency order; q4g64.order: a
+            launch's natural chunk (row block x 4 + k chunk) -> its position in the arranged launch)
   QW_Q4R64  int4 rows (the embedding: one row looked up per token): per row, per 64 columns 32 B of nibbles
             (element j of the group in byte j / 2, the even one low) then a bf16 scale.
 
@@ -77,6 +78,7 @@ def pack_nibbles(q):
 
 LAUNCH_CHUNKS, CHUNK_BYTES = 1024, 8704  # one AIE launch: 256 row blocks x 4 k chunks
 ARRANGE = None  # aiehlc_plan_arrange of the qwen_gemv build (plan_arranger)
+LAUNCH_ORDER = None  # [natural chunk (row block x 4 + k chunk)] -> its position in an arranged launch
 
 
 def plan_arranger(header):
@@ -103,6 +105,9 @@ def plan_arranger(header):
     if not (ids == ids[:, :1]).all() or sorted(ids[:, 0].tolist()) != list(range(LAUNCH_CHUNKS)):
         sys.exit(f"{header}: aiehlc_plan_arrange(0) is not a permutation of {LAUNCH_CHUNKS} chunks of "
                  f"{CHUNK_BYTES} B -- not the qwen_gemv plan")
+    global LAUNCH_ORDER
+    LAUNCH_ORDER = np.zeros(LAUNCH_CHUNKS, dtype=np.int32)
+    LAUNCH_ORDER[ids[:, 0]] = np.arange(LAUNCH_CHUNKS, dtype=np.int32)
     return arrange
 
 
@@ -246,6 +251,8 @@ def main():
         W = W[perm]
         add("lm_perm", QW_I32, perm, to_i32)
     add("lm_head", QW_Q4G64, W, to_q4g64)
+    # the arranged launch's chunk order, for the CPU's Q4G64 reader (qwen_engine.c q4_chunk): no order written there
+    add("q4g64.order", QW_I32, torch.from_numpy(LAUNCH_ORDER.copy()), to_i32)
     mtp = not a.no_mtp and src.has("mtp.fc.weight")
     if mtp:
         add("mtp.fc", QW_Q4G64, g("mtp.fc.weight"), to_q4g64)

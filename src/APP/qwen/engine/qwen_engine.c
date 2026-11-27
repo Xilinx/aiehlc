@@ -44,6 +44,10 @@ float qw_f16(uint16_t h) {
     return r;
 }
 
+/* A launch's chunk order: natural chunk (row block x 4 + k chunk) -> its position, as the qwen_gemv plan arranged
+ * it (the blob's q4g64.order, from the compiler's aiehlc_plan_arrange). Set by qw_open_seg. */
+static const int32_t *g_q4_order;
+
 #define PROF_T0(m) double pt0_ = (m)->now ? (m)->now() : 0
 #define PROF_RE(m) pt0_ = (m)->now ? (m)->now() : 0
 #define PROF_ADD(m, k)                                                                                                 \
@@ -149,6 +153,12 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
     {
         qw_mat pm;
         m->lm_perm = find(blob, size, "lm_perm", &pm) ? NULL : (const int32_t *)pm.data;
+        qw_mat om;
+        if (find(blob, size, "q4g64.order", &om) || om.rows != 1024) {
+            snprintf(err, errn, "the blob has no q4g64.order (1024 entries): rebuild it with qwen_convert.py");
+            return -1;
+        }
+        g_q4_order = (const int32_t *)om.data;
     }
     if (m->mtp) {
         qw_layer *L = &m->mtp_layer;
@@ -198,6 +208,26 @@ int qw_open_seg(qw_model *m, const void *const *segs, int nseg, int max_ctx, int
     m->hid_pre = (float *)calloc((size_t)max_batch * m->hidden, sizeof(float));
     m->conv_ckpt = (float *)calloc((size_t)m->n_la * convc * (m->conv_k - 1), sizeof(float));
     m->ckpt_t = -1;
+    {
+        const size_t rs = (size_t)m->n_la * QW_MAX_SPEC, keyd = (size_t)m->la_kh * m->la_kd;
+        m->rec_k = (float *)calloc(rs * keyd, sizeof(float));
+        m->rec_kv = (float *)calloc(rs * m->la_vh * m->la_vd, sizeof(float));
+        m->rec_sig = (float *)calloc(rs * m->la_vh, sizeof(float));
+        m->rec_keep = (float *)calloc(rs * m->la_vh, sizeof(float));
+        m->rec_in = (float *)calloc(rs * convc, sizeof(float));
+        m->spec_k = 1;
+        m->dn_conv = (float *)calloc((size_t)max_batch * convc, sizeof(float));
+        m->dn_q = (float *)calloc((size_t)max_batch * keyd, sizeof(float));
+        m->dn_k = (float *)calloc((size_t)max_batch * keyd, sizeof(float));
+        if (!m->dn_conv || !m->dn_q || !m->dn_k) {
+            snprintf(err, errn, "out of memory for the DeltaNet scratch");
+            return -1;
+        }
+        if (!m->rec_k || !m->rec_kv || !m->rec_sig || !m->rec_keep || !m->rec_in) {
+            snprintf(err, errn, "out of memory for the speculative-step records");
+            return -1;
+        }
+    }
     if (m->mtp) {
         m->mtp_k = (float *)calloc((size_t)max_ctx * kvd, sizeof(float));
         m->mtp_v = (float *)calloc((size_t)max_ctx * kvd, sizeof(float));
@@ -219,6 +249,8 @@ void qw_close(qw_model *m) {
     free(m->x), free(m->xn), free(m->buf0), free(m->buf1), free(m->buf2), free(m->logits);
     free(m->hid), free(m->hid_pre), free(m->la_cur), free(m->la_sigma), free(m->conv_ckpt), free(m->mtp_k),
         free(m->mtp_v), free(m->mlogits);
+    free(m->rec_k), free(m->rec_kv), free(m->rec_sig), free(m->rec_keep), free(m->rec_in);
+    free(m->dn_conv), free(m->dn_q), free(m->dn_k);
     memset(m, 0, sizeof *m);
 }
 
@@ -249,12 +281,11 @@ static void quant_act(const float *x, int K, int8_t *q, float *s) {
 }
 
 /* the chunk holding group g of row block rb in a Q4G64 matrix: K slices slice-major, each slice's 4096-row
- * launches contiguous, a launch's 1024 chunks in the qwen_gemv stream order [pn][jj][pm] (qwen_convert.py) */
+ * launches contiguous, a launch's 1024 chunks in the plan's order (g_q4_order) */
 static const uint8_t *q4_chunk(const qw_mat *w, int rb, int g) {
     const int gs = QW_SLICE_K / QW_G, L = w->prow / 4096, s = g / gs, kc = (g % gs) / QW_CHUNK_G;
-    const int l = rb / 256, rbl = rb % 256, c = rbl / 16, u = rbl % 16, pm = c / 4, pn = c % 4;
-    const int jj = ((kc / 2) * 16 + u) * 2 + kc % 2;
-    return w->data + (((size_t)s * L + l) * 1024 + ((size_t)pn * 64 + jj) * 4 + pm) * QW_CHUNK_BYTES;
+    const int l = rb / 256, rbl = rb % 256;
+    return w->data + (((size_t)s * L + l) * 1024 + g_q4_order[rbl * 4 + kc]) * QW_CHUNK_BYTES;
 }
 
 static void matmul_rows(const qw_mat *w, const int8_t *xq, const float *xs, int n, float *y, int rb0, int rb1) {
@@ -402,6 +433,23 @@ static void embed_row(const qw_model *m, int tok, float *o) {
     }
 }
 
+/* the DeltaNet rank-1 update of one head, rows `kd` x `vd`: So = keep Si + (k / sig) kv^T. One function for the forward
+ * pass and qw_commit_partial's replay (noinline: the same instructions, so a replay is bit-exact) */
+__attribute__((noinline)) static void dn_update(qw_state_t *So, const qw_state_t *Si, const float *k, const float *kv,
+                                                float sig, float keep, int kd, int vd) {
+    for (int i = 0; i < kd; i++) {
+        const float ci = k[i] / sig;
+        const qw_state_t *row = Si + (size_t)i * vd;
+        qw_state_t *orow = So + (size_t)i * vd;
+        if (keep == 1.0f)
+            for (int j = 0; j < vd; j++)
+                orow[j] = row[j] + ci * kv[j];
+        else
+            for (int j = 0; j < vd; j++)
+                orow[j] = keep * row[j] + ci * kv[j];
+    }
+}
+
 /* linear attention for n tokens: m->xn (normed) -> m->buf2 (out_proj input -> output via matmul) */
 static void linear_attn(qw_model *m, int li, int n) {
     const qw_layer *L = &m->layer[li];
@@ -429,14 +477,17 @@ static void linear_attn(qw_model *m, int li, int n) {
     const float *cw = (const float *)L->conv.data, *Alog = (const float *)L->A_log.data;
     const float *dtb = (const float *)L->dt_bias.data, *nw = (const float *)L->la_norm.data;
     float *o = m->buf2; /* reused below as the out_proj input, then output */
-    static float conv[16384], qn[4096], kn[4096], core[8192];
+    /* phase 1, per token: causal conv1d + SiLU, l2norm q / k (the conv state advances token by token) */
+    const double tc0 = m->now ? m->now() : 0;
     for (int t = 0; t < n; t++) {
-        const float *in = qkvz + (size_t)t * wq, *z = in + convc, *a = ab + (size_t)t * 2 * vh, *b = a + vh;
-        /* tokens after the checkpoint read the live bank (first one) and write the speculative bank */
+        const float *in = qkvz + (size_t)t * wq;
+        float *conv = m->dn_conv + (size_t)t * convc, *qn = m->dn_q + (size_t)t * keyd,
+              *kn = m->dn_k + (size_t)t * keyd;
         const int spec = m->ckpt_t >= 0 && t > m->ckpt_t;
-        qw_state_t *S_in = spec && t > m->ckpt_t + 1 ? Sspec : Slive, *S_out = spec ? Sspec : Slive;
-        float *G_in = spec && t > m->ckpt_t + 1 ? Gspec : Glive, *G_out = spec ? Gspec : Glive;
-        const double tc0 = m->now ? m->now() : 0;
+        const int rs = spec ? t - m->ckpt_t - 1 : -1; /* the record slot of a speculative token */
+        const size_t rbase = (size_t)m->slot[li] * QW_MAX_SPEC + (rs >= 0 ? rs : 0);
+        if (rs >= 0 && rs < QW_MAX_SPEC)
+            memcpy(m->rec_in + rbase * convc, in, sizeof(float) * convc);
         for (int c = 0; c < convc; c++) { /* causal conv1d over [state, x] + SiLU, shift the state */
             float *st = cs + (size_t)c * (K - 1), acc = cw[c * K + K - 1] * in[c];
             for (int j = 0; j < K - 1; j++)
@@ -456,16 +507,34 @@ static void linear_attn(qw_model *m, int li, int n) {
             for (int i = 0; i < kd; i++)
                 qn[h * kd + i] = conv[h * kd + i] * rq, kn[h * kd + i] = conv[keyd + h * kd + i] * rk;
         }
-        const double tc1 = m->now ? m->now() : 0;
-        if (m->now)
-            m->prof[QW_P_DN_CONV] += tc1 - tc0;
-        for (int h = 0; h < vh; h++) {
-            const int hk = h / (vh / kh);
-            const float *q = qn + hk * kd, *k = kn + hk * kd, *v = conv + 2 * keyd + h * vd;
+        if (rs >= 0 && rs < QW_MAX_SPEC)
+            memcpy(m->rec_k + rbase * keyd, kn, sizeof(float) * keyd);
+        if (t == m->ckpt_t) /* speculative decoding: the conv state after the last token known to be kept */
+            memcpy(m->conv_ckpt + (size_t)m->slot[li] * convc * (K - 1), cs, sizeof(float) * convc * (K - 1));
+    }
+    const double tc1 = m->now ? m->now() : 0;
+    if (m->now)
+        m->prof[QW_P_DN_CONV] += tc1 - tc0;
+    /* phase 2, per head then per token: the head's state (kd x vd) stays in cache across the forward's tokens */
+    for (int h = 0; h < vh; h++) {
+        const int hk = h / (vh / kh);
+        const qw_state_t *Slh = Slive + (size_t)h * kd * vd;
+        qw_state_t *Sph = Sspec + (size_t)h * kd * vd;
+        for (int t = 0; t < n; t++) {
+            const float *z = qkvz + (size_t)t * wq + convc, *a = ab + (size_t)t * 2 * vh, *b = a + vh;
+            const float *conv = m->dn_conv + (size_t)t * convc;
+            const float *q = m->dn_q + (size_t)t * keyd + hk * kd, *k = m->dn_k + (size_t)t * keyd + hk * kd;
+            const float *v = conv + 2 * keyd + h * vd;
+            /* tokens after the checkpoint read the live bank (first one) and write the speculative bank */
+            const int spec = m->ckpt_t >= 0 && t > m->ckpt_t;
+            const qw_state_t *Si = spec && t > m->ckpt_t + 1 ? Sph : Slh;
+            qw_state_t *So = spec ? Sph : (qw_state_t *)Slh;
+            float *G_in = spec && t > m->ckpt_t + 1 ? Gspec : Glive, *G_out = spec ? Gspec : Glive;
+            const int rs = spec ? t - m->ckpt_t - 1 : -1;
+            const int rec = rs >= 0 && rs < QW_MAX_SPEC;
+            const size_t rbase = (size_t)m->slot[li] * QW_MAX_SPEC + (rec ? rs : 0);
             const float beta = sigm(b[h]), decay = expf(-expf(Alog[h]) * softplus(a[h] + dtb[h]));
-            const qw_state_t *Si = S_in + (size_t)h * kd * vd;
-            qw_state_t *So = S_out + (size_t)h * kd * vd;
-            float kv[256], *out = core + h * vd;
+            float kv[256], *out = o + (size_t)t * vald + h * vd;
             /* lazy decay: the state is sigma x Sm. With sigma' = decay sigma:
              *   kv  = (v - sigma' Sm^T k) beta,   out = sigma' Sm^T q + kv (k . q)   (S'^T q, S' = decay S + k kv^T)
              *   Sm' = Sm + (k / sigma') kv^T      (one FMA per element; the decay multiply is on sigma only) */
@@ -486,29 +555,20 @@ static void linear_attn(qw_model *m, int li, int n) {
                 kv[j] = (v[j] - (keep * sig) * kv[j]) * beta;
                 out[j] = (keep * sig) * qq[j] + kv[j] * kq;
             }
-            for (int i = 0; i < kd; i++) { /* pass 2 (read + write): the rank-1 update */
-                const float ci = k[i] / sig;
-                const qw_state_t *row = Si + (size_t)i * vd;
-                qw_state_t *orow = So + (size_t)i * vd;
-                if (keep == 1.0f)
-                    for (int j = 0; j < vd; j++)
-                        orow[j] = row[j] + ci * kv[j];
-                else
-                    for (int j = 0; j < vd; j++)
-                        orow[j] = keep * row[j] + ci * kv[j];
-            }
+            dn_update(So, Si, k, kv, sig, keep, kd, vd); /* pass 2 (read + write): the rank-1 update */
             G_out[h] = sig;
+            if (rec) { /* a speculative token: what a replay needs (qw_commit_partial) */
+                memcpy(m->rec_kv + rbase * vald + (size_t)h * vd, kv, sizeof(float) * vd);
+                m->rec_sig[rbase * vh + h] = sig, m->rec_keep[rbase * vh + h] = keep;
+            }
             rmsnorm(out, out, nw, vd, m->eps, 0);
             float zg[256];
             silu_vec(zg, z + h * vd, out, vd); /* silu(z) * out */
             memcpy(out, zg, sizeof(float) * vd);
         }
-        if (m->now)
-            m->prof[QW_P_DN_HEADS] += m->now() - tc1;
-        memcpy(o + (size_t)t * vald, core, sizeof(float) * vald);
-        if (t == m->ckpt_t) /* speculative decoding: the conv state after the last token known to be kept */
-            memcpy(m->conv_ckpt + (size_t)m->slot[li] * convc * (K - 1), cs, sizeof(float) * convc * (K - 1));
     }
+    if (m->now)
+        m->prof[QW_P_DN_HEADS] += m->now() - tc1;
     memcpy(m->buf1, o, sizeof(float) * (size_t)n * vald);
     PROF_ADD(m, QW_P_DELTANET);
     PROF_RE(m);
@@ -645,6 +705,48 @@ void qw_commit(qw_model *m) {
         m->la_cur[i] ^= 1;
 }
 
+void qw_commit_partial(qw_model *m, int j, int nspec) {
+    if (j >= nspec) {
+        qw_commit(m);
+        return;
+    }
+    qw_rollback(m); /* the conv state back to the checkpoint, the live bank = the state after it */
+    if (j <= 0)
+        return;
+    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh, K = m->conv_k;
+    const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald;
+    const size_t ssz = (size_t)vh * kd * vd, bank = (size_t)m->n_la * ssz, gbank = (size_t)m->n_la * vh;
+    for (int li = 0; li < m->layers; li++) {
+        if (m->layer[li].full)
+            continue;
+        const int sl = m->slot[li], cur = m->la_cur[sl];
+        qw_state_t *Slive = m->la_state + cur * bank + (size_t)sl * ssz,
+                   *Sspec = m->la_state + (1 - cur) * bank + (size_t)sl * ssz;
+        float *Gspec = m->la_sigma + (1 - cur) * gbank + (size_t)sl * vh;
+        float *cs = m->conv_state + (size_t)sl * convc * (K - 1);
+        for (int r = 0; r < j; r++) { /* the forward's updates of the kept tokens, in its order */
+            const size_t rbase = (size_t)sl * QW_MAX_SPEC + r;
+            const float *rk = m->rec_k + rbase * keyd, *rkv = m->rec_kv + rbase * vald;
+            const float *rsig = m->rec_sig + rbase * vh, *rkeep = m->rec_keep + rbase * vh;
+            for (int h = 0; h < vh; h++) {
+                const int hk = h / (vh / kh);
+                const qw_state_t *Si = (r == 0 ? Slive : Sspec) + (size_t)h * kd * vd;
+                dn_update(Sspec + (size_t)h * kd * vd, Si, rk + hk * kd, rkv + (size_t)h * vd, rsig[h], rkeep[h], kd,
+                          vd);
+                Gspec[h] = rsig[h];
+            }
+            const float *in = m->rec_in + rbase * convc; /* the conv state: shift the token's input in */
+            for (int c = 0; c < convc; c++) {
+                float *st = cs + (size_t)c * (K - 1);
+                for (int q = 0; q < K - 2; q++)
+                    st[q] = st[q + 1];
+                st[K - 2] = in[c];
+            }
+        }
+    }
+    qw_commit(m);
+}
+
 void qw_rollback(qw_model *m) { /* the live DeltaNet bank still holds the state after ckpt_t */
     const size_t convc = (size_t)2 * m->la_kh * m->la_kd + (size_t)m->la_vh * m->la_vd;
     memcpy(m->conv_state, m->conv_ckpt, sizeof(float) * (size_t)m->n_la * convc * (m->conv_k - 1));
@@ -728,30 +830,39 @@ int qw_generate(qw_model *m, const int *prompt, int n, int ngen, int spec, const
             emit(ctx, t), st->emitted++;
             continue;
         }
-        const int d = qw_mtp(m, &t, last, 1, pos - 1 + m->mtp_pos_off, 1);
-        const int toks[2] = {t, d};
-        st->drafted++;
-        if (pos + 2 > m->max_ctx || qw_forward_ex(m, toks, 2, pos, 2, 0))
-            break;
-        const int a0 = qw_token(m, m->logits, m->vocab);
-        const float *hsrc = m->mtp_hid_pre ? m->hid_pre : m->hid;
-        if (a0 == d) { /* the draft holds: two tokens for one weight pass */
-            qw_commit(m);
-            st->accepted++;
-            emit(ctx, d), st->emitted++;
-            if (is_stop(d, stop, nstop) || st->emitted >= ngen)
-                break;
-            t = qw_token(m, m->logits + m->vocab, m->vocab);
-            memcpy(last, hsrc + Hd, sizeof(float) * Hd);
-            if (m->mtp_fill) /* the pair (d, hidden of t) the draft skipped: keeps the MTP's attention gap-free */
-                qw_mtp(m, &d, m->hid_pre == hsrc ? m->hid_pre : hsrc, 1, pos + m->mtp_pos_off, 0);
-            pos += 2;
-        } else { /* drop the draft: back to the state after t */
-            qw_rollback(m);
-            t = a0;
-            memcpy(last, hsrc, sizeof(float) * Hd);
-            pos += 1;
+        /* k drafts: the MTP chained on its own output hidden (pre-norm), then one verify pass over [t, d1..dk] */
+        const int k = m->spec_k < 1 ? 1 : m->spec_k > QW_MAX_SPEC ? QW_MAX_SPEC : m->spec_k;
+        int toks[QW_MAX_SPEC + 1];
+        float *dh = m->hid_pre + (size_t)(B - 1) * Hd; /* scratch row for the chained hidden (B >= 2) */
+        toks[0] = t;
+        const float *hsrc0 = last;
+        int nd = 0;
+        for (int i = 0; i < k && pos + 1 + i <= m->max_ctx; i++) {
+            toks[1 + i] = qw_mtp(m, &toks[i], hsrc0, 1, pos - 1 + i + m->mtp_pos_off, 1);
+            memcpy(dh, m->x, sizeof(float) * Hd); /* the MTP layer's output: the next draft's hidden */
+            hsrc0 = dh;
+            nd++;
         }
+        st->drafted += nd;
+        if (pos + 1 + nd > m->max_ctx || qw_forward_ex(m, toks, 1 + nd, pos, 1 + nd, 0))
+            break;
+        const float *hsrc = m->mtp_hid_pre ? m->hid_pre : m->hid;
+        int j = 0, stopped = 0;
+        while (j < nd && qw_token(m, m->logits + (size_t)j * m->vocab, m->vocab) == toks[1 + j]) {
+            j++;
+            st->accepted++;
+            emit(ctx, toks[j]), st->emitted++;
+            if (is_stop(toks[j], stop, nstop) || st->emitted >= ngen) {
+                stopped = 1;
+                break;
+            }
+        }
+        if (stopped)
+            break;
+        qw_commit_partial(m, j, nd); /* the state after token j of the pass */
+        t = qw_token(m, m->logits + (size_t)j * m->vocab, m->vocab);
+        memcpy(last, hsrc + (size_t)j * Hd, sizeof(float) * Hd);
+        pos += j + 1;
         emit(ctx, t), st->emitted++;
     }
     st->decode_s = (now ? now() : 0) - t1;

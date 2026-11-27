@@ -26,7 +26,14 @@
 
 #define QG_K 4096
 #define QG_M 4
-#define QG_U 16
+#ifndef QG_MR /* the mesh: QG_MR rows x QG_MC columns of cores, QG_MR x QG_MC x QG_U = 256 row blocks */
+#define QG_MR 4
+#endif
+#ifndef QG_MC
+#define QG_MC 4
+#endif
+#define QG_U (256 / (QG_MR * QG_MC)) /* row blocks per core */
+#define QG_PCOL_END (2 + QG_MC)      /* partition columns 2 .. 2 + QG_MC: the control-packet column + the mesh */
 #define QG_CH 4
 #define QG_CB 8704
 #define QG_XB 17408
@@ -55,6 +62,45 @@
                         aie::mul(wsf_, (xs)[2]).to_vector<float>(), aie::mul(wsf_, (xs)[3]).to_vector<float>());       \
         acc = aie::mac(acc, cf_, sv_);                                                                                 \
     } while (0)
+#ifdef QG_NOCOMPUTE /* diagnostic: the same data movement, no math (measures the DMA path; results are wrong) */
+#undef QG_GROUP
+#define QG_GROUP(acc, wt, ws, xt, xs) (void)(wt)
+#endif
+#if defined(QG_EPI2) || defined(QG_EPI3) /* epilogue experiments: the scales as whole 64-lane vectors */
+#undef QG_GROUP
+#define QG_SV_(ws, xs, wsr_, xsr_)                                                                                     \
+    const aie::vector<float, 16> wsf_ =                                                                                \
+        aie::accum<accfloat, 16>(aie::load_v<16>((const bfloat16 *)(ws))).to_vector<float>();                          \
+    const aie::vector<float, 64> wsr_ = aie::concat(wsf_, wsf_, wsf_, wsf_);                                           \
+    const aie::vector<float, 64> xsr_ =                                                                                \
+        aie::concat(aie::broadcast<float, 16>((xs)[0]), aie::broadcast<float, 16>((xs)[1]),                            \
+                    aie::broadcast<float, 16>((xs)[2]), aie::broadcast<float, 16>((xs)[3]))
+#define QG_MM_(mm_, wt, xt)                                                                                            \
+    aie::mmul<4, 16, 16, int8_t, int4> mm_;                                                                            \
+    mm_.mul(aie::load_v<64>(xt), aie::load_v<128>(wt).cast_to<int4>());                                                \
+    mm_.mac(aie::load_v<64>((xt) + 64), aie::load_v<128>((wt) + 128).cast_to<int4>());                                 \
+    mm_.mac(aie::load_v<64>((xt) + 128), aie::load_v<128>((wt) + 256).cast_to<int4>());                                \
+    mm_.mac(aie::load_v<64>((xt) + 192), aie::load_v<128>((wt) + 384).cast_to<int4>())
+#if defined(QG_EPI2)
+#define QG_GROUP(acc, wt, ws, xt, xs)                                                                                  \
+    do {                                                                                                               \
+        QG_MM_(mm_, wt, xt);                                                                                           \
+        QG_SV_(ws, xs, wsr_, xsr_);                                                                                    \
+        const aie::vector<float, 64> cf_ = aie::to_float(mm_.to_vector<int32_t>(), 0);                                 \
+        acc = aie::mac(acc, aie::mul(cf_, xsr_).to_vector<float>(), wsr_);                                             \
+    } while (0)
+#else /* QG_EPI3: native bf16 multiplies into the fp32 accumulator (approximate: bounds the epilogue's cost) */
+#define QG_GROUP(acc, wt, ws, xt, xs)                                                                                  \
+    do {                                                                                                               \
+        QG_MM_(mm_, wt, xt);                                                                                           \
+        QG_SV_(ws, xs, wsr_, xsr_);                                                                                    \
+        const aie::vector<bfloat16, 64> cb_ = aie::to_float<bfloat16>(mm_.to_vector<int32_t>(), 0);                    \
+        const aie::vector<bfloat16, 64> sb_ =                                                                          \
+            aie::to_vector<bfloat16>(aie::accum<accfloat, 64>(aie::mul(wsr_, xsr_)));                                  \
+        acc = aie::mac(acc, cb_, sb_);                                                                                 \
+    } while (0)
+#endif
+#endif
 #define QG_ACC_LOAD(acc, p) aie::accum<accfloat, 64> acc(aie::load_v<64>(p))
 #define QG_ACC_SAVE(p, acc) aie::store_v((p), (acc).to_vector<float>())
 #define QG_COPY_OUT(o, p) aie::store_v((float *)(o), aie::load_v<64>(p))
@@ -82,13 +128,13 @@
 #define QG_COPY_OUT(o, p) memcpy((o), (p), QG_YB)
 #endif
 
-// Core c = 4 pm + pn computes row blocks c * QG_U + u, u < QG_U, each over its QG_CH K chunks; the QG_U
+// Core c = QG_MC pm + pn computes row blocks c * QG_U + u, u < QG_U, each over its QG_CH K chunks; the QG_U
 // accumulators stay in core memory. x holds the K groups g = 0..63 in two halves of 32 (tiles, then scales).
 __global__ void qwen_gemv(aie::port<input_window_int8 *, aie::shape<QG_NCH, QG_CB>> w,
                           aie::port<input_window_int8 *, aie::shape<1, QG_XB>> x,
                           aie::port<output_window_int8 *, aie::shape<QG_NRB, QG_YB>> y) {
     const int pm = aie::program_id(0), pn = aie::program_id(1);
-    const int c = pm * 4 + pn;
+    const int c = pm * QG_MC + pn;
     alignas(64) static float accs[QG_U * 64];
     for (int i = 0; i < QG_U * 64; i++)
         accs[i] = 0;
@@ -121,6 +167,6 @@ extern "C" void qwen_gemv_launch(int8_t *w, int8_t *x, int8_t *y) {
     __Runtime_ctrl_pmap_enable(0);
     aieSetDevice(0);
     aieArray device;
-    aieMesh mesh = device.partition({2, 6, 0, 6}, 4, 4); // + the control-packet column
+    aieMesh mesh = device.partition({2, QG_PCOL_END, 0, 6}, QG_MR, QG_MC); // + the control-packet column
     qwen_gemv<<<mesh>>>(w, x, y);
 }

@@ -1,3 +1,4 @@
+#include <set>
 #include <map>
 /******************************************************************************
  * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
@@ -230,7 +231,8 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     SmallVector<dmaphop::tile, 4> coreTiles;
     SmallVector<Value, 4> corePortsInValues;
     SmallVector<dmaphop::port, 4> corePortsOutOps;
-    
+
+    std::optional<int> pktRunBase; // a Pull flow: the first of its cores' consecutive packet ids
     for (int i = 0; i < coreGroup.getCoreCount(); ++i) {
         // Use core_start_row as the base for core tile row calculation,
         // and partColOffset to convert mesh-relative col to absolute col
@@ -259,7 +261,12 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
         // hop chaining and don't need pkt_ids (saves scarce 5-bit pkt_id pool).
         mlir::IntegerAttr pktIdAttr = nullptr;
         if (direction == DataflowDirection::Pull) {
-            auto pktId = router.getRM()->allocatePktId(-1);
+            // the gather's cores are addressed base + index by the host BDs and the kernel (basePacketId + t), so
+            // the group takes a run of consecutive ids: one id at a time could step over a reserved id (16 with
+            // the control plane on) and leave the later cores' packets unmatched -- a hang (2 x 8 mesh)
+            if (i == 0)
+                pktRunBase = router.getRM()->allocatePktIdRun(coreGroup.getCoreCount(), -1);
+            std::optional<int> pktId = pktRunBase ? std::optional<int>(*pktRunBase + i) : std::nullopt;
             if (!pktId) { // a release build has no assert: this used to throw bad_optional_access
                 llvm::errs() << "[DmapToDmaphop] ERROR: out of packet ids (5-bit field, ids 1..31 less the control "
                                 "plane's): every core of a packet-switched output takes one -- this output's core "
@@ -336,6 +343,19 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     Point targetCoreTile = (direction == DataflowDirection::Push) 
                            ? coreTilePoints[0]                      // first tile for push
                            : coreTilePoints[coreTilePoints.size() - 1];  // last tile for pull
+    // A gather of more than 4 cores takes one shim BD per core (out-of-order receive). Two such gathers on one
+    // shim exceed its 16 BDs (a 2 x 8 mesh: both rows' gathers ended in the last column), so a wide gather goes to
+    // a column of its own cores that holds no gather yet. Groups of <= 4 keep the rule above.
+    static const void *pullRm = nullptr;
+    static std::set<int> pullCols; // shim columns already holding a gather (this build's ResourceMgr)
+    if (pullRm != rm.get())
+        pullRm = rm.get(), pullCols.clear();
+    if (direction == DataflowDirection::Pull && coreTilePoints.size() > 4)
+        for (size_t k = coreTilePoints.size(); k-- > 0;)
+            if (!pullCols.count(coreTilePoints[k].c)) {
+                targetCoreTile = coreTilePoints[k];
+                break;
+            }
     std::optional<TypeBasedTileLoc> dstcoreloc(TypeBasedTileLoc{TileType::Core, targetCoreTile});
     
     // Determine DMA direction based on dataflow direction
@@ -355,6 +375,8 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     auto dio = planned ? router.createDataIOAtPoint(dioNameStream.str(), Point{0, targetCoreTile.c}, dmaDirection, 0)
                        : router.createDataIO(dioNameStream.str(), dstcoreloc, dmaDirection);
     int shimcol = dio->colpos();
+    if (direction == DataflowDirection::Pull)
+        pullCols.insert(shimcol);
     int dioid = dio->id();
     int channel = dio->channel();
     

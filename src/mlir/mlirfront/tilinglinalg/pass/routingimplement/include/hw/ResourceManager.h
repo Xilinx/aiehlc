@@ -648,6 +648,9 @@ public:
 
   // Global pkt_id pool management (5-bit AIE field, valid 0-31)
   std::optional<int> allocatePktId(int ownerId = -1);
+  // The lowest free run of n consecutive ids (a gather's cores are addressed base + index: the run may not
+  // straddle a reserved or used id). nullopt when no such run is free.
+  std::optional<int> allocatePktIdRun(int n, int ownerId = -1);
   bool releasePktId(int pktId, int ownerId = -1);
   bool isPktIdFree(int pktId) const;
 

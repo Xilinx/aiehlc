@@ -67,6 +67,14 @@ typedef struct {
      * (qw_commit makes it live, qw_rollback drops it); the conv state is checkpointed by copy */
     float *conv_ckpt;
     int ckpt_t;
+    /* what the tokens after ckpt_t did to each DeltaNet layer, to keep only the first j of them
+     * (qw_commit_partial): [la layer][QW_MAX_SPEC] x (k: key dims, kv: value dims, sig / keep: v heads, in: conv
+     * channels) */
+    float *rec_k, *rec_kv, *rec_sig, *rec_keep, *rec_in;
+    int spec_k; /* drafts per speculative step, 1 .. QW_MAX_SPEC (qw_generate) */
+    /* DeltaNet scratch, [max_batch] x (conv channels / key dims / key dims): a forward's tokens, so the head loop
+     * can run outside the token loop (one pass over each head's state per forward) */
+    float *dn_conv, *dn_q, *dn_k;
     /* MTP (multi-token prediction) head: one full-attention layer with its own KV cache */
     qw_layer mtp_layer;
     qw_mat mtp_fc, mtp_norm_e, mtp_norm_h, mtp_norm;
@@ -95,7 +103,8 @@ enum {
     QW_P_N
 };
 
-#define QW_MAX_LOG 2
+#define QW_MAX_LOG 4  /* logits rows of one forward: the verified tokens of a speculative step */
+#define QW_MAX_SPEC 3 /* drafts per speculative step (QW_MAX_LOG - 1) */
 
 /* Bind a blob in memory (not copied). Returns 0, or -1 with a message in err. */
 int qw_open(qw_model *m, const void *blob, size_t size, int max_ctx, int max_batch, char *err, size_t errn);
@@ -111,6 +120,9 @@ int qw_forward_ex(qw_model *m, const int *tok, int n, int pos, int nlog, int ckp
 /* After a qw_forward_ex with ckpt_t >= 0: keep its tokens after ckpt_t (commit) or drop them (rollback). */
 void qw_commit(qw_model *m);
 void qw_rollback(qw_model *m);
+/* After a qw_forward_ex with ckpt_t = 0 over 1 + nspec tokens: keep the first j tokens after the checkpoint (j = 0:
+ * qw_rollback, j = nspec: qw_commit); the DeltaNet state is replayed bit-exactly from the recorded updates. */
+void qw_commit_partial(qw_model *m, int j, int nspec);
 /* MTP: n pairs (next token tok[i], hidden hid[i] of the token before it at position pos + i); fills the MTP
  * KV cache and, when want, returns the argmax of the last pair's logits (m->mlogits): the draft. */
 int qw_mtp(qw_model *m, const int *tok, const float *hid, int n, int pos, int want);
