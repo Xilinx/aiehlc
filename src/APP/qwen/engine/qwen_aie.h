@@ -31,6 +31,8 @@ typedef struct {
      * (qwen_gemv_put_x: the generated aiehlc_plan_arrange -- the mesh shape decides the copies) */
     int (*put_x)(const int8_t *x, int8_t *dst);
     int8_t *xstage;
+    /* optional worker cores (the board's qw_smp_run): the x quantization in parts */
+    void (*par)(void (*fn)(void *ctx, int part, int nparts), void *ctx);
     float *ybuf;  /* QA_YB, written by the AIE */
     int ycached;  /* invalidate ybuf before reading it */
     int xcached;  /* xbuf is cached memory: clean it (qw_dcache_flush) before each launch set */

@@ -20,10 +20,16 @@ __attribute__((weak)) void qw_dcache_flush(intptr_t adr, intptr_t len) { (void)a
 /* the kernel's x: two halves of 32 K groups, each [32][4][QA_M][16] int8 then [32][QA_M] fp32 scales, repeated
  * `copies` times (one per mesh column). Only tokens m < n are written: the kernel computes all QA_M token
  * slots, but the glue reads back only the first n, so the other slots may hold anything. */
+static void prep_groups(const float *x, int K, int n, int s, int8_t *xbuf, int copies, int g0, int g1);
 void qa_prep_x(const float *x, int K, int n, int s, int8_t *xbuf, int copies) {
+    prep_groups(x, K, n, s, xbuf, copies, 0, QA_K / 64);
+}
+
+/* K groups g0 .. g1 - 1 of qa_prep_x (groups are independent) */
+static void prep_groups(const float *x, int K, int n, int s, int8_t *xbuf, int copies, int g0, int g1) {
     for (int m = 0; m < n; m++) {
         const float *xm = x + (size_t)m * K + (size_t)s * QA_K;
-        for (int g = 0; g < QA_K / 64; g++) {
+        for (int g = g0; g < g1; g++) {
             float a = 0;
 #ifdef __aarch64__
             float32x4_t mx = vdupq_n_f32(0.0f);
@@ -69,6 +75,46 @@ void qa_prep_x(const float *x, int K, int n, int s, int8_t *xbuf, int copies) {
     }
 }
 
+struct prep_job {
+    const float *x;
+    int K, n, s;
+    int8_t *xbuf;
+};
+static void prep_part(void *c, int part, int nparts) {
+    const struct prep_job *j = (const struct prep_job *)c;
+    const int G = QA_K / 64;
+    prep_groups(j->x, j->K, j->n, j->s, j->xbuf, 1, G * part / nparts, G * (part + 1) / nparts);
+}
+
+/* one launch's y into the matmul's output: rows l * QA_ROWS .., tokens t0 .. t0 + nt - 1 (slice 0 stores, the
+ * later K slices add) */
+struct scat_job {
+    qa_ctx *a;
+    const float *ybuf;
+    float *y;
+    int R, l, s, t0, nt;
+};
+static void scatter(void *c, int part, int nparts) {
+    (void)part, (void)nparts;
+    const struct scat_job *j = (const struct scat_job *)c;
+    if (j->a->ycached)
+        qw_dcache_invalidate((intptr_t)j->ybuf, QA_YB); /* (an uncached ybuf skips this) */
+    for (int rb = 0; rb < QA_ROWS / 16; rb++) {
+        const int row0 = j->l * QA_ROWS + rb * 16;
+        if (row0 >= j->R)
+            break;
+        for (int m = 0; m < j->nt; m++) {
+            const float *src = j->ybuf + ((size_t)rb * QA_M + m) * 16;
+            float *dst = j->y + (size_t)(j->t0 + m) * j->R + row0;
+            if (j->s == 0)
+                memcpy(dst, src, sizeof(float) * 16);
+            else
+                for (int i = 0; i < 16; i++)
+                    dst[i] += src[i];
+        }
+    }
+}
+
 void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) {
     qa_ctx *a = (qa_ctx *)ctx;
     if (w->type != QW_Q4G64 || w->cols % QA_K || w->prow % QA_ROWS) {
@@ -83,7 +129,11 @@ void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
             double c0 = a->now ? a->now() : 0;
             int xbytes = QA_XCOPIES * QA_XB;
             if (a->put_x) {
-                qa_prep_x(x + (size_t)t0 * w->cols, w->cols, nt, s, a->xstage, 1);
+                struct prep_job pj = {x + (size_t)t0 * w->cols, w->cols, nt, s, a->xstage};
+                if (a->par)
+                    a->par(prep_part, &pj);
+                else
+                    prep_part(&pj, 0, 1);
                 xbytes = a->put_x(a->xstage, a->xbuf);
             } else
                 qa_prep_x(x + (size_t)t0 * w->cols, w->cols, nt, s, a->xbuf, QA_XCOPIES);
@@ -96,22 +146,10 @@ void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
                 a->launch((int8_t *)(w->data + s * slice_bytes + l * launch_bytes), a->xbuf, (int8_t *)a->ybuf);
                 a->launches++;
                 const double t2 = a->now ? a->now() : 0;
-                if (a->ycached)
-                    qw_dcache_invalidate((intptr_t)a->ybuf, QA_YB); /* (an uncached ybuf skips this) */
-                for (int rb = 0; rb < QA_ROWS / 16; rb++) {
-                    const int row0 = l * QA_ROWS + rb * 16;
-                    if (row0 >= R)
-                        break;
-                    for (int m = 0; m < nt; m++) {
-                        const float *src = a->ybuf + ((size_t)rb * QA_M + m) * 16;
-                        float *dst = y + (size_t)(t0 + m) * R + row0;
-                        if (s == 0)
-                            memcpy(dst, src, sizeof(float) * 16);
-                        else
-                            for (int i = 0; i < 16; i++)
-                                dst[i] += src[i];
-                    }
-                }
+                /* scattered here, by the core that launched: a worker core reading y (or the next launch started
+                 * at once) saw stale lines at the tail of the buffer -- see doc/plan/qwen_palmyra.md, 2026-11-27 */
+                const struct scat_job j = {a, a->ybuf, y, R, l, s, t0, nt};
+                scatter((void *)&j, 0, 1);
                 if (a->now)
                     a->aie_s += t2 - t1, a->cpu_s += a->now() - t2;
             }

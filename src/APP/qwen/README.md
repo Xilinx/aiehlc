@@ -13,10 +13,10 @@ Measured on a farm VEK385_2 (farm board palmyra-14, 2026-11-26/27, 1 GHz AIE, we
 
 | | |
 |---|---|
-| decode | **5.3–6.5 tok/s**, depending on the prompt (MTP acceptance 47–66 %) |
-| end to end on the board | ~5 tok/s (prefill 1.5–2 s for a 20–27 token prompt) |
+| decode | **6.9–8.0 tok/s**, depending on the prompt (two MTP drafts per verify pass, six worker A78 cores) |
+| end to end on the board | ~6–7 tok/s (prefill 1.0–1.35 s for a 20–27 token prompt) |
 | one 4096 x 4096 AIE launch | 0.355 ms (persistent kernel), ~25 GB/s of weights |
-| per decode step (~250 ms) | AIE ~190 ms (verify 477 launches + draft ~19), CPU ~24 ms per token (DeltaNet 13 ms) |
+| per decode step (~230 ms) | AIE ~85 % (verify 477 launches + the drafts), CPU ~15 % on 7 cores |
 | AIE GEMM, weights streamed / activations resident, Qwen shapes | 85–87 % of the int8 peak (goal 1, GEMMOP chapter 12) |
 
 The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../doc/plan/qwen_palmyra.md).
@@ -37,6 +37,7 @@ The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../do
 | | `qwen_blob.h` | the blob format |
 | | `qwen_x86.c` | the engine on x86 (AIE emulated / CPU / null modes) |
 | `board/` | `qwen_main.c` | the baremetal app: open the blob segments, prefill, generate, `QWT <id>` per token, `QW PERF / PROF / AIE` lines |
+| | `qwen_smp.c/.h` | worker A78 cores (clusters 1..3) for the engine's CPU parts: a resident stub + mailbox, reused across app loads (skill **a78workercores**) |
 | | `qwen_load.c`, `qwen_board.py` | loader ELFs that put the blob into DDR_LOW1; ELF link helper |
 | `web/` | `qwen_web.py`, `index.html` | chat page (port 8101): per question a prompt object is linked and run on the board, tokens are streamed, the AIE / A78 / DDR panel is colored from the measured times, answers are rendered as Markdown |
 
