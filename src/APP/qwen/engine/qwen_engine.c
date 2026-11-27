@@ -322,23 +322,60 @@ static void matmul_rows(const qw_mat *w, const int8_t *xq, const float *xs, int 
     }
 }
 
+/* rows r0 .. r1 - 1 of y = W x for a small f32 matrix */
+static void f32_rows(const qw_mat *w, const float *x, int n, float *y, int r0, int r1) {
+    const int K = w->cols;
+    const float *W = (const float *)w->data;
+    for (int i = 0; i < n; i++)
+        for (int r = r0; r < r1; r++) {
+            const float *wr = W + (size_t)r * K, *xi = x + (size_t)i * K;
+            float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            int k = 0;
+            for (; k + 8 <= K; k += 8)
+                for (int j = 0; j < 8; j++)
+                    a[j] += wr[k + j] * xi[k + j];
+            for (; k < K; k++)
+                a[0] += wr[k] * xi[k];
+            y[(size_t)i * w->rows + r] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+        }
+}
+
+/* run fn's parts on the worker cores (m->par), or serially */
+static void par_run(const qw_model *m, void (*fn)(void *, int, int), void *ctx) {
+    if (m->par)
+        m->par(fn, ctx);
+    else
+        fn(ctx, 0, 1);
+}
+
+struct f32_job {
+    const qw_mat *w;
+    const float *x;
+    int n;
+    float *y;
+};
+static void f32_part(void *c, int part, int nparts) {
+    const struct f32_job *j = (const struct f32_job *)c;
+    f32_rows(j->w, j->x, j->n, j->y, j->w->rows * part / nparts, j->w->rows * (part + 1) / nparts);
+}
+
+static void silu_vec(float *y, const float *x, const float *m, int n);
+struct silu_job {
+    float *y;
+    const float *x, *m;
+    int n;
+};
+static void silu_part(void *c, int part, int nparts) { /* multiples of 4: the same lanes as one serial call */
+    const struct silu_job *j = (const struct silu_job *)c;
+    const int q = j->n / 4, a = q * part / nparts * 4, b = part + 1 == nparts ? j->n : q * (part + 1) / nparts * 4;
+    silu_vec(j->y + a, j->x + a, j->m ? j->m + a : NULL, b - a);
+}
+
 void qw_matmul_cpu(void *ctx, const qw_mat *w, const float *x, int n, float *y) {
     (void)ctx;
     const int K = w->cols, G = K / QW_G;
     if (w->type == QW_F32) { /* small f32 matrices (the DeltaNet a / b) */
-        const float *W = (const float *)w->data;
-        for (int i = 0; i < n; i++)
-            for (int r = 0; r < w->rows; r++) {
-                const float *wr = W + (size_t)r * K, *xi = x + (size_t)i * K;
-                float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                int k = 0;
-                for (; k + 8 <= K; k += 8)
-                    for (int j = 0; j < 8; j++)
-                        a[j] += wr[k + j] * xi[k + j];
-                for (; k < K; k++)
-                    a[0] += wr[k] * xi[k];
-                y[(size_t)i * w->rows + r] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
-            }
+        f32_rows(w, x, n, y, 0, w->rows);
         return;
     }
     int8_t *xq = (int8_t *)malloc((size_t)n * K);
@@ -450,73 +487,30 @@ __attribute__((noinline)) static void dn_update(qw_state_t *So, const qw_state_t
     }
 }
 
-/* linear attention for n tokens: m->xn (normed) -> m->buf2 (out_proj input -> output via matmul) */
-static void linear_attn(qw_model *m, int li, int n) {
-    const qw_layer *L = &m->layer[li];
-    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh, K = m->conv_k;
+struct dn_job {
+    qw_model *m;
+    int li, n;
+    const float *qkvz, *ab;
+    float *o;
+    qw_state_t *Slive, *Sspec;
+    float *Glive, *Gspec;
+};
+
+/* DeltaNet phase 2 for a range of value heads (heads are independent: own state, sigma, records, output slice) */
+static void dn_heads_part(void *c, int part, int nparts) {
+    const struct dn_job *J = (const struct dn_job *)c;
+    qw_model *m = J->m;
+    const qw_layer *L = &m->layer[J->li];
+    const int li = J->li, n = J->n;
+    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh;
     const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald, wq = convc + vald;
-    float *qkvz = m->buf0, *ab = m->buf1;
-    {
-        PROF_T0(m);
-        m->matmul(m->matmul_ctx, &L->qkvz, m->xn, n, qkvz);
-        PROF_ADD(m, QW_P_MATMUL);
-    }
-    {
-        PROF_T0(m);
-        qw_matmul_cpu(NULL, &L->ab, m->xn, n, ab); /* 2 x vh rows: CPU */
-        PROF_ADD(m, QW_P_AB);
-    }
-    PROF_T0(m);
-    const size_t ssz = (size_t)vh * kd * vd, bank = (size_t)m->n_la * ssz;
-    qw_state_t *Slive = m->la_state + m->la_cur[m->slot[li]] * bank + (size_t)m->slot[li] * ssz;
-    qw_state_t *Sspec = m->la_state + (1 - m->la_cur[m->slot[li]]) * bank + (size_t)m->slot[li] * ssz;
-    const size_t gbank = (size_t)m->n_la * vh;
-    float *Glive = m->la_sigma + m->la_cur[m->slot[li]] * gbank + (size_t)m->slot[li] * vh;
-    float *Gspec = m->la_sigma + (1 - m->la_cur[m->slot[li]]) * gbank + (size_t)m->slot[li] * vh;
-    float *cs = m->conv_state + (size_t)m->slot[li] * convc * (K - 1);
-    const float *cw = (const float *)L->conv.data, *Alog = (const float *)L->A_log.data;
-    const float *dtb = (const float *)L->dt_bias.data, *nw = (const float *)L->la_norm.data;
-    float *o = m->buf2; /* reused below as the out_proj input, then output */
-    /* phase 1, per token: causal conv1d + SiLU, l2norm q / k (the conv state advances token by token) */
-    const double tc0 = m->now ? m->now() : 0;
-    for (int t = 0; t < n; t++) {
-        const float *in = qkvz + (size_t)t * wq;
-        float *conv = m->dn_conv + (size_t)t * convc, *qn = m->dn_q + (size_t)t * keyd,
-              *kn = m->dn_k + (size_t)t * keyd;
-        const int spec = m->ckpt_t >= 0 && t > m->ckpt_t;
-        const int rs = spec ? t - m->ckpt_t - 1 : -1; /* the record slot of a speculative token */
-        const size_t rbase = (size_t)m->slot[li] * QW_MAX_SPEC + (rs >= 0 ? rs : 0);
-        if (rs >= 0 && rs < QW_MAX_SPEC)
-            memcpy(m->rec_in + rbase * convc, in, sizeof(float) * convc);
-        for (int c = 0; c < convc; c++) { /* causal conv1d over [state, x] + SiLU, shift the state */
-            float *st = cs + (size_t)c * (K - 1), acc = cw[c * K + K - 1] * in[c];
-            for (int j = 0; j < K - 1; j++)
-                acc += cw[c * K + j] * st[j];
-            for (int j = 0; j < K - 2; j++)
-                st[j] = st[j + 1];
-            st[K - 2] = in[c];
-            conv[c] = acc;
-        }
-        silu_vec(conv, conv, NULL, convc);
-        for (int h = 0; h < kh; h++) { /* l2norm q, k per head; q / sqrt(kd) */
-            double sq = 0, sk = 0;
-            for (int i = 0; i < kd; i++)
-                sq += (double)conv[h * kd + i] * conv[h * kd + i],
-                    sk += (double)conv[keyd + h * kd + i] * conv[keyd + h * kd + i];
-            const float rq = 1.0f / sqrtf((float)sq + 1e-6f) / sqrtf((float)kd), rk = 1.0f / sqrtf((float)sk + 1e-6f);
-            for (int i = 0; i < kd; i++)
-                qn[h * kd + i] = conv[h * kd + i] * rq, kn[h * kd + i] = conv[keyd + h * kd + i] * rk;
-        }
-        if (rs >= 0 && rs < QW_MAX_SPEC)
-            memcpy(m->rec_k + rbase * keyd, kn, sizeof(float) * keyd);
-        if (t == m->ckpt_t) /* speculative decoding: the conv state after the last token known to be kept */
-            memcpy(m->conv_ckpt + (size_t)m->slot[li] * convc * (K - 1), cs, sizeof(float) * convc * (K - 1));
-    }
-    const double tc1 = m->now ? m->now() : 0;
-    if (m->now)
-        m->prof[QW_P_DN_CONV] += tc1 - tc0;
-    /* phase 2, per head then per token: the head's state (kd x vd) stays in cache across the forward's tokens */
-    for (int h = 0; h < vh; h++) {
+    const float *qkvz = J->qkvz, *ab = J->ab;
+    float *o = J->o;
+    qw_state_t *Slive = J->Slive, *Sspec = J->Sspec;
+    float *Glive = J->Glive, *Gspec = J->Gspec;
+    const float *Alog = (const float *)L->A_log.data, *dtb = (const float *)L->dt_bias.data;
+    const float *nw = (const float *)L->la_norm.data;
+    for (int h = vh * part / nparts; h < vh * (part + 1) / nparts; h++) {
         const int hk = h / (vh / kh);
         const qw_state_t *Slh = Slive + (size_t)h * kd * vd;
         qw_state_t *Sph = Sspec + (size_t)h * kd * vd;
@@ -566,6 +560,78 @@ static void linear_attn(qw_model *m, int li, int n) {
             silu_vec(zg, z + h * vd, out, vd); /* silu(z) * out */
             memcpy(out, zg, sizeof(float) * vd);
         }
+    }
+}
+
+/* linear attention for n tokens: m->xn (normed) -> m->buf2 (out_proj input -> output via matmul) */
+static void linear_attn(qw_model *m, int li, int n) {
+    const qw_layer *L = &m->layer[li];
+    const int kd = m->la_kd, vd = m->la_vd, kh = m->la_kh, vh = m->la_vh, K = m->conv_k;
+    const int keyd = kh * kd, vald = vh * vd, convc = 2 * keyd + vald, wq = convc + vald;
+    float *qkvz = m->buf0, *ab = m->buf1;
+    {
+        PROF_T0(m);
+        m->matmul(m->matmul_ctx, &L->qkvz, m->xn, n, qkvz);
+        PROF_ADD(m, QW_P_MATMUL);
+    }
+    {
+        PROF_T0(m);
+        struct f32_job fj = {&L->ab, m->xn, n, ab}; /* 2 x vh rows: CPU */
+        par_run(m, f32_part, &fj);
+        PROF_ADD(m, QW_P_AB);
+    }
+    PROF_T0(m);
+    const size_t ssz = (size_t)vh * kd * vd, bank = (size_t)m->n_la * ssz;
+    qw_state_t *Slive = m->la_state + m->la_cur[m->slot[li]] * bank + (size_t)m->slot[li] * ssz;
+    qw_state_t *Sspec = m->la_state + (1 - m->la_cur[m->slot[li]]) * bank + (size_t)m->slot[li] * ssz;
+    const size_t gbank = (size_t)m->n_la * vh;
+    float *Glive = m->la_sigma + m->la_cur[m->slot[li]] * gbank + (size_t)m->slot[li] * vh;
+    float *Gspec = m->la_sigma + (1 - m->la_cur[m->slot[li]]) * gbank + (size_t)m->slot[li] * vh;
+    float *cs = m->conv_state + (size_t)m->slot[li] * convc * (K - 1);
+    const float *cw = (const float *)L->conv.data;
+    float *o = m->buf2; /* reused below as the out_proj input, then output */
+    /* phase 1, per token: causal conv1d + SiLU, l2norm q / k (the conv state advances token by token) */
+    const double tc0 = m->now ? m->now() : 0;
+    for (int t = 0; t < n; t++) {
+        const float *in = qkvz + (size_t)t * wq;
+        float *conv = m->dn_conv + (size_t)t * convc, *qn = m->dn_q + (size_t)t * keyd,
+              *kn = m->dn_k + (size_t)t * keyd;
+        const int spec = m->ckpt_t >= 0 && t > m->ckpt_t;
+        const int rs = spec ? t - m->ckpt_t - 1 : -1; /* the record slot of a speculative token */
+        const size_t rbase = (size_t)m->slot[li] * QW_MAX_SPEC + (rs >= 0 ? rs : 0);
+        if (rs >= 0 && rs < QW_MAX_SPEC)
+            memcpy(m->rec_in + rbase * convc, in, sizeof(float) * convc);
+        for (int c = 0; c < convc; c++) { /* causal conv1d over [state, x] + SiLU, shift the state */
+            float *st = cs + (size_t)c * (K - 1), acc = cw[c * K + K - 1] * in[c];
+            for (int j = 0; j < K - 1; j++)
+                acc += cw[c * K + j] * st[j];
+            for (int j = 0; j < K - 2; j++)
+                st[j] = st[j + 1];
+            st[K - 2] = in[c];
+            conv[c] = acc;
+        }
+        silu_vec(conv, conv, NULL, convc);
+        for (int h = 0; h < kh; h++) { /* l2norm q, k per head; q / sqrt(kd) */
+            double sq = 0, sk = 0;
+            for (int i = 0; i < kd; i++)
+                sq += (double)conv[h * kd + i] * conv[h * kd + i],
+                    sk += (double)conv[keyd + h * kd + i] * conv[keyd + h * kd + i];
+            const float rq = 1.0f / sqrtf((float)sq + 1e-6f) / sqrtf((float)kd), rk = 1.0f / sqrtf((float)sk + 1e-6f);
+            for (int i = 0; i < kd; i++)
+                qn[h * kd + i] = conv[h * kd + i] * rq, kn[h * kd + i] = conv[keyd + h * kd + i] * rk;
+        }
+        if (rs >= 0 && rs < QW_MAX_SPEC)
+            memcpy(m->rec_k + rbase * keyd, kn, sizeof(float) * keyd);
+        if (t == m->ckpt_t) /* speculative decoding: the conv state after the last token known to be kept */
+            memcpy(m->conv_ckpt + (size_t)m->slot[li] * convc * (K - 1), cs, sizeof(float) * convc * (K - 1));
+    }
+    const double tc1 = m->now ? m->now() : 0;
+    if (m->now)
+        m->prof[QW_P_DN_CONV] += tc1 - tc0;
+    /* phase 2, per head then per token: the head's state (kd x vd) stays in cache across the forward's tokens */
+    {
+        struct dn_job dj = {m, li, n, qkvz, ab, o, Slive, Sspec, Glive, Gspec};
+        par_run(m, dn_heads_part, &dj);
     }
     if (m->now)
         m->prof[QW_P_DN_HEADS] += m->now() - tc1;
@@ -647,8 +713,10 @@ static void mlp(qw_model *m, const qw_layer *L, int n) {
     }
     {
         PROF_T0(m);
-        for (int t = 0; t < n; t++)
-            silu_vec(h + (size_t)t * F, gu + (size_t)t * 2 * F, gu + (size_t)t * 2 * F + F, F);
+        for (int t = 0; t < n; t++) {
+            struct silu_job sj = {h + (size_t)t * F, gu + (size_t)t * 2 * F, gu + (size_t)t * 2 * F + F, F};
+            par_run(m, silu_part, &sj);
+        }
         PROF_ADD(m, QW_P_MLPACT);
     }
     PROF_T0(m);

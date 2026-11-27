@@ -34,7 +34,8 @@ class Board:
         self.objs = qwen_board.compile_objs(
             os.path.join(self.work, "obj"),
             [os.path.join(HERE, "../board/qwen_main.c"), os.path.join(ENGINE, "qwen_engine.c"),
-             os.path.join(ENGINE, "qwen_aie.c")], defs=defs, incs=[ENGINE])
+             os.path.join(ENGINE, "qwen_aie.c"), os.path.join(HERE, "../board/qwen_smp.c")], defs=defs,
+            incs=[ENGINE, os.path.join(HERE, "../board")])
         self.waiting = 0
 
     def elf(self, ids, ngen):

@@ -85,6 +85,9 @@ typedef struct {
     int mtp_fill;    /* after an accepted draft, also enter the skipped (token, hidden) pair in the MTP's KV cache */
     qw_matmul_fn matmul;
     void *matmul_ctx;
+    /* optional worker cores: par(fn, ctx) runs fn(ctx, p, n) for p = 0 .. n - 1 in parallel and returns when all
+     * are done (parts are independent; the board's qw_smp_run). NULL: the CPU parts run serially. */
+    void (*par)(void (*fn)(void *ctx, int part, int nparts), void *ctx);
     /* optional profile: seconds per part (QW_P_*), when now is set */
     double (*now)(void);
     double prof[12];
