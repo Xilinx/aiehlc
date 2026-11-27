@@ -45,6 +45,10 @@ static const uintptr_t qw_segs[] = {QW_SEGS};
 #ifndef QW_CTX
 #define QW_CTX 2048
 #endif
+#ifndef QW_WORKERS
+#define QW_WORKERS 6 /* worker A78 cores for the CPU parts (0: single core) */
+#endif
+#include "qwen_smp.h"
 #ifndef QW_MTP_K
 #define QW_MTP_K                                                                                                       \
     2 /* drafts per step: 2 measured best (en / zh / poem 6.60 / 6.46 / 5.69 tok/s; 1: 6.53 / 5.94 / 5.32; 3: slower)  \
@@ -184,7 +188,15 @@ int main(void) {
 #define QW_MTP_VOCAB 16384 /* the draft's vocabulary: 4 of lm_head's 61 launches, acceptance 68 -> 64 % on x86 */
 #endif
     m.mtp_vocab = QW_MTP_VOCAB;
-    m.spec_k = QW_MTP_K;                  /* drafts per step: verify 1 + QW_MTP_K tokens in one weight pass */
+    m.spec_k = QW_MTP_K;
+#if QW_WORKERS > 0 /* the other A78 clusters' cores run the CPU parts (DeltaNet heads, a / b, MLP activation) */
+    {
+        const int nw = qw_smp_init(QW_WORKERS);
+        printf("QW SMP %d worker core(s)\n", nw);
+        if (nw > 0)
+            m.par = qw_smp_run;
+    }
+#endif                                    /* drafts per step: verify 1 + QW_MTP_K tokens in one weight pass */
     const int stop[] = {248046, 248044};  /* <|im_end|>, <|endoftext|> */
     qw_gen_stats st;
     printf("QW GEN");
