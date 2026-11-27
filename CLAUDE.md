@@ -513,7 +513,7 @@ eager (kernel reloaded per layer), eager layer-major (B images per layer). Kerne
 reverted to the 2026-10-20 engine (~1.61 ms/image at B=32): the faster kernels
 (1.364 ms) hang ~1 run in 3 in residual layers (skill **shimctrlpushloss**).
 
-**Qwen3.5-9B on palmyra** (`src/APP/qwen/`, README there; plan + log
+**Qwen3.5-9B on VEK385_2** (the board the scripts call `palmyra`; `src/APP/qwen/`, README there; plan + log
 `doc/plan/qwen_palmyra.md`): a 9B LLM answering on one board, baremetal, no llama.cpp. **5.3–6.5 tok/s
 decode** (prompt-dependent MTP acceptance), ~5 tok/s end to end on palmyra-14. Weight matrices on the AIE:
 `aie/qwen_gemv_kernel.cc`, y[4096][M≤4] = W·x, int4 x int8 `mmul<4,16,16>`, written as the data is laid out
@@ -1078,6 +1078,7 @@ Read the matching skill when the task fits:
 | Dataflow plan with B `.stage = memtile` but no `.keep`: launch 0 passes, launch 1 hangs `wait_io TIMEOUT tile(c,0) ch=0 dir=1` on the B input shims (B MemTile locks `restored` though unbalanced) | planmemtilebperlaunch |
 | Dataflow plan on AIE-ML (`--aie-version 2`, target `aie2`): `no DMA on aie2`, `control spine column has no shim DMA`, `no free path` from a MemTile, plan-route debugging | aie2planbuild |
 | Eltwise / kernel-only conv through the dataflow plan (`.share = broadcast`, `.stage` without `.share`): synthesis errors, `no free path`, `cannot hold its copy`, GOLDEN FAIL from round 1, `create_io ... no users` | plancopystreams |
+| Mesh wider than 4 columns builds + flowcheck OK but hangs (`wait_io TIMEOUT` on some columns), `[OOO ShimBD] ... bd_id=16`, routing packet ids skipping 16, a one-row mesh computing garbage; "is a wider mesh faster" (no: DDR total) | widemeshgather |
 | Mesh wider than 4 x 4: `bad_optional_access` abort after `Allocated DataIO` lines, `out of packet ids`, `too many tiles (24) for load_kernel_group`, gemm_autotile `packet ids free` | meshsizelimits |
 | Kernel-only GEMM with `output_tile_major` (bf16 C as `N x 2` bytes) GOLDEN FAILs ~everywhere with right values at wrong places; no `routing.tiling`; output BD `len=0` hang; bf16 output one ulp off (floor rounding) | kbtilemajoroutput |
 | Dataflow-plan GEMM at a new shape hangs on the B input shims or GOLDEN FAILs ~96 % of outputs; B exactly 512 KiB per MemTile; shim BD `iter_step_size=0`; a channel started > 256 times | planbdfieldlimits |

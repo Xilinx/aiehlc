@@ -1,13 +1,16 @@
 <!-- Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
      SPDX-License-Identifier: Apache-2.0 -->
 
-# Plan: Qwen3.5-9B / Qwen3.8-9B-Distill on palmyra (baremetal A78 + AIE), >= 6 token/s
+# Plan: Qwen3.5-9B / Qwen3.8-9B-Distill on VEK385_2 (baremetal A78 + AIE), >= 6 token/s
+
+VEK385_2 is the board the scripts call `palmyra` (`-board palmyra` / `palmyra-N`; farm boards `palmyra-14`,
+`palmyra-22`). This file keeps its name so links to it stay valid.
 
 Goals (2026-11-26):
 
 1. The GEMM in the "activations resident, weights streamed once" form, measured on Qwen's real layer shapes,
    target 80 % of the 16-core int8 peak; written up in the GEMMOP report.
-2. A 9B Qwen (Qwen3.5-9B, or the Qwen3.8-9B-Distill built on it) answering on palmyra at >= 6 token/s, and
+2. A 9B Qwen (Qwen3.5-9B, or the Qwen3.8-9B-Distill built on it) answering on VEK385_2 at >= 6 token/s, and
    answering fast (short time to the first token).
 3. Baremetal and the aiehlc framework; llama.cpp ported to baremetal only if it is the shortest way.
 
@@ -51,7 +54,7 @@ speed **plus** MTP speculative decoding. KV cache is small (8 full-attention lay
 ## 4. Architecture
 
 ```
-host (x86)                        palmyra
+host (x86)                        VEK385_2
 ----------                        -------
 convert.py: safetensors bf16 ->   DDR: weight blob (int4 + scales, AIE tiled layout), header, vocab
   int4 blob + header + vocab      A78 (baremetal, aiehlc host): token loop -- embedding lookup, RMSNorm,
@@ -88,7 +91,7 @@ qwen_ref.py: torch reference      AIE (persistent kernel): small-M GEMM -- int4 
   chain of BDs (`plandma.cpp` `deriveResident`, runtime `__Runtime_tile_bd_config` one-sided locks).
   M = 12288 in one launch exceeds the 64 output tiles per core (6-bit OOO counter): a layer is 2 launches.
 * 2026-11-26: G1 done -- with the BD chain the weights-streamed GEMM reaches 86.55 % (6144 x 512 x 4096),
-  86.15 % (5120), 85.41 % (4096) on palmyra; 36.20 % before the fix. GEMMOP chapter 12.
+  86.15 % (5120), 85.41 % (4096) on VEK385_2; 36.20 % before the fix. GEMMOP chapter 12.
 * 2026-11-26: M0 -- DDR_LOW1 (`0x8_0000_0000`) is 6 GB of real DDR on the 2026-11-25 PDI, readable and
   writable by the AIE; the blob goes there in 3 segments of <= 1.75 GB via loader ELFs (checksummed).
   VEK385 ruled out: its A78 hangs on the 0x500_/0x600_/0x700_ windows and AIE accesses there are ~25 % wrong.
@@ -111,3 +114,21 @@ qwen_ref.py: torch reference      AIE (persistent kernel): small-M GEMM -- int4 
 * 2026-11-27: PDI sweep on palmyra-14 (2MC, LPDDR5 6400 / 8533, 128 B / 4 KB interleave): 128 B beats 4 KB by
   4-7 % (a core's weights are one contiguous range, which 128 B spreads over the 4 DRAM channels); 8533 = 6400
   (the NoC limits, not DRAM). The default BOOT.BIN (md5 ef1d417e) is already 2MC 8533 / 128 B -- the best of them.
+* 2026-11-27 (goal: 20 tok/s): what was tried and measured on palmyra-14.
+  - Multi-token speculation: k MTP drafts chained on the MTP layer's own hidden, verified in one weight pass
+    (the kernel already takes M = 4); a partial accept replays the kept tokens' DeltaNet updates from records
+    (`qw_commit_partial`, bit-exact: same `dn_update`). Tokens identical for k = 1, 2, 3 on en / zh / poem.
+    k = 2 is best: 6.60 / 6.46 / 5.69 tok/s (k = 1: 6.53 / 5.94 / 5.32; k = 3 slower: drafts 3 rarely hold).
+    Default `QW_MTP_K` = 2; the web page 8.03 tok/s (was 7.29).
+  - DeltaNet head-outer loop (a head's state stays in cache across a pass's tokens): correct, no gain -- the
+    recurrence already runs at the A78's NEON FMA peak. Only more cores (or the AIE) can speed it up.
+  - Mesh shape (`QG_MR` / `QG_MC`, x spread by `qwen_gemv_put_x`): 2 x 8 and 1 x 8 now build and pass GOLDEN
+    (three compiler fixes, skill widemeshgather) but are not faster: 4 x 4 0.352 ms, 2 x 8 0.368 ms; without
+    compute 0.342 / 0.363 / 0.356 ms (4 x 4 / 2 x 8 / 1 x 8). 97 % of a launch is wait_io. The floor is the
+    board's total DDR read rate (~26 GB/s for contiguous per-column reads), not columns, streams or cores.
+  - Kernel epilogue variants (`QG_EPI2` exact, 23 % less compute per core on 2 x 4; `QG_EPI3` bf16, fast but
+    not exact): no effect on 4 x 4, which sits on the DDR floor.
+  - The ceiling: a verify pass reads 4.2 GB; at 26 GB/s that is 160 ms, at the PDI team's best 8-column figure
+    (37 GB/s, per-column DRAM-channel placement) 113 ms. With ~1.85 tokens per pass (k = 2) the DDR alone caps
+    decode at ~11.5 tok/s today and ~16 tok/s at 37 GB/s, before any CPU time. 20 tok/s needs fewer bytes per
+    token (lower-bit weights, a smaller model) or better drafts -- not reachable by scheduling alone.

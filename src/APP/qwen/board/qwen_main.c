@@ -30,6 +30,7 @@ extern "C" const int qw_prompt_n, qw_prompt_ngen;
 #endif
 /* built as C++ against the aiehlc library: its launch is extern "C", the runtime is C++ */
 extern "C" void qwen_gemv_launch(int8_t *w, int8_t *x, int8_t *y);
+extern "C" int qwen_gemv_put_x(const int8_t *x, int8_t *dst);
 void *__Runtime_alloc_uncached(size_t bytes);
 int __Runtime_buffer_device_only(void *ptr, size_t size); /* no per-launch cache maintenance for the weights */
 #endif
@@ -43,6 +44,11 @@ static const uintptr_t qw_segs[] = {QW_SEGS};
 #define QW_NSEG ((int)(sizeof qw_segs / sizeof qw_segs[0]))
 #ifndef QW_CTX
 #define QW_CTX 2048
+#endif
+#ifndef QW_MTP_K
+#define QW_MTP_K                                                                                                       \
+    2 /* drafts per step: 2 measured best (en / zh / poem 6.60 / 6.46 / 5.69 tok/s; 1: 6.53 / 5.94 / 5.32; 3: slower)  \
+       */
 #endif
 #ifndef QW_BATCH
 #define QW_BATCH 32
@@ -128,15 +134,18 @@ int main(void) {
         printf("QW blob registered device-only (rc %d, %.2f s)\r\n", rc, now_s() - r0);
     }
     /* cached + one explicit clean per launch set: uncached stores run at ~0.5 GB/s on the A78 */
-    actx.xbuf = (int8_t *)aligned_alloc(64, QA_XCOPIES * QA_XB);
-    memset(actx.xbuf, 0, QA_XCOPIES * QA_XB);
+    actx.xbuf = (int8_t *)aligned_alloc(64, QA_XMAX_COPIES * QA_XB);
+    memset(actx.xbuf, 0, QA_XMAX_COPIES * QA_XB);
+    actx.put_x = qwen_gemv_put_x; /* the library spreads x for its plan (any mesh shape) */
+    actx.xstage = (int8_t *)aligned_alloc(64, QA_XB);
+    memset(actx.xstage, 0, QA_XB);
     actx.xcached = 1;
     /* cached: invalidated after each launch, then the glue reads only the tokens in use (uncached reads are slow) */
     actx.ybuf = (float *)aligned_alloc(64, QA_YB);
     /* x and y: the glue does their cache maintenance (clean x after writing it, invalidate y before reading it), so
      * the launches skip theirs: registered device-only */
     actx.ycached = 1;
-    __Runtime_buffer_device_only(actx.xbuf, QA_XCOPIES * QA_XB);
+    __Runtime_buffer_device_only(actx.xbuf, QA_XMAX_COPIES * QA_XB);
     __Runtime_buffer_device_only(actx.ybuf, QA_YB);
     actx.now = now_s;
     m.matmul = qw_matmul_aie, m.matmul_ctx = &actx;
@@ -175,6 +184,7 @@ int main(void) {
 #define QW_MTP_VOCAB 16384 /* the draft's vocabulary: 4 of lm_head's 61 launches, acceptance 68 -> 64 % on x86 */
 #endif
     m.mtp_vocab = QW_MTP_VOCAB;
+    m.spec_k = QW_MTP_K;                  /* drafts per step: verify 1 + QW_MTP_K tokens in one weight pass */
     const int stop[] = {248046, 248044};  /* <|im_end|>, <|endoftext|> */
     qw_gen_stats st;
     printf("QW GEN");

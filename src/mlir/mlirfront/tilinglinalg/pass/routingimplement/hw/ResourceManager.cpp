@@ -966,6 +966,22 @@ std::optional<int> ResourceMgr::allocatePktId(int ownerId) {
     return std::nullopt; // all 31 slots (1-31) exhausted
 }
 
+std::optional<int> ResourceMgr::allocatePktIdRun(int n, int ownerId) {
+    for (int base = 1; n > 0 && base + n <= kMaxPktId; ++base) {
+        bool free = true;
+        for (int i = 0; i < n && free; ++i)
+            free = !pktIdPool_[base + i].used;
+        if (!free)
+            continue;
+        for (int i = 0; i < n; ++i) {
+            pktIdPool_[base + i].used = true;
+            pktIdPool_[base + i].ownerId = ownerId;
+        }
+        return base;
+    }
+    return std::nullopt;
+}
+
 bool ResourceMgr::releasePktId(int pktId, int ownerId) {
     if (pktId < 0 || pktId >= kMaxPktId)
         return false;

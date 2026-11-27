@@ -19,6 +19,8 @@
 void __Runtime_ctrl_high_throughput_enable(int on);
 void __Runtime_ctrl_pmap_enable(int on);
 void *__Runtime_alloc_uncached(size_t bytes);
+void __Runtime_phase_cycles(unsigned long long *cyc, unsigned int *calls); /* kload, bdcfg, coreen, startio */
+void __Runtime_wait_io_cycles(unsigned long long *cycles, unsigned int *calls);
 // w / x laid out in DDR in the order the plan's shim BDs stream them (generated into aiehlc_plan.h)
 #if __has_include("aiehlc_plan.h")
 #include "aiehlc_plan.h"
@@ -72,7 +74,8 @@ static void qgh_ref(const uint8_t *w, int8_t *xb, float *y) {
 static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
     uint8_t *w = (uint8_t *)malloc(QGH_WBYTES), *wl = (uint8_t *)malloc(QGH_WBYTES);
     uint8_t *wd = (uint8_t *)__Runtime_alloc_uncached(QGH_WBYTES); /* the plan's stream order */
-    int8_t *x = (int8_t *)malloc(QGH_XB), *xd = (int8_t *)__Runtime_alloc_uncached(4 * QGH_XB); /* x per column */
+    int8_t *x = (int8_t *)malloc(QGH_XB),
+           *xd = (int8_t *)__Runtime_alloc_uncached(16 * QGH_XB); /* x: a copy per broadcast stream (<= 16) */
     int8_t *y = (int8_t *)__Runtime_alloc_uncached((size_t)QGH_ROWS * QGH_M * 4);
     float *ref = (float *)malloc((size_t)QGH_ROWS * QGH_M * 4);
     uint32_t s = 12345;
@@ -95,6 +98,8 @@ static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
     aiehlc_plan_arrange(0, w, wd);
     aiehlc_plan_arrange(1, x, xd);
     const int launches = 8;
+    unsigned long long ph0[4] = {0, 0, 0, 0}, ph1[4] = {0, 0, 0, 0}, wio0 = 0, wio1 = 0;
+    unsigned int phc[4], wioc;
     double first = 0, best = 1e9, sum = 0;
     for (int it = 0; it < launches; it++) {
         memset(y, 0, (size_t)QGH_ROWS * QGH_M * 4);
@@ -104,15 +109,28 @@ static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
         XTime_GetTime(&t1);
         const double ms = (double)(t1 - t0) * 1000.0 / COUNTS_PER_SECOND;
         printf("[qwen_gemv] launch %d: %.3f ms\n", it, ms);
+        if (it == 0) { /* the phase counters after the first (cold) launch: the rest are steady launches */
+            __Runtime_phase_cycles(ph0, phc);
+            __Runtime_wait_io_cycles(&wio0, &wioc);
+        }
         if (it == 0)
             first = ms;
         else
             sum += ms, best = ms < best ? ms : best;
     }
+    __Runtime_phase_cycles(ph1, phc);
+    __Runtime_wait_io_cycles(&wio1, &wioc);
+    if (wio1 > wio0) { /* a --profiling build: PMU cycles per steady launch, by runtime phase */
+        const double n = launches - 1;
+        printf("[qwen_gemv] phases per steady launch (PMU cycles): kload %.0f bdcfg %.0f coreen %.0f startio %.0f "
+               "wait_io %.0f\n",
+               (ph1[0] - ph0[0]) / n, (ph1[1] - ph0[1]) / n, (ph1[2] - ph0[2]) / n, (ph1[3] - ph0[3]) / n,
+               (wio1 - wio0) / n);
+    }
     /* y is [row block][M][16] (store order); reference [M][row] */
     const float *yf = (const float *)y;
     double maxe = 0, maxr = 0;
-    long bad = 0;
+    long bad = 0, bad16[QGH_ROWS / 16 / 16] = {0}; /* mismatches per 16 row blocks (where a wrong core's rows land) */
     for (int rb = 0; rb < QGH_ROWS / 16; rb++)
         for (int m = 0; m < QGH_M; m++)
             for (int n = 0; n < 16; n++) {
@@ -120,12 +138,18 @@ static int qg_selftest(void (*run)(int8_t *, int8_t *, int8_t *)) {
                 const double e = fabs((double)a - r), rel = e / (fabs(r) + 1e-3);
                 maxe = e > maxe ? e : maxe;
                 if (rel > 1e-3)
-                    bad++;
+                    bad++, bad16[rb / 16]++;
                 maxr = rel > maxr ? rel : maxr;
             }
     const double gbs = (double)QGH_WBYTES / (best * 1e6);
     printf("PERF SUMMARY qwen_gemv first %.3f ms, steady %.3f ms mean, best %.3f ms (%.2f GB/s of int4 weights)\n",
            first, sum / (launches - 1), best, gbs);
+    if (bad) {
+        printf("[qwen_gemv] mismatches per 16 row blocks:");
+        for (int i = 0; i < QGH_ROWS / 16 / 16; i++)
+            printf(" %ld", bad16[i]);
+        printf("\n");
+    }
     printf("GOLDEN %s: qwen_gemv %d x %d x M=%d, max abs err %.4g, max rel %.3g, %ld outside 1e-3\n",
            bad ? "FAIL" : "PASS", QGH_ROWS, QGH_K, QGH_M, maxe, maxr, bad);
     return bad ? 1 : 0;

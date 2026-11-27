@@ -81,9 +81,14 @@ void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
         const int nt = n - t0 < QA_M ? n - t0 : QA_M;
         for (int s = 0; s < S; s++) {
             double c0 = a->now ? a->now() : 0;
-            qa_prep_x(x + (size_t)t0 * w->cols, w->cols, nt, s, a->xbuf, QA_XCOPIES);
+            int xbytes = QA_XCOPIES * QA_XB;
+            if (a->put_x) {
+                qa_prep_x(x + (size_t)t0 * w->cols, w->cols, nt, s, a->xstage, 1);
+                xbytes = a->put_x(a->xstage, a->xbuf);
+            } else
+                qa_prep_x(x + (size_t)t0 * w->cols, w->cols, nt, s, a->xbuf, QA_XCOPIES);
             if (a->xcached) /* cached stores are fast; one clean of the copies (uncached stores ran ~0.5 GB/s) */
-                qw_dcache_flush((intptr_t)a->xbuf, QA_XCOPIES * QA_XB);
+                qw_dcache_flush((intptr_t)a->xbuf, xbytes);
             if (a->now)
                 a->cpu_s += a->now() - c0, a->prep_s += a->now() - c0;
             for (int l = 0; l < L; l++) {

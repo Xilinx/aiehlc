@@ -1084,6 +1084,14 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
         
         // Determine which tile to use for shim allocation
         Point firstTile = isShimToCore ? coreTileList[0] : coreTileList.back();
+        // dmaphop may have put a wide gather's shim in another of its cores' columns (dmaptodmaphop.cpp: one gather
+        // per shim column); allocate next to that column's core so the routes end where dmaphop said
+        if (!isShimToCore && hasShim && firstTile.c != shimPoint.c)
+            for (const Point &pt : coreTileList)
+                if (pt.c == shimPoint.c) {
+                    firstTile = pt;
+                    break;
+                }
         DMADIRECTION dmadir = isShimToCore ? DMADIRECTION::MM2S : DMADIRECTION::S2MM;
         StreamType streamtype = isShimToCore ? StreamType::BROADCAST : StreamType::FORWARDONLY;
         // A control-packet flow is a shim->core (MM2S) delivery of config/register
