@@ -1,16 +1,33 @@
 # Building aiehlc
 
-## Quick path (docker, Vitis 2026.1; LLVM 24)
+Two ways in. **Using** aiehlc (compile apps for the AIE) needs no LLVM and no CMake:
+`script/aiehlc.sh` runs the prebuilt compiler in `release/prebuild/aiehlc` when there is no
+`build/aiehlc`. **Developing** aiehlc builds the compiler itself against LLVM/Clang/MLIR 24.
+Both need Vitis (`/proj` on AMD machines; `setup.sh` finds or installs it otherwise).
+
+## Use aiehlc (prebuilt compiler)
 
 ```bash
-bash script/docker.sh                 # builds aiehlc-dev image; maps /proj, /scratch, ~/.ssh, license dirs
-bash script/llvm/build.sh             # optional: cmake runs it if no LLVM is found
-source script/setup.sh                # BSPs + upstream aie-rt (branch xlnx_rel_v2026.2)
-mkdir -p build && cd build && cmake .. && make -j$(nproc) aiehlc && cd ..
+bash script/docker.sh                 # optional: Ubuntu 22.04 image with every host package
+source script/setup.sh                # Vitis env, BSPs, upstream aie-rt (branch xlnx_rel_v2026.2)
 source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
 python3 script/test/apppaltest.py -y --netload ./aout/main.elf
 ```
+
+## Develop aiehlc (build the compiler)
+
+```bash
+bash script/docker.sh
+source script/setup.sh --dev          # also installs the git pre-commit hook
+mkdir -p build && cd build && cmake .. && make -j$(nproc) aiehlc && cd ..
+source script/aiehlc.sh --aie-version 5 \
+    --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
+```
+
+`build/aiehlc` takes precedence over the prebuilt once it exists. Refresh the prebuilt with
+`bash script/release_prebuild.sh` inside `script/docker.sh` (its glibc floor is the build
+machine's) and commit `release/prebuild/aiehlc` + `aiehlc.version`.
 
 aiehlc needs LLVM 24 or newer (its TableGen files use LLVM 24 options; an older `mlir-tblgen`
 stops with `Value 'useStrictPropertiesInAssemblyFormat' unknown!`). `LLVM_INSTALL_DIR` is taken
@@ -21,7 +38,10 @@ from `-DLLVM_INSTALL_DIR`, then the environment, then the first LLVM 24+ of:
 `/usr/local`. An older LLVM there (or a cached / exported LLVM 19) is skipped. If none fits,
 `cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into
 `thirdparty/llvm-project-24/build`, about an hour; `LLVM_REF=<ref>` to pick another,
-`-DAIEHLC_LLVM_SRC_DIR=<dir>` to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead). aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
+`-DAIEHLC_LLVM_SRC_DIR=<dir>` to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead).
+aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
+`VITIS_SETTINGS_PATH` (or `--vitis-settings`) picks the Vitis `settings64.sh`; an `XILINX_VITIS`
+already in the environment is kept.
 
 ## Dependencies
 
