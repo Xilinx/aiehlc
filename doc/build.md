@@ -1,6 +1,6 @@
 # Building aiehlc
 
-## Quick path (docker, tested with Vitis 2026.1 + LLVM 19.1.4)
+## Quick path (docker, Vitis 2026.1; LLVM 24)
 
 ```bash
 bash script/docker.sh                 # builds aiehlc-dev image; maps /proj, /scratch, ~/.ssh, license dirs
@@ -12,11 +12,16 @@ source script/aiehlc.sh --aie-version 5 \
 python3 script/test/apppaltest.py -y --netload ./aout/main.elf
 ```
 
-`LLVM_INSTALL_DIR` is taken from `-DLLVM_INSTALL_DIR`, then the environment,
-then `thirdparty/llvm-project/build` of the main checkout (shared by every git worktree), then the tree's own `thirdparty/llvm-project/build`, then `../llvm-project/build`, then `/usr/local`. If none has LLVM+Clang+MLIR,
-`cmake ..` runs `script/llvm/build.sh` itself (LLVM 19.1.4 into
-`thirdparty/llvm-project/build`, about an hour; `-DAIEHLC_LLVM_SRC_DIR=<dir>` to move it,
-`-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead). aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
+aiehlc needs LLVM 24 or newer (its TableGen files use LLVM 24 options; an older `mlir-tblgen`
+stops with `Value 'useStrictPropertiesInAssemblyFormat' unknown!`). `LLVM_INSTALL_DIR` is taken
+from `-DLLVM_INSTALL_DIR`, then the environment, then the first LLVM 24+ of:
+`thirdparty/llvm-project-24/build` of the main checkout (shared by every git worktree),
+`$AIEHLC_LLVM_BUILD`, `/scratch/staff/$USER/llvm-project/build`, the tree's own
+`thirdparty/llvm-project-24/build`, `thirdparty/llvm-project/build`, `../llvm-project/build`,
+`/usr/local`. An older LLVM there (or a cached / exported LLVM 19) is skipped. If none fits,
+`cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into
+`thirdparty/llvm-project-24/build`, about an hour; `LLVM_REF=<ref>` to pick another,
+`-DAIEHLC_LLVM_SRC_DIR=<dir>` to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead). aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
 
 ## Dependencies
 
@@ -51,22 +56,9 @@ sudo apt-get install libncurses5-dev
 sudo apt-get install ninja-build
 ```
 
-5. LLVM, MLIR and clang 24 (RTTI on). aiehlc's TableGen files need LLVM 24; an older
-   `mlir-tblgen` stops with `Value 'useStrictPropertiesInAssemblyFormat' unknown!`.
-
-   Nothing to do by hand: when CMake does not get an LLVM 24+ build, `script/ensure_llvm.sh`
-   looks for one (`$LLVM_INSTALL_DIR`, `$AIEHLC_LLVM_BUILD`, `$AIEHLC_LLVM_SRC/build`,
-   `/scratch/staff/$USER/llvm-project/build`, `thirdparty/llvm-project/build`) and, if there is
-   none, builds the pinned commit with `script/build_llvm.sh` (Release + assertions + RTTI,
-   projects `mlir;clang`; about an hour on 32 cores, once). To build it ahead of time:
-
-```bash
-bash script/build_llvm.sh            # --src DIR / --jobs N / --ref REF / --update
-source script/llvm_env.sh            # tcsh: source script/llvm_env.csh
-```
-
-   An LLVM you built yourself needs `-DLLVM_ENABLE_RTTI=ON` ("undefined reference to typeinfo"
-   otherwise) and `-DLLVM_ENABLE_PROJECTS="mlir;clang"`.
+5. LLVM, MLIR and clang 24 (RTTI on): nothing to do by hand, see above. An LLVM you build
+   yourself needs `-DLLVM_ENABLE_RTTI=ON` ("undefined reference to typeinfo" otherwise) and
+   `-DLLVM_ENABLE_PROJECTS="mlir;clang"`.
 
 5. Install Vitis
 

@@ -219,10 +219,8 @@ else
     export CLANG_INCLUDE_PATH="${_gcc_include_base}/${_gcc_version}/include/"
 fi
 unset _gcc_include_base _gcc_version
-# LLVM/MLIR/clang build (script/llvm/build.sh). Respect a caller-set value;
-# otherwise use <main checkout>/thirdparty/llvm-project/build (script/llvm/build.sh
-# default, shared by all git worktrees), then this tree's own
-# thirdparty/llvm-project/build, then an older sibling ../llvm-project/build.
+# LLVM/MLIR/clang 24+ build (script/llvm/build.sh). Respect a caller-set value;
+# otherwise the first LLVM 24+ of the same candidates CMakeLists.txt searches.
 if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     _aiehlc_main="$(cd "$AIEHLC_DIR" && pwd)"
     if _gcd="$(git -C "$AIEHLC_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
@@ -230,10 +228,13 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
         _gcd="$(cd "$_gcd" && pwd)"
         [ "$(basename "$_gcd")" = ".git" ] && _aiehlc_main="$(dirname "$_gcd")"
     fi
-    for _llvm_cand in "$_aiehlc_main/thirdparty/llvm-project/build" \
-                      "$(cd "$AIEHLC_DIR" && pwd)/thirdparty/llvm-project/build" \
+    for _llvm_cand in "$_aiehlc_main/thirdparty/llvm-project-24/build" "${AIEHLC_LLVM_BUILD:-}" \
+                      "/scratch/staff/${USER:-}/llvm-project/build" \
+                      "$(cd "$AIEHLC_DIR" && pwd)/thirdparty/llvm-project-24/build" \
+                      "$_aiehlc_main/thirdparty/llvm-project/build" \
                       "$(cd "$AIEHLC_DIR/.." && pwd)/llvm-project/build" /usr/local; do
-        if [ -x "$_llvm_cand/bin/llvm-config" ] && [ -d "$_llvm_cand/lib/cmake/mlir" ]; then
+        if [ -n "$_llvm_cand" ] && [ -x "$_llvm_cand/bin/llvm-config" ] && [ -d "$_llvm_cand/lib/cmake/mlir" ] &&
+            [ "$("$_llvm_cand/bin/llvm-config" --version | cut -d. -f1)" -ge 24 ] 2>/dev/null; then
             export LLVM_INSTALL_DIR="$_llvm_cand"
             break
         fi
@@ -241,7 +242,7 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     unset _llvm_cand _aiehlc_main _gcd
 fi
 if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
-    echo "WARNING: LLVM_INSTALL_DIR not set and no LLVM+MLIR build found; run: bash script/llvm/build.sh"
+    echo "WARNING: LLVM_INSTALL_DIR not set and no LLVM 24+ build found; run: bash script/llvm/build.sh"
 else
     echo "LLVM_INSTALL_DIR: $LLVM_INSTALL_DIR"
 fi

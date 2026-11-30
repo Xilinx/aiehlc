@@ -21,6 +21,7 @@ thirdparty/arch
 thirdparty/llvm-aie/
 # LLVM/MLIR/clang fetched and built by script/llvm/build.sh (cmake auto-build)
 thirdparty/llvm-project/
+thirdparty/llvm-project-24/
 *.whl
 *.dist-info/
 
@@ -28,7 +29,6 @@ thirdparty/llvm-project/
 thirdparty/alib/
 thirdparty/cardano/
 thirdparty/aiedbg/
-thirdparty/llvm-project/
 
 # debug UI bootstrap (ensure_aiedbg.py)
 .aiehlc/

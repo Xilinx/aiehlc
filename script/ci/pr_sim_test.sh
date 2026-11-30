@@ -85,20 +85,13 @@ on_exit() {
 trap on_exit EXIT
 
 root="$(pwd)"
-llvm_out="$(mktemp)"
-if ! bash script/ensure_llvm.sh --out "${llvm_out}"; then
-    echo "No LLVM 24+ build found or built: set LLVM_INSTALL_DIR (script/build_llvm.sh builds one)."
-    exit 1
-fi
-llvm_dir="$(cat "${llvm_out}")"
-rm -f "${llvm_out}"
-echo "LLVM: ${llvm_dir} ($("${llvm_dir}/bin/llvm-config" --version))"
-
 source script/setup.sh >>"$log" 2>&1
-export LLVM_INSTALL_DIR="${llvm_dir}"
 cd "${root}"
 
-cmake -S . -B build -DLLVM_INSTALL_DIR="${LLVM_INSTALL_DIR}" -DCMAKE_BUILD_TYPE=Release -Wno-dev >>"$log" 2>&1
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -Wno-dev >>"$log" 2>&1
+LLVM_INSTALL_DIR="$(sed -n 's/^LLVM_INSTALL_DIR:PATH=//p' build/CMakeCache.txt)"
+export LLVM_INSTALL_DIR
+echo "LLVM: ${LLVM_INSTALL_DIR} ($("${LLVM_INSTALL_DIR}/bin/llvm-config" --version))"
 cmake --build build -j"$(nproc)" --target aiehlc >>"$log" 2>&1
 
 source script/aiehlc.sh \

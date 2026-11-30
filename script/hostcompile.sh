@@ -852,15 +852,15 @@ if [ -n "${_HCA_DIR}" ] && [ "${HOST_ENTRY_KIND}" = "library" ] && [ "${REBUILD}
         case "$1" in
             host)    echo "${TOOL_PREFIX}g++ ${HOST_OPT_FLAGS} -std=c++20 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag}"
                      ${TOOL_PREFIX}g++ ${HOST_OPT_FLAGS} -std=c++20 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${HOST_SRC}" ;;
-            routing) echo "${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag}"
-                     ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${WORKLOCAL_DIR}/routing.cc" ;;
+            routing|routing_*) echo "${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag}"
+                     ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${WORKLOCAL_DIR}/$1.cc" ;;
             *)       echo "${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} $1"
                      ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${AIEHLC_ROOT}/src/mlir/runtime/$1.c" ;;
         esac
     }
     _hca_names=(host aie_runtime aie_runtime_debug aie_runtime_stream_debug aie_runtime_common
                 aie_runtime_control_plan aie_runtime_resource aie_ctrlpkt_encode aie_runtime_xaie_seq)
-    [ "${HAS_ROUTING}" -eq 1 ] && _hca_names+=(routing)
+    for _r in ${ROUTING_SRCS}; do _hca_names+=("$(basename "${_r%.cc}")"); done
     _hca_t="$(mktemp -d)"
     for _n in "${_hca_names[@]}"; do
         ( _hca_pp "${_n}" | sed -e "1s#${BUILD_DIR}#<B>#g" -e "1s#${WORKLOCAL_DIR}#<W>#g" | sha1sum > "${_hca_t}/${_n}"
@@ -903,7 +903,7 @@ if [ "${REBUILD}" -eq 1 ] && [ "${_HC_JOBS}" -gt 1 ] 2>/dev/null; then
         local src flags std
         case "$1" in
             host)    src="${HOST_SRC}"; flags="${HOST_OPT_FLAGS}"; std=-std=c++20 ;;
-            routing) src="${WORKLOCAL_DIR}/routing.cc"; flags="${OPT_FLAGS}"; std=-std=c++17 ;;
+            routing|routing_*) src="${WORKLOCAL_DIR}/$1.cc"; flags="${OPT_FLAGS}"; std=-std=c++17 ;;
             *)       src="${AIEHLC_ROOT}/src/mlir/runtime/$1.c"; flags="${OPT_FLAGS}"; std=-std=c++17 ;;
         esac
         if [ "$2" = c ]; then
@@ -944,7 +944,7 @@ if [ "${REBUILD}" -eq 1 ] && [ "${_HC_JOBS}" -gt 1 ] 2>/dev/null; then
     rm -f hc_cachehit.list
     _hc_names=(host aie_runtime aie_runtime_debug aie_runtime_stream_debug aie_runtime_common
                aie_runtime_control_plan aie_runtime_resource aie_ctrlpkt_encode aie_runtime_xaie_seq)
-    [ "${HAS_ROUTING}" -eq 1 ] && _hc_names+=(routing)
+    for _r in ${ROUTING_SRCS}; do _hc_names+=("$(basename "${_r%.cc}")"); done
     echo "Compiling host.cc + runtime (${#_hc_names[@]} objects, ${_HC_JOBS} at a time; HOSTCOMPILE_HOST_JOBS=1 for serial)..."
     _hc_pids=(); _hc_fail=""
     for _i in "${!_hc_names[@]}"; do
