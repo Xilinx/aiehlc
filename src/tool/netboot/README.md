@@ -253,3 +253,18 @@ keeps polling the link every second (`ready` follows when it comes up). A link
 lost later prints `Ethernet link lost` and recovers the same way. `apppaltest
 --netload` re-bootstraps once if `ready` never comes. Test builds that force the
 link down: `NETBOOT_TEST_LINK_DOWN=1|2` (see `build.sh`).
+
+## Auxiliary app cores (`supervisor/park_aux.S`, `aux.c`)
+
+An app may wake more A78 cores itself (xilpm `RequestWakeUp` works for clusters 1..3 on VEK385_2;
+cluster 0 cores 2 / 3 are not PM nodes), but this PDI lets nobody stop them again (`ResetAssert` ->
+`XPM_PM_NO_ACCESS`, `ForcePowerDown` "deprecated" 0x21). Left running, such a core executes garbage
+once the next ELF is placed (measured: it overwrote the next app's memory). So an app that defines
+
+    struct { uint32_t magic, nslots; uint64_t park, slots; } nb_aux_info;   /* in .data */
+
+gets it filled at load (`magic` = "NBAX"; the launch line says `aux cores park in the supervisor`), and
+each of its aux cores, when done, empties its private caches and branches to `park` with x0 = its slot:
+it sits there, MMU and caches off, until a later app bumps the slot's `seq` with a new `entry`. Apps
+without the symbol are untouched. Client: `src/APP/multicampose/board/smpcore/` (`smp_start` /
+`smp_join`; it refuses to wake a core when the supervisor has no park).
