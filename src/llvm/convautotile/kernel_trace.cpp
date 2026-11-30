@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <unistd.h>
+#include <vector>
 
 #ifndef AIEHLC_SOURCE_DIR // the repo root (CMake), for the AIE API x86 emulation header
 #define AIEHLC_SOURCE_DIR "."
@@ -28,6 +29,27 @@
 namespace convautotile {
 
 namespace {
+
+std::string emuHeaderPath() {
+    const std::string rel = "/src/mlir/runtime/aie_api_x86emu.h";
+    std::vector<std::string> roots;
+    if (const char *d = std::getenv("AIEHLC_DIR"); d && *d)
+        roots.push_back(d);
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        std::string dir = std::string(exe, n);
+        for (int up = 0; up < 3; ++up) {
+            dir = dir.substr(0, dir.rfind('/'));
+            roots.push_back(dir);
+        }
+    }
+    roots.push_back(AIEHLC_SOURCE_DIR);
+    for (const std::string &r : roots)
+        if (access((r + rel).c_str(), R_OK) == 0)
+            return r + rel;
+    return std::string(AIEHLC_SOURCE_DIR) + rel;
+}
 
 // ---------------------------------------------------------------------------
 // Kernel / port parsing
@@ -545,7 +567,7 @@ bool runHarness(const std::string &harness, const std::string &srcName, int rows
     const char *cxx = std::getenv("CXX");
     std::string cc = std::string(cxx && *cxx ? cxx : "g++") +
                      " -std=c++20 -O2 -g -w -fsanitize=address -fno-omit-frame-pointer " + "-DAIEHLC_EMU_HEADER='\"" +
-                     std::string(AIEHLC_SOURCE_DIR) + "/src/mlir/runtime/aie_api_x86emu.h\"' " +
+                     emuHeaderPath() + "\"' " +
                      (s_traceIncludeDir.empty() ? std::string() : "-I'" + s_traceIncludeDir + "' ") + "-o " + dir +
                      "/h " + dir + "/harness.cc > " + dir + "/cc.log 2>&1";
     if (std::system(cc.c_str()) != 0) {
