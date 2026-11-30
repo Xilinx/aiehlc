@@ -15,6 +15,7 @@ export PATH=$PATH:$AIEHLC_DIR:$SCRIPT_DIR:$SCRIPT_DIR/test
 usage() {
     echo "Usage: $0 [--help] [--dev] [--path-set-only] [--enable-llvmaie] [--bsp-use-git-repo=<repo>] [--vitis-settings PATH]"
     echo "  --dev                      Developing aiehlc itself: also install the git pre-commit hook"
+    echo "  --gen-bsp                  Generate the BSPs with Vitis instead of using the prebuilt thirdparty/arch/*/bsp"
     echo "  --help                     Show this help message"
     echo "  --path-set-only            Set up the path only"
     echo "  --enable-llvmaie           Skip llvm-aie installation"
@@ -72,6 +73,7 @@ PATH_SET_ONLY=0
 AIE_RT_DEFAULT_REPO="${AIE_RT_REPO:-https://github.com/Xilinx/aie-rt.git}"
 VITIS_SETTINGS_PATH="${VITIS_SETTINGS_PATH:-/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh}"
 AIEHLC_DEV=0
+GEN_BSP=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -85,6 +87,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dev)
             AIEHLC_DEV=1
+            shift
+            ;;
+        --gen-bsp)
+            GEN_BSP=1
             shift
             ;;
         --path-set-only)
@@ -268,7 +274,9 @@ if [ "$SKIP_BSP" -eq 0 ]; then
         rm -rf "${AIE_DRIVER_PARENT_DIR}/lib"/
     fi
 
-    if [ ! -d "${AIEHLC_DIR}/thirdparty/arch/cortexa78_0/workspace" ] || \
+    if [ "${GEN_BSP}" -eq 0 ]; then
+        echo "Using the prebuilt BSPs in thirdparty/arch/*/bsp (--gen-bsp generates them with Vitis)."
+    elif [ ! -d "${AIEHLC_DIR}/thirdparty/arch/cortexa78_0/workspace" ] || \
         [ ! -d "${AIEHLC_DIR}/thirdparty/arch/psv_cortexa72_0/workspace" ] || \
         [ ! -d "${AIEHLC_DIR}/thirdparty/arch/psv_cortexr5_0/workspace" ]; then
         echo "Generating BSPs..."
@@ -297,6 +305,14 @@ if [ "$SKIP_BSP" -eq 0 ]; then
         fi
 
         popd
+        for _bsp in psv_cortexa72_0 ${VEK385_XSA:+cortexa78_0}; do
+            if [ ! -f "${AIEHLC_DIR}/thirdparty/arch/${_bsp}/workspace/platform_baremetal/${_bsp}/standalone_${_bsp}/bsp/lib/libxil.a" ]; then
+                echo "ERROR: BSP generation for ${_bsp} did not produce bsp/lib/libxil.a (see the Vitis output above)."
+                unset _bsp
+                return 1
+            fi
+        done
+        unset _bsp
     else
         echo "BSPs already exist. Skipping generation."
     fi
