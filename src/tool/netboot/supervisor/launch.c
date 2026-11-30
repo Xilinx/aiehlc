@@ -79,9 +79,14 @@ int nb_launch(uint32_t max_run_ms, uint32_t *place_ms, char *msg, size_t msglen)
         return -3;
     }
     int patched = elf_patch_exit(NB_PHYS(NB_STAGING_BASE), g_nb.staged_size, (uint64_t)(uintptr_t)nb_park);
+    int aux = elf_patch_aux_info(NB_PHYS(NB_STAGING_BASE), g_nb.staged_size);
     *place_ms = (uint32_t)(nb_now_ms() - t0);
     size_t n0 = strlen(msg);
     snprintf(msg + n0, msglen - n0, patched ? ", _exit -> park" : ", _exit NOT patched (core stays busy after exit)");
+    if (aux) {
+        n0 = strlen(msg);
+        snprintf(msg + n0, msglen - n0, ", aux cores park in the supervisor");
+    }
     return nb_start(entry, max_run_ms, 0, g_nb.staged_size, msg, msglen);
 }
 
@@ -90,10 +95,15 @@ int nb_launch(uint32_t max_run_ms, uint32_t *place_ms, char *msg, size_t msglen)
 int nb_launch_streamed(struct nb_stream *s, uint64_t entry, uint32_t max_run_ms, uint32_t *place_ms, char *msg, size_t msglen) {
     uint64_t t0 = nb_now_ms();
     int patched = elf_stream_patch_exit(s, (uint64_t)(uintptr_t)nb_park);
+    int aux = elf_stream_patch_aux_info(s);
     elf_stream_sync(s); /* Xil_DCacheFlushRange over every PT_LOAD, then I-cache invalidate */
     *place_ms += (uint32_t)(nb_now_ms() - t0);
     size_t n0 = strlen(msg);
     snprintf(msg + n0, msglen - n0, patched ? ", _exit -> park" : ", _exit NOT patched (core stays busy after exit)");
+    if (aux) {
+        n0 = strlen(msg);
+        snprintf(msg + n0, msglen - n0, ", aux cores park in the supervisor");
+    }
     return nb_start(entry, max_run_ms, 1, s->size, msg, msglen);
 }
 
@@ -128,7 +138,7 @@ void nb_fill_ack(struct netboot_ack *ack) {
  *   app within its max_run_ms      -> BUSY, retry after the time it has left
  *   app past it, no FORCE          -> OVERTIME (resend with FORCE to preempt it)
  *   app past it, FORCE             -> terminate it (PLM) and OK, or STUCK when
- *                                     the PDI refuses (palmyra: design section 12,
+ *                                     the PDI refuses (VEK385_2: design section 12,
  *                                     item 4) -- only a re-bootstrap frees the core
  * KILL and STATUS are always admitted. */
 int nb_admit(uint32_t cmd, uint32_t flags, struct netboot_ack *ack, char *msg, size_t msglen) {
