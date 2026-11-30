@@ -24,7 +24,9 @@
 #pragma persistent_kernel
 #endif
 
+#ifndef QG_K /* K of one launch = the model's hidden size (4096: 9B, 2048: 2B); a multiple of 2048 */
 #define QG_K 4096
+#endif
 #define QG_M 4
 #ifndef QG_MR /* the mesh: QG_MR rows x QG_MC columns of cores, QG_MR x QG_MC x QG_U = 256 row blocks */
 #define QG_MR 4
@@ -32,14 +34,22 @@
 #ifndef QG_MC
 #define QG_MC 4
 #endif
-#define QG_U (256 / (QG_MR * QG_MC)) /* row blocks per core */
-#define QG_PCOL_END (2 + QG_MC)      /* partition columns 2 .. 2 + QG_MC: the control-packet column + the mesh */
-#define QG_CH 4
+#ifndef QG_U /* row blocks per core: a launch is QG_MR x QG_MC x QG_U row blocks of 16 rows (256 = 4096 rows) */
+#define QG_U (256 / (QG_MR * QG_MC))
+#endif
+#ifndef QG_PCOL /* the partition's first column: the control-packet column, the mesh in the QG_MC columns after it */
+#define QG_PCOL 2
+#endif
+#ifndef QG_PCOL_END /* the partition's last column: wider than the mesh when w is read from other columns' shims */
+#define QG_PCOL_END (QG_PCOL + QG_MC)
+#endif
+#define QG_CH (QG_K / 1024) /* K chunks (16 groups of 64 K) per row block */
 #define QG_CB 8704
-#define QG_XB 17408
+#define QG_XH 8704 /* x: halves of 32 K groups -- tiles (8192 B), then scales (512 B) */
+#define QG_XB (QG_K / 2048 * QG_XH)
 #define QG_YB 256
-#define QG_NCH 1024 /* chunks per launch: 256 row blocks x QG_CH */
-#define QG_NRB 256  /* row blocks per launch */
+#define QG_NRB (QG_MR * QG_MC * QG_U) /* row blocks per launch */
+#define QG_NCH (QG_NRB * QG_CH)       /* chunks per launch */
 
 // w: one stream per core through a MemTile FIFO; x: the same block for every core, multicast, held once
 #define QG_OPTS_W {.depth = 2, .stage = aie::stage::memtile_ring, .align = 64}
@@ -66,7 +76,9 @@
 #undef QG_GROUP
 #define QG_GROUP(acc, wt, ws, xt, xs) (void)(wt)
 #endif
-#if defined(QG_EPI2) || defined(QG_EPI3) /* epilogue experiments: the scales as whole 64-lane vectors */
+// QG_EPI2: the scales as 64-lane vectors, (sum x x scale) x w scale. Cheaper per group, but the rounding order
+// differs from the default: results agree only to within the fp32 rounding (the engine's tokens can differ).
+#ifdef QG_EPI2
 #undef QG_GROUP
 #define QG_SV_(ws, xs, wsr_, xsr_)                                                                                     \
     const aie::vector<float, 16> wsf_ =                                                                                \
@@ -81,7 +93,6 @@
     mm_.mac(aie::load_v<64>((xt) + 64), aie::load_v<128>((wt) + 128).cast_to<int4>());                                 \
     mm_.mac(aie::load_v<64>((xt) + 128), aie::load_v<128>((wt) + 256).cast_to<int4>());                                \
     mm_.mac(aie::load_v<64>((xt) + 192), aie::load_v<128>((wt) + 384).cast_to<int4>())
-#if defined(QG_EPI2)
 #define QG_GROUP(acc, wt, ws, xt, xs)                                                                                  \
     do {                                                                                                               \
         QG_MM_(mm_, wt, xt);                                                                                           \
@@ -89,17 +100,6 @@
         const aie::vector<float, 64> cf_ = aie::to_float(mm_.to_vector<int32_t>(), 0);                                 \
         acc = aie::mac(acc, aie::mul(cf_, xsr_).to_vector<float>(), wsr_);                                             \
     } while (0)
-#else /* QG_EPI3: native bf16 multiplies into the fp32 accumulator (approximate: bounds the epilogue's cost) */
-#define QG_GROUP(acc, wt, ws, xt, xs)                                                                                  \
-    do {                                                                                                               \
-        QG_MM_(mm_, wt, xt);                                                                                           \
-        QG_SV_(ws, xs, wsr_, xsr_);                                                                                    \
-        const aie::vector<bfloat16, 64> cb_ = aie::to_float<bfloat16>(mm_.to_vector<int32_t>(), 0);                    \
-        const aie::vector<bfloat16, 64> sb_ =                                                                          \
-            aie::to_vector<bfloat16>(aie::accum<accfloat, 64>(aie::mul(wsr_, xsr_)));                                  \
-        acc = aie::mac(acc, cb_, sb_);                                                                                 \
-    } while (0)
-#endif
 #endif
 #define QG_ACC_LOAD(acc, p) aie::accum<accfloat, 64> acc(aie::load_v<64>(p))
 #define QG_ACC_SAVE(p, acc) aie::store_v((p), (acc).to_vector<float>())
@@ -145,7 +145,7 @@ __global__ void qwen_gemv(aie::port<input_window_int8 *, aie::shape<QG_NCH, QG_C
             const int8_t *wb = aie::load_buffer(w, {(c * QG_U + u) * QG_CH + kc, 0}, {1, QG_CB}, QG_OPTS_W);
             for (int gg = 0; gg < 16; gg++) { /* group g = 16 kc + gg of the row block */
                 const int g = kc * 16 + gg;
-                const int8_t *xh = xb + (g / 32) * (QG_XB / 2);
+                const int8_t *xh = xb + (g / 32) * QG_XH;
                 QG_GROUP(acc, wb + gg * 512, wb + 8192 + gg * 32, xh + (g % 32) * 256,
                          (const float *)(xh + 8192) + (g % 32) * QG_M);
             }
@@ -167,6 +167,6 @@ extern "C" void qwen_gemv_launch(int8_t *w, int8_t *x, int8_t *y) {
     __Runtime_ctrl_pmap_enable(0);
     aieSetDevice(0);
     aieArray device;
-    aieMesh mesh = device.partition({2, QG_PCOL_END, 0, 6}, QG_MR, QG_MC); // + the control-packet column
+    aieMesh mesh = device.partition({QG_PCOL, QG_PCOL_END, 0, 6}, QG_MR, QG_MC); // + the control-packet column
     qwen_gemv<<<mesh>>>(w, x, y);
 }

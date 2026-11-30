@@ -62,7 +62,7 @@ static void prep_groups(const float *x, int K, int n, int s, int8_t *xbuf, int c
             }
 #endif
             for (int c = 0; c < copies; c++) {
-                int8_t *half = xbuf + (size_t)c * QA_XB + (g / 32) * (QA_XB / 2), *xt = half + (g % 32) * 4 * QA_M * 16;
+                int8_t *half = xbuf + (size_t)c * QA_XB + (g / 32) * QA_XHALF, *xt = half + (g % 32) * 4 * QA_M * 16;
                 ((float *)(half + 32 * 4 * QA_M * 16))[(g % 32) * QA_M + m] = sc;
                 for (int t = 0; t < 4; t++) /* tile t holds K 16 t .. 16 t + 15 of the group */
 #ifdef __aarch64__
@@ -93,18 +93,30 @@ struct scat_job {
     const float *ybuf;
     float *y;
     int R, l, s, t0, nt;
+    int par;  /* with a y ring: which part of the ring the launch wrote (launch number % yring) */
+    int done; /* scattered (by the wait hook) */
 };
 static void scatter(void *c, int part, int nparts) {
+    struct scat_job *j = (struct scat_job *)c;
     (void)part, (void)nparts;
-    const struct scat_job *j = (const struct scat_job *)c;
-    if (j->a->ycached)
-        qw_dcache_invalidate((intptr_t)j->ybuf, QA_YB); /* (an uncached ybuf skips this) */
-    for (int rb = 0; rb < QA_ROWS / 16; rb++) {
+    const int ring = j->a->yring > 1 ? j->a->yring : 1, nrb = QA_ROWS / 16;
+    const int U = ring > 1 ? nrb / j->a->ycores : nrb; /* row blocks of one core */
+    const size_t coreb = (size_t)U * QA_M * 16 * sizeof(float);
+    if (j->a->ycached) { /* (an uncached ybuf skips this) */
+        if (ring == 1)
+            qw_dcache_invalidate((intptr_t)j->ybuf, QA_YB);
+        else /* the launch's part of every core's area: the rest is being written by the launch now running */
+            for (int c0 = 0; c0 < j->a->ycores; c0++)
+                qw_dcache_invalidate((intptr_t)j->ybuf + (intptr_t)((size_t)(c0 * ring + j->par) * coreb),
+                                     (intptr_t)coreb);
+    }
+    for (int rb = 0; rb < nrb; rb++) {
         const int row0 = j->l * QA_ROWS + rb * 16;
         if (row0 >= j->R)
             break;
+        const size_t rbx = ring > 1 ? (size_t)((rb / U) * ring + j->par) * U + rb % U : (size_t)rb;
         for (int m = 0; m < j->nt; m++) {
-            const float *src = j->ybuf + ((size_t)rb * QA_M + m) * 16;
+            const float *src = j->ybuf + (rbx * QA_M + m) * 16;
             float *dst = j->y + (size_t)(j->t0 + m) * j->R + row0;
             if (j->s == 0)
                 memcpy(dst, src, sizeof(float) * 16);
@@ -113,6 +125,22 @@ static void scatter(void *c, int part, int nparts) {
                     dst[i] += src[i];
         }
     }
+    j->done = 1;
+}
+struct scat_set {
+    struct scat_job *job;
+    int *n;
+};
+static void scatter_all(struct scat_set *ps) {
+    for (int i = 0; i < *ps->n; i++)
+        if (!ps->job[i].done)
+            scatter(&ps->job[i], 0, 1);
+    *ps->n = 0;
+}
+/* the runtime's wait hook: the previous call's y, scattered while this call's launches run */
+static int scatter_hook(void *c) {
+    scatter_all((struct scat_set *)c);
+    return 1;
 }
 
 void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) {
@@ -121,8 +149,13 @@ void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
         qw_matmul_cpu(NULL, w, x, n, y);
         return;
     }
-    const int R = w->rows, S = w->cols / QA_K, L = w->prow / QA_ROWS, nrb = w->prow / 16;
-    const size_t slice_bytes = (size_t)nrb * (QA_K / 1024) * QW_CHUNK_BYTES, launch_bytes = slice_bytes / L;
+    const int R = w->rows, S = w->cols / QA_K, L = w->prow / QA_ROWS;
+    /* the matrix as stored (w may be a view of its first rows): its launches per slice and their groups */
+    const int Lf = (w->srow > w->prow ? w->srow : w->prow) / QA_ROWS, nrb = Lf * (QA_ROWS / 16);
+    struct scat_job pend[QA_GROUP_MAX]; /* y ring: the last call's launches, not yet scattered */
+    int npend = 0;
+    struct scat_set ps = {pend, &npend};
+    const size_t slice_bytes = (size_t)nrb * QW_SLICE_CH * QW_CHUNK_BYTES, launch_bytes = slice_bytes / Lf;
     for (int t0 = 0; t0 < n; t0 += QA_M) {
         const int nt = n - t0 < QA_M ? n - t0 : QA_M;
         for (int s = 0; s < S; s++) {
@@ -141,18 +174,51 @@ void qw_matmul_aie(void *ctx, const qw_mat *w, const float *x, int n, float *y) 
                 qw_dcache_flush((intptr_t)a->xbuf, xbytes);
             if (a->now)
                 a->cpu_s += a->now() - c0, a->prep_s += a->now() - c0;
-            for (int l = 0; l < L; l++) {
+            /* launches of a slice in groups of up to a->group (the blob's layout): one host call each */
+            const int G = a->group > 1 && a->launch_group && a->yring > 1 && a->set_hook ? a->group : 1;
+            for (int l = 0; l < L;) {
+                /* (the blob's rule, qwen_convert.py launch_groups: the slice's last launch on its own -- its y
+                 * is scattered after the call, a group's while the next call runs) */
+                const int ng = G <= 1 || l == Lf - 1 ? 1 : (Lf - 1 - l < G ? Lf - 1 - l : G);
+                /* (a view that ends inside a group still runs the whole group: its rows past the view are not
+                 * scattered) */
                 const double t1 = a->now ? a->now() : 0;
-                a->launch((int8_t *)(w->data + s * slice_bytes + l * launch_bytes), a->xbuf, (int8_t *)a->ybuf);
-                a->launches++;
+                const int ring = a->yring > 1 && a->set_hook;
+                /* y scattered by the core that launched (in parts on the worker cores it is no faster once it
+                 * is safe -- doc/plan/qwen_palmyra.md, 2026-11-28). With a y ring the previous call's y is
+                 * scattered while this one runs (the wait hook), else right after each launch. */
+                if (ring && npend)
+                    a->set_hook(scatter_hook, &ps);
+                int8_t *wl = (int8_t *)(w->data + s * slice_bytes + l * launch_bytes);
+                if (ng > 1)
+                    a->launch_group(wl, a->xbuf, (int8_t *)a->ybuf, ng);
+                else
+                    a->launch(wl, a->xbuf, (int8_t *)a->ybuf);
                 const double t2 = a->now ? a->now() : 0;
-                /* scattered here, by the core that launched: a worker core reading y (or the next launch started
-                 * at once) saw stale lines at the tail of the buffer -- see doc/plan/qwen_palmyra.md, 2026-11-27 */
-                const struct scat_job j = {a, a->ybuf, y, R, l, s, t0, nt};
-                scatter((void *)&j, 0, 1);
+                if (ring) {
+                    a->set_hook(0, 0);
+                    scatter_all(&ps); /* (whatever the launch did not get to in the hook) */
+                    for (int i = 0; i < ng; i++) {
+                        const struct scat_job j = {
+                            a, a->ybuf, y, R, l + i, s, t0, nt, (int)((a->launches + i) % a->yring), 0};
+                        pend[i] = j;
+                    }
+                    npend = ng;
+                } else {
+                    struct scat_job j = {a, a->ybuf, y, R, l, s, t0, nt, 0, 0};
+                    scatter(&j, 0, 1);
+                }
+                a->launches += ng;
+                l += ng;
                 if (a->now)
                     a->aie_s += t2 - t1, a->cpu_s += a->now() - t2;
             }
         }
+    }
+    if (npend) { /* the last call's launches */
+        const double c0 = a->now ? a->now() : 0;
+        scatter_all(&ps);
+        if (a->now)
+            a->cpu_s += a->now() - c0;
     }
 }

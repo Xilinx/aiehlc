@@ -9,14 +9,35 @@ the AIE array as int4 x int8 GEMVs. Everything else runs on one A78 core: embedd
 DeltaNet recurrence, attention, MTP speculative decoding and sampling. The whole thing is a C engine linked
 with an aiehlc library.
 
-Measured on a farm VEK385_2 (farm board palmyra-14, 2026-11-26/27, 1 GHz AIE, weights int4 group 64):
+Measured on a farm VEK385_2 (farm board palmyra-14, 2026-11-28, 1 GHz AIE, weights int4 group 64), prompts
+en / zh / poem, the tokens identical in every configuration:
+
+| configuration | decode tok/s | one 4096 x 4096 launch |
+|---|---|---|
+| 4 x 4 mesh, 4 shim columns, default PDI | 8.9 / 8.7 / 7.7 | 0.338 ms, 26.4 GB/s of weights |
+| 4 x 8 mesh, 8 shim columns by DRAM channel (DDR zones), 4 KB-interleave PDI | 10.5 / 10.2 / 9.0 | 0.279 ms, 31.9 GB/s |
+| the same + a 48 K draft vocabulary ordered on chat text (fewer verify passes) | 11.9 / 10.8 / 10.0 | 0.279 ms |
+| the same + y scattered during the next launch + the first draft's second choice as a branch token | 12.8 / 12.7 / 11.2 | 0.285 ms |
+| the same + launch groups (up to 4 launches of a matrix per host call, `--launch-group 4`) -- the exact engine, `-D QW_LM_ROWS=0` | 12.95 / 12.9 / 11.3 | 0.276 ms |
+| the same + the verify lm_head on the first 96 K rows of the frequency order (not exact) | 13.75 / 13.7 / 12.0 | 0.276 ms |
+| the same + near-tie draft acceptance (margin 1.0; the wording differs from greedy) | 14.3 / 13.8 / 13.7 | 0.276 ms |
+| **default (`--mesh 4x8`): the same on the board's DEFAULT PDI + a third draft after three fully accepted passes** | **14.7 / 14.2 / 14.7** (exact mode 13.3 / 13.3 / 11.7) | 0.268 ms |
+| **`--mesh 4x4`** (16 cores, 4 shim columns, default PDI, the same engine) | **12.1 / 11.8 / 12.1** (exact mode 11.0 / 11.0 / 9.6) | 0.335 ms |
+
+The chat page on the 4 x 8 mesh: 13.9–21.3 tok/s by how predictable the answer is (a count 21.3, a translation
+20.8, a list 18.8, code 16.5–17.2, explanations 13.9–14.9).
+
+**Two meshes, one parameter.** `bash src/APP/qwen/board/qwen_deploy.sh --mesh 4x8|4x4 --model $MODEL --work $WORK
+--board palmyra-14 --host gomphus12` builds the library for that mesh (its compile parameters: `QG_MR` / `QG_MC`
+and, for 4 x 8, the shim columns and DDR zones), converts the weights to that library's layout, loads them and
+prints the chat server's command line. The mesh is a property of the library, and the blob follows the library's
+plan: each mesh keeps its own library and ~5 GB blob under `$WORK`, the board's DDR holds one of them, and
+switching is one more run of the script (~2 minutes when both exist). Both meshes run on the board's default PDI.
 
 | | |
 |---|---|
-| decode | **6.9–8.0 tok/s**, depending on the prompt (two MTP drafts per verify pass, six worker A78 cores) |
-| end to end on the board | ~6–7 tok/s (prefill 1.0–1.35 s for a 20–27 token prompt) |
-| one 4096 x 4096 AIE launch | 0.355 ms (persistent kernel), ~25 GB/s of weights |
-| per decode step (~230 ms) | AIE ~85 % (verify 477 launches + the drafts), CPU ~15 % on 7 cores |
+| end to end on the board | ~9 tok/s (prefill 0.75–1.04 s for a 20–27 token prompt); the chat page's test question 12 tok/s |
+| per decode step (~180 ms) | AIE ~80 % (verify 477 launches + the drafts), CPU ~20 % on 7 cores |
 | AIE GEMM, weights streamed / activations resident, Qwen shapes | 85–87 % of the int8 peak (goal 1, GEMMOP chapter 12) |
 
 The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../doc/plan/qwen_palmyra.md).
@@ -53,11 +74,22 @@ AIEHLC_DEFINES="-DQG_PERSISTENT=1" source script/aiehlc.sh --aie-version 5 \
 mkdir -p $LIB && cp aout/worklocal/build/libqwen_gemv_lib.a aout/worklocal/aiehlc_plan.h \
         thirdparty/alib/lib/libxaienginea78.a $LIB/
 
+#    The 8-column build (4 x 8 cores; every mesh column reads through a shim column of its own DRAM channel,
+#    the weights page-interleaved per column, skill planddrzones; qwen_deploy.sh --mesh 4x8 does all of this):
+#    AIEHLC_PALMYRA_COLS=36 AIEHLC_PLAN_SHIM_COLS="1,2,3,4,5,0,14,16" \
+#    AIEHLC_PLAN_DDR_ZONES="4096:0,1,0,3,3,1,2,2" \
+#    AIEHLC_DEFINES="-DQG_PERSISTENT=1 -DQG_MR=4 -DQG_MC=8 -DQG_PCOL=0 -DQG_PCOL_END=16" source script/aiehlc.sh ...
+#    It was designed for a 4 KB-interleave PDI but measures 3 % faster on the board's default PDI (128 B
+#    interleave): no BOOT_IMAGE needed.
+
 # 2. weights -> blob (host; the model and the blob stay out of the repo). Every launch is put in the order
 #    the plan's shim BDs read, by the generated aiehlc_plan_arrange -- rebuild the blob when the plan changes
-python3 src/APP/qwen/tools/qwen_draftvocab.py $MODEL lm_order.npy corpus_en.txt corpus_zh.txt
+#    lm_order.npy: the vocabulary by frequency, for the draft's short list. Use text like the model's answers
+#    (instruction / answer sets in every language served, plus general text): with encyclopedia text alone the
+#    first 16 K rows held only 71 % of the emitted tokens and a third of the drafts could never be accepted
+python3 src/APP/qwen/tools/qwen_draftvocab.py $MODEL lm_order.npy chat_en.txt chat_zh.txt corpus_en.txt corpus_zh.txt
 python3 src/APP/qwen/tools/qwen_convert.py $MODEL qwen35_9b.qwb --lm-order lm_order.npy \
-        --plan-header $LIB/aiehlc_plan.h
+        --plan-header $LIB/aiehlc_plan.h --launch-group 4   # 4: a matrix's launches in groups (32-core mesh)
 
 # 3. blob -> the board's DDR_LOW1 (0x8_0000_0000; DDR keeps it until the board is power cycled)
 python3 src/APP/qwen/board/qwen_board.py loaders qwen35_9b.qwb loaders/ \
@@ -66,7 +98,10 @@ python3 src/APP/qwen/board/qwen_board.py load loaders/ --board palmyra-14 --host
 
 # 4. the chat page (builds the engine objects once, then one ELF per question)
 python3 src/APP/qwen/web/qwen_web.py --model $MODEL --lib $LIB \
-        --board palmyra-14 --host gomphus12 --port 8101
+        --board palmyra-14 --host gomphus12 --port 8101 \
+        --mesh 4x8 --shim-cols 1,2,3,4,5,0,14,16 --ddr-peak 35   # what the page's hardware panel draws: give
+        # the library's mesh (QG_MR x QG_MC), its AIEHLC_PLAN_SHIM_COLS and the deployment's read rate; a 4 x 4
+        # library on the default PDI is --mesh 4x4 --shim-cols "" --ddr-peak 26
 ```
 
 A single app run without the page: `qwen_tok.py $MODEL encode "question" --header qwen_prompt.h --ngen 64`,
@@ -87,5 +122,23 @@ first), linked with `--obj $LIB/libqwen_gemv_lib.a -L $LIB -l xaienginea78`, and
   run at ~0.5 GB/s. Forgetting the flush gives stale x (MTP acceptance drops to 0 %).
 - **A polynomial `expf` or an fp16 DeltaNet state was slower** than libm / fp32 on the A78. The NEON
   `exp4` / `silu_vec` / `dot` helpers are what gained.
-- MTP decoding emits exactly the plain greedy sequence (the drafts are verified), so the text does not depend
+- **A blob built for a plan with DDR zones can only be read by the AIE.** Its launches are page-interleaved,
+  so the CPU fallback (`matmul_rows`) refuses it instead of reading garbage; build a blob without zones for
+  an x86 / CPU-only run.
+- **The kernel's cheaper epilogue (`QG_EPI2`) is not bit-identical**: one of three test prompts produced other
+  tokens. It stays off.
+- **A launch in the app was 0.03–0.05 ms slower than the self-test** until the runtime stopped rewriting
+  whole shim BDs and re-starting every tile channel per launch (skill **planlaunchmmio**).
+- **A blob with a launch group must be launched in those groups** (the engine does: `qa_ctx.group` from the
+  blob header). A view of a matrix's first rows (the draft's lm_head) keeps the stored matrix's groups
+  (`qw_mat.srow`); grouped by the view's own size it reads mis-laid weights, which shows only as fewer accepted
+  drafts. `--launch-group 4` needs the 32-core mesh (y ring of 8 launches: 8 x 8 BD iterations).
+- **The default build is not the exact greedy decoder** (allowed for speed, 2026-11-28). Two things differ:
+  `QW_LM_ROWS` (98304) limits the verify pass's lm_head to the first rows of the frequency-ordered vocabulary (a
+  token further down is never emitted), and `QW_ACCEPT_MARGIN` (1.0) accepts a draft the model rates within
+  that many logits of its best token (about one token in ten is then a near tie: the wording differs from
+  greedy decoding). **One switch turns both off:** build with `-D QW_EXACT=1`, start the chat page's server with
+  `--exact`, tick the page's "exact" box, or send `"exact": true` in an `/api/chat` request (per question: the
+  prompt object carries `qw_prompt_exact`). Exact: 12.9 / 12.9 / 11.3 tok/s; default: 14.3 / 13.8 / 13.7.
+- In exact mode, MTP decoding emits exactly the plain greedy sequence (the drafts are verified), so the text does not depend
   on acceptance.

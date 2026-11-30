@@ -7259,7 +7259,7 @@ static struct {
     unsigned gen;
     uint8_t col, row, id, kind; /* kind 0 = BD, 1 = ooo channel (id = ch | dir << 4) */
     uint64_t addr;
-    uint32_t hash;
+    uint32_t hash, len;
 } s_bd_once[RT_BD_ONCE_MAX];
 static int s_bd_once_n;
 
@@ -7296,6 +7296,16 @@ static struct_kernel_group rt_plan_kg_store(XAie_DevInst *dev, struct_kernel_gro
     }
     return kg;
 }
+/* Launches a persistent plan prepares at once (go locks, tile channel starts): the tiles only wait for data, so
+ * what the next launches need can be queued ahead. 1 = every launch on its own. AIEHLC_PLAN_AHEAD (build) or
+ * __Runtime_plan_ahead() (run time, before the first launch). */
+#ifndef AIEHLC_PLAN_AHEAD
+#define AIEHLC_PLAN_AHEAD 8
+#endif
+static int g_rt_plan_ahead = AIEHLC_PLAN_AHEAD;
+static int s_plan_go_credit;
+static inline int rt_grp_times(void); /* launches of the host call (a launch group: n) */
+void __Runtime_plan_ahead(int launches) { g_rt_plan_ahead = launches < 1 ? 1 : launches > 32 ? 32 : launches; }
 /* 1: a later launch of the persistent kernel, handled (go locks released); 0: start the cores. */
 static int rt_plan_go(XAie_DevInst *dev, struct_kernel_group kg) {
     static XAie_DevInst *s_run_dev;
@@ -7303,28 +7313,64 @@ static int rt_plan_go(XAie_DevInst *dev, struct_kernel_group kg) {
     if (g_rt_plan_go_lock < 0)
         return 0;
     if (s_run_dev == dev && s_run_gen == g_partition_gen) {
+        /* A core takes one go per launch and then waits for the launch's data, so the go's of the next
+         * launches can be handed over in one write (each MMIO write is ~372 ns x the cores, every launch). */
+        const int need = rt_grp_times(); /* a launch group takes n go's */
+        if (s_plan_go_credit >= need) {
+            s_plan_go_credit -= need;
+            return 1;
+        }
         unsigned long long tg = RT_PROF_TIC();
+        /* a lock counts to 63: four times the channels' look-ahead (their start repeat count is the tighter field) */
+        /* (every earlier launch is over, so the locks hold exactly the credits left: setting them anew is safe) */
+        int go = g_rt_plan_ahead > 1 ? (g_rt_plan_ahead * 4 > 60 ? 60 : g_rt_plan_ahead * 4) : 1;
+        if (go < need)
+            go = need;
         for (uint32_t i = 0; i < kg.num_tiles; i++)
             if (__Runtime_is_aie_core_tile(kg.tiles[i]))
-                XAie_LockSetValue(dev, kg.tiles[i], XAie_LockInit((u8)g_rt_plan_go_lock, 1));
+                XAie_LockSetValue(dev, kg.tiles[i], XAie_LockInit((u8)g_rt_plan_go_lock, (s8)go));
+        s_plan_go_credit = go - need;
         RT_PROF_PHASE(PH_COREEN, tg);
         return 1;
     }
     s_run_dev = dev;
     s_run_gen = g_partition_gen;
+    s_plan_go_credit = 0;
     return 0;
 }
 
-/* 1 if the identical write was already made (skip it); records it otherwise */
+/* 1 if the identical write was already made (skip it); 2 if it was made at another address (the old one in
+ * s_bd_once_prev_addr); records it otherwise */
+static uint64_t s_bd_once_prev_addr;
+static uint32_t s_bd_once_prev_len;
+static int rt_bd_once_seen_len(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint8_t id, uint64_t addr,
+                               uint32_t hash, uint32_t len);
 static int rt_bd_once_seen(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint8_t id, uint64_t addr, uint32_t hash) {
+    return rt_bd_once_seen_len(dev, t, kind, id, addr, hash, 0U);
+}
+/* the same with the BD's length kept out of `hash`: 2 also when only the address and / or the length moved (the
+ * old ones in s_bd_once_prev_addr / s_bd_once_prev_len) */
+static int rt_bd_once_seen_len(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint8_t id, uint64_t addr,
+                               uint32_t hash, uint32_t len) {
     if (!g_rt_plan_bd_once)
         return 0;
     int slot = -1;
-    for (int i = 0; i < s_bd_once_n; i++)
+    /* every launch makes the same calls in the same order: look at the entry after the last hit first
+     * (a scan from 0 of a few hundred entries, ~200 times per launch, was ~10 us of each launch) */
+    static int s_cursor;
+    for (int n = 0, i = s_cursor < s_bd_once_n ? s_cursor : 0; n < s_bd_once_n;
+         n++, i = i + 1 < s_bd_once_n ? i + 1 : 0)
         if (s_bd_once[i].dev == dev && s_bd_once[i].col == t.Col && s_bd_once[i].row == t.Row &&
             s_bd_once[i].kind == kind && s_bd_once[i].id == id) {
-            if (s_bd_once[i].gen == g_partition_gen && s_bd_once[i].addr == addr && s_bd_once[i].hash == hash)
+            s_cursor = i + 1;
+            if (s_bd_once[i].gen == g_partition_gen && s_bd_once[i].addr == addr && s_bd_once[i].hash == hash &&
+                s_bd_once[i].len == len)
                 return 1;
+            if (s_bd_once[i].gen == g_partition_gen && s_bd_once[i].hash == hash) { /* the address / length moved */
+                s_bd_once_prev_addr = s_bd_once[i].addr, s_bd_once_prev_len = s_bd_once[i].len;
+                s_bd_once[i].addr = addr, s_bd_once[i].len = len;
+                return 2;
+            }
             slot = i;
             break;
         }
@@ -7341,6 +7387,7 @@ static int rt_bd_once_seen(XAie_DevInst *dev, XAie_LocType t, uint8_t kind, uint
     s_bd_once[slot].id = id;
     s_bd_once[slot].addr = addr;
     s_bd_once[slot].hash = hash;
+    s_bd_once[slot].len = len;
     return 0;
 }
 
@@ -7401,10 +7448,156 @@ void __Runtime_dma_channel_enable(XAie_DevInst *dev, XAie_LocType t, int ch, int
     XAie_DmaChannelEnable(dev, t, (u8)ch, mm2s ? DMA_MM2S : DMA_S2MM);
 }
 
+/* A launch group: the next host launch runs n launches of a persistent plan back to back. `base` is the grouped
+ * input argument (the weights) laid out by aiehlc_plan_arrange_group -- `image` bytes per launch, a column's region
+ * `region` bytes (AIEHLC_PLAN_GROUP_REGION). Its shim BDs get n times as long (one start); every other shim
+ * channel is started n times as often; the go locks and tile channel starts are taken n at a time; the outputs
+ * need a ring of at least n launches (__Runtime_plan_out_ring). n = 0 ends group mode (plain launches, whose
+ * grouped BDs go back to one launch's length). */
+static uintptr_t g_grp_lo, g_grp_hi, g_grp_region = 1;
+static int g_grp_n; /* 0: no group mode */
+#define RT_GRP_BD_MAX 64
+static struct {
+    uint8_t col, bd;
+} s_grp_bd[RT_GRP_BD_MAX];
+static int s_grp_bd_n;
+void __Runtime_plan_group(int n, void *base, size_t image, size_t region) {
+    g_grp_n = n > 0 && region > 0 ? n : 0;
+    g_grp_lo = (uintptr_t)base, g_grp_hi = (uintptr_t)base + image, g_grp_region = region ? region : 1;
+}
+static void rt_grp_mark(XAie_LocType t, int bd) {
+    for (int i = 0; i < s_grp_bd_n; i++)
+        if (s_grp_bd[i].col == t.Col && s_grp_bd[i].bd == bd)
+            return;
+    if (s_grp_bd_n < RT_GRP_BD_MAX)
+        s_grp_bd[s_grp_bd_n].col = (uint8_t)t.Col, s_grp_bd[s_grp_bd_n++].bd = (uint8_t)bd;
+}
+static int rt_grp_marked(XAie_LocType t, int bd) {
+    for (int i = 0; i < s_grp_bd_n; i++)
+        if (s_grp_bd[i].col == t.Col && s_grp_bd[i].bd == bd)
+            return 1;
+    return 0;
+}
+/* how often the launch's other starts / credits are taken: n in a group */
+static inline int rt_grp_times(void) { return g_grp_n > 1 ? g_grp_n : 1; }
+
+/* An output buffer as a ring of n launches. The plan's output BDs iterate over a launch's blocks and wrap; with
+ * a ring every BD keeps iterating for n launches, so launch i's blocks land in the i % n-th part of each BD's
+ * area ([BD area][launch][block]) and the host may read launch i while launch i + 1 runs. `base` is the launch
+ * argument, `bytes` one launch's size (the buffer holds n x bytes); n x the BD's iteration count must fit the
+ * iteration field (64). Call before the first launch. */
+static uintptr_t g_out_ring_lo, g_out_ring_hi;
+static int g_out_ring_n;
+void __Runtime_plan_out_ring(void *base, size_t bytes, int n) {
+    g_out_ring_lo = (uintptr_t)base, g_out_ring_hi = (uintptr_t)base + bytes, g_out_ring_n = n;
+}
+
+/* Channel-start credits of a persistent plan: 0 = this launch's start was already queued; else the number of
+ * launches to queue now (1 when this start cannot be queued ahead). */
+#define RT_PLAN_START_MAX 160
+static struct {
+    XAie_DevInst *dev;
+    unsigned gen;
+    uint8_t col, row, ch, mm2s, bd;
+    int repeat, credit, fresh, ahead;
+} s_plan_start[RT_PLAN_START_MAX];
+static int s_plan_start_n;
+static int rt_plan_start_ahead(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, int bd, int repeat) {
+    int ahead = g_rt_plan_ahead;
+    while (ahead > 1 && repeat * ahead > 256) /* the start queue's repeat count field */
+        ahead--;
+    int slot = -1;
+    for (int i = 0; i < s_plan_start_n; i++)
+        if (s_plan_start[i].dev == dev && s_plan_start[i].col == t.Col && s_plan_start[i].row == t.Row &&
+            s_plan_start[i].ch == ch && s_plan_start[i].mm2s == mm2s) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        if (s_plan_start_n >= RT_PLAN_START_MAX)
+            return 1;
+        slot = s_plan_start_n++;
+        s_plan_start[slot].dev = dev, s_plan_start[slot].col = (uint8_t)t.Col, s_plan_start[slot].row = (uint8_t)t.Row;
+        s_plan_start[slot].ch = (uint8_t)ch, s_plan_start[slot].mm2s = (uint8_t)mm2s, s_plan_start[slot].credit = 0;
+        s_plan_start[slot].fresh = 0;
+        s_plan_start[slot].gen = g_partition_gen;
+    }
+    if (s_plan_start[slot].gen != g_partition_gen) /* the partition was set up again: nothing is queued */
+        s_plan_start[slot].gen = g_partition_gen, s_plan_start[slot].credit = 0, s_plan_start[slot].fresh = 0;
+    if (s_plan_start[slot].credit > 0 && s_plan_start[slot].bd == bd && s_plan_start[slot].repeat == repeat) {
+        s_plan_start[slot].credit--;
+        return 0;
+    }
+    if (s_plan_start[slot].credit > 0) /* another start while launches are queued: no queueing on this channel */
+        return 1;
+    s_plan_start[slot].bd = (uint8_t)bd, s_plan_start[slot].repeat = repeat, s_plan_start[slot].ahead = ahead;
+    if (ahead > 1 && s_plan_start[slot].fresh) { /* its first queued start was consumed whole: two entries now */
+        s_plan_start[slot].credit = 2 * ahead - 1;
+        return -ahead;
+    }
+    s_plan_start[slot].fresh = ahead > 1;
+    s_plan_start[slot].credit = ahead - 1;
+    return ahead;
+}
+
+/* Called while the host waits for a launch's outputs: channels whose queued starts were all taken by the
+ * launch now running get their next two entries here, off the next launch's critical path (the queue holds
+ * four; the entry in use is the only one left in it). */
+static void rt_plan_start_prefill(void) {
+    if (g_rt_plan_go_lock < 0 || g_rt_plan_ahead <= 1 || g_rt_plan_launch <= 2 || rt_grp_times() > 1)
+        return; /* (a launch group leaves more than one entry in the queue: the next launch refills) */
+    for (int i = 0; i < s_plan_start_n; i++) {
+        if (s_plan_start[i].credit != 0 || !s_plan_start[i].fresh || s_plan_start[i].gen != g_partition_gen ||
+            s_plan_start[i].ahead <= 1)
+            continue;
+        const XAie_LocType t = XAie_TileLoc(s_plan_start[i].col, s_plan_start[i].row);
+        const XAie_DmaDirection dir = s_plan_start[i].mm2s ? DMA_MM2S : DMA_S2MM;
+        const u32 rep = (u32)(s_plan_start[i].repeat * s_plan_start[i].ahead);
+        if (XAie_DmaChannelSetStartQueue(s_plan_start[i].dev, t, s_plan_start[i].ch, dir, s_plan_start[i].bd, rep, 0) !=
+                XAIE_OK ||
+            XAie_DmaChannelSetStartQueue(s_plan_start[i].dev, t, s_plan_start[i].ch, dir, s_plan_start[i].bd, rep, 0) !=
+                XAIE_OK) {
+            printf("[aie_runtime] plan channel prefill (%u,%u) ch %u FAILED\n", (unsigned)t.Col, (unsigned)t.Row,
+                   (unsigned)s_plan_start[i].ch);
+            continue;
+        }
+        s_plan_start[i].credit = 2 * s_plan_start[i].ahead;
+    }
+}
+
+static void __Runtime_dma_channel_start_one(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, int bd, int repeat);
 void __Runtime_dma_channel_start(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, int bd, int repeat,
                                  int first_only) {
     if (first_only && !__Runtime_plan_first())
         return;
+    /* a persistent plan from its second launch on: the same start every launch, and a started task only waits
+     * for its data -- start the next launches' repeats in the same queue entry (see g_rt_plan_ahead) */
+    if (!first_only && g_rt_plan_go_lock >= 0 && g_rt_plan_launch > 1 && g_rt_plan_ahead > 1) {
+        for (int g = rt_grp_times(); g > 1; g--) /* a launch group takes n launches' starts */
+            __Runtime_dma_channel_start_one(dev, t, ch, mm2s, bd, repeat);
+        __Runtime_dma_channel_start_one(dev, t, ch, mm2s, bd, repeat);
+        return;
+    }
+    if (rt_grp_times() > 1)
+        repeat *= rt_grp_times();
+    if (XAie_DmaChannelSetStartQueue(dev, t, (u8)ch, mm2s ? DMA_MM2S : DMA_S2MM, (u8)bd, (u32)repeat, 0) != XAIE_OK)
+        printf("[aie_runtime] plan channel start (%u,%u) ch %d FAILED\n", (unsigned)t.Col, (unsigned)t.Row, ch);
+}
+
+/* one launch's start of a tile channel of a persistent plan, from its second launch on (credits) */
+static void __Runtime_dma_channel_start_one(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, int bd, int repeat) {
+    {
+        const int ahead = rt_plan_start_ahead(dev, t, ch, mm2s, bd, repeat);
+        if (ahead == 0)
+            return;
+        if (ahead < 0) { /* two queue entries (the queue holds four; nothing of this channel is left in it) */
+            repeat *= -ahead;
+            if (XAie_DmaChannelSetStartQueue(dev, t, (u8)ch, mm2s ? DMA_MM2S : DMA_S2MM, (u8)bd, (u32)repeat, 0) !=
+                XAIE_OK)
+                printf("[aie_runtime] plan channel start (%u,%u) ch %d FAILED\n", (unsigned)t.Col, (unsigned)t.Row, ch);
+        } else
+            repeat *= ahead;
+    }
     if (XAie_DmaChannelSetStartQueue(dev, t, (u8)ch, mm2s ? DMA_MM2S : DMA_S2MM, (u8)bd, (u32)repeat, 0) != XAIE_OK)
         printf("[aie_runtime] plan channel start (%u,%u) ch %d FAILED\n", (unsigned)t.Col, (unsigned)t.Row, ch);
 }
@@ -7417,6 +7610,14 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim(XAie_DevInst *dev, XAie_LocType ti
                                               int32_t dim_wrap0, int32_t dim_stride1, int32_t dim_wrap1,
                                               int32_t dim_stride2, int32_t dim_wrap2, int32_t dim_stride3,
                                               int32_t dim_wrap3) {
+    /* a launch group (__Runtime_plan_group): the grouped argument's shim BDs read n launches in one transfer --
+     * every column's region n times as long (rank x region scales, the place inside the region stays) */
+    if (g_grp_n > 0 && (uintptr_t)buffer >= g_grp_lo && (uintptr_t)buffer < g_grp_hi) {
+        const uintptr_t off = (uintptr_t)buffer - g_grp_lo, rank = off / g_grp_region, rest = off % g_grp_region;
+        buffer = (void *)(g_grp_lo + rank * g_grp_region * (uintptr_t)g_grp_n + rest);
+        len *= g_grp_n;
+        rt_grp_mark(tile, bd_id);
+    }
 
     unsigned long long __bd_t0 = RT_PROF_TIC();
     RT_PROF_INC(g_bd_write_n);
@@ -7462,13 +7663,28 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim(XAie_DevInst *dev, XAie_LocType ti
     AieRC bd_rc = XAIE_OK;
     rt_sb_rec aot_rec = {RT_AOT_CALL_BD, 0U, (uint8_t)bd_id, 0U, 0, tile, dma_addr, bd_args};
     unsigned long long __aot_t1 = RT_PROF_TIC();
-    const int __once_hit = rt_bd_once_seen(dev, tile, 2U, (uint8_t)bd_id, dma_addr, rt_aot_bd_hash(aot_args, 19U));
-    int __aot_hit = __once_hit ? 0 : rt_sb_aot_take(dev, &aot_rec, rt_aot_bd_hash(aot_args, 19U));
+    int32_t once_args[19]; /* the length apart from the hash: a launch group only makes the BD longer */
+    memcpy(once_args, aot_args, sizeof once_args);
+    once_args[1] = 0;
+    const int __once_hit =
+        rt_bd_once_seen_len(dev, tile, 2U, (uint8_t)bd_id, dma_addr, rt_aot_bd_hash(once_args, 19U), (uint32_t)len);
+    int __aot_hit = __once_hit == 1 ? 0 : rt_sb_aot_take(dev, &aot_rec, rt_aot_bd_hash(aot_args, 19U));
     unsigned long long __aot_t2 = RT_PROF_TIC();
-    if (__once_hit) {
+    if (__once_hit == 1) {
         memset(&DmaInst, 0, sizeof(DmaInst));
     } else if (__aot_hit) {
         memset(&DmaInst, 0, sizeof(DmaInst));
+    } else if (__once_hit == 2 && __bd_is_shim(tile_type) && !rt_sb_in_window(dev, tile)) {
+        /* the BD as written before, at another DDR address (the next block of a streamed tensor): the address
+         * words alone, not the whole BD */
+        memset(&DmaInst, 0, sizeof(DmaInst));
+        if (dma_addr != s_bd_once_prev_addr)
+            bd_rc = rt_seq_shim_bd_addr_update(dev, tile, (uint8_t)bd_id, dma_addr, s_bd_once_prev_addr);
+        if (bd_rc == XAIE_OK && (uint32_t)len != s_bd_once_prev_len &&
+            rt_seq_shim_bd_len_update(dev, tile, (uint8_t)bd_id, (uint32_t)len) != XAIE_OK) {
+            rt_seq_bd_desc(dev, tile, dma_addr, &bd_args, &DmaInst); /* no length register of its own */
+            RT_SB_CALL(dev, tile, bd_rc, XAie_DmaWriteBd(dev, &DmaInst, tile, (uint8_t)bd_id));
+        }
     } else {
         rt_seq_bd_desc(dev, tile, dma_addr, &bd_args, &DmaInst);
         RT_SB_CALL(dev, tile, bd_rc, XAie_DmaWriteBd(dev, &DmaInst, tile, (uint8_t)bd_id));
@@ -7523,6 +7739,12 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim_ooo(XAie_DevInst *dev, XAie_LocTyp
                                                   int32_t dim_wrap0, int32_t dim_stride1, int32_t dim_wrap1,
                                                   int32_t dim_stride2, int32_t dim_wrap2, int32_t iter_step_size,
                                                   int32_t iter_wrap) {
+    /* an output registered as a ring of launches (__Runtime_plan_out_ring): every BD's iteration runs n
+     * launches before it wraps, each BD's area n times as long */
+    if (g_out_ring_n > 1 && iter_wrap > 1 && (uintptr_t)buffer >= g_out_ring_lo && (uintptr_t)buffer < g_out_ring_hi) {
+        buffer = (void *)(g_out_ring_lo + ((uintptr_t)buffer - g_out_ring_lo) * (uintptr_t)g_out_ring_n);
+        iter_wrap *= g_out_ring_n;
+    }
 
     unsigned long long __bd_t0 = RT_PROF_TIC();
     RT_PROF_INC(g_bd_write_n);
@@ -7571,9 +7793,9 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim_ooo(XAie_DevInst *dev, XAie_LocTyp
     rt_sb_rec aot_rec = {RT_AOT_CALL_BD_OOO, 0U, (uint8_t)bd_id, 0U, 0, tile, dma_addr, bd_args};
     unsigned long long __aot_t1 = RT_PROF_TIC();
     const int __once_hit = rt_bd_once_seen(dev, tile, 0U, (uint8_t)bd_id, dma_addr, rt_aot_bd_hash(aot_args, 19U));
-    int __aot_hit = __once_hit ? 0 : rt_sb_aot_take(dev, &aot_rec, rt_aot_bd_hash(aot_args, 19U));
+    int __aot_hit = __once_hit == 1 ? 0 : rt_sb_aot_take(dev, &aot_rec, rt_aot_bd_hash(aot_args, 19U));
     unsigned long long __aot_t2 = RT_PROF_TIC();
-    if (__once_hit) {
+    if (__once_hit == 1) {
         memset(&DmaInst, 0, sizeof(DmaInst));
     } else if (__aot_hit) {
         memset(&DmaInst, 0, sizeof(DmaInst));
@@ -7755,6 +7977,9 @@ struct_ioevent __Runtime_startio(XAie_DevInst *dev, struct_io io, int32_t bd_id,
         }
     }
 
+    if (g_grp_n > 1 && __bd_is_shim(sio_tile_type) &&
+        !(io.direction == DMA_MM2S && rt_grp_marked(io.tile_loc, io.bd_id)))
+        repeat *= g_grp_n; /* a launch group: this channel moves n launches (the grouped BDs are n times as long) */
     AieRC rc = XAIE_OK;
     rt_sb_rec aot_rec = {RT_AOT_CALL_START, io.channel_id, io.bd_id, (uint8_t)io.direction, repeat, io.tile_loc, 0U,
                          {}};
@@ -9418,6 +9643,15 @@ void __Runtime_wait_io(XAie_DevInst *dev, struct_ioevent io_event) {
     /* diagnostic per-wait snapshot (perturbs the wait, ISS-1120090911-PD). WINLINT: outside the window. */
     rt_core_perf_wait_snap();
 #endif
+    /* A persistent plan from its second launch on: the launch is over when its outputs are in DDR, and they
+     * cannot be before the cores took every input -- polling the input shims first is one register read
+     * each (~372 ns), every launch. Launch 1 still waits on them (a broken input shows up there).
+     * No register access on this path. */
+    if (g_rt_plan_go_lock >= 0 && g_rt_plan_launch > 1 && g_rt_plan_ahead > 1 && io_event.io.direction == DMA_MM2S &&
+        __bd_is_shim(XAie_GetTileTypefromLoc(dev, io_event.io.tile_loc)))
+        return;
+    if (io_event.io.direction == DMA_S2MM)
+        rt_plan_start_prefill(); /* the launch is running: queue the next launches' tile channel starts now */
     unsigned long long __wio_t0 = RT_PROF_TIC();
     const unsigned long long __hs_t0 = ahs_now();
     XAie_LocType tile = io_event.io.tile_loc;
