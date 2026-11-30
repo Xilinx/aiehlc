@@ -247,7 +247,7 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
         _gcd="$(cd "$_gcd" && pwd)"
         [ "$(basename "$_gcd")" = ".git" ] && _aiehlc_main="$(dirname "$_gcd")"
     fi
-    for _llvm_cand in "$_aiehlc_main/thirdparty/llvm-project/build" \
+    for _llvm_cand in ${AIEHLC_LLVM_SRC_DIR:+"$AIEHLC_LLVM_SRC_DIR/build"} "$_aiehlc_main/thirdparty/llvm-project/build" \
                       "$(cd "$AIEHLC_DIR" && pwd)/thirdparty/llvm-project/build" \
                       "$(cd "$AIEHLC_DIR/.." && pwd)/llvm-project/build" /usr/local; do
         if [ -x "$_llvm_cand/bin/llvm-config" ] && [ -d "$_llvm_cand/lib/cmake/mlir" ]; then

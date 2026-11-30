@@ -37,7 +37,7 @@ them with Vitis instead (`thirdparty/arch/<cpu>/workspace`, used when present);
 `LLVM_INSTALL_DIR` is taken from `-DLLVM_INSTALL_DIR`, then the environment,
 then `thirdparty/llvm-project/build` of the main checkout (shared by every git worktree), then the tree's own `thirdparty/llvm-project/build`, then `../llvm-project/build`, then `/usr/local`. If none has LLVM+Clang+MLIR,
 `cmake ..` runs `script/llvm/build.sh` itself (LLVM 19.1.4 into
-`thirdparty/llvm-project/build`, about an hour; `-DAIEHLC_LLVM_SRC_DIR=<dir>` to move it,
+`thirdparty/llvm-project/build`, about an hour; `AIEHLC_LLVM_SRC_DIR=<dir>` (env or `-D`) to move it,
 `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead). aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
 `VITIS_SETTINGS_PATH` (or `--vitis-settings`) picks the Vitis `settings64.sh`; an `XILINX_VITIS`
 already in the environment is kept.
