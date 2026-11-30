@@ -13,7 +13,8 @@ AIE_DRIVER_PARENT_DIR=$AIEHLC_DIR/thirdparty/alib/
 export PATH=$PATH:$AIEHLC_DIR:$SCRIPT_DIR:$SCRIPT_DIR/test
 
 usage() {
-    echo "Usage: $0 [--help] [--path-set-only] [--enable-llvmaie] [--bsp-use-git-repo=<repo>] [--vitis-settings PATH]"
+    echo "Usage: $0 [--help] [--dev] [--path-set-only] [--enable-llvmaie] [--bsp-use-git-repo=<repo>] [--vitis-settings PATH]"
+    echo "  --dev                      Developing aiehlc itself: also install the git pre-commit hook"
     echo "  --help                     Show this help message"
     echo "  --path-set-only            Set up the path only"
     echo "  --enable-llvmaie           Skip llvm-aie installation"
@@ -69,9 +70,8 @@ PATH_SET_ONLY=0
 # main-aie and xlnx_rel_v2026.1 lack it and are not supported.
 # Override with AIE_RT_REPO=<url|local clone> and AIE_RT_BRANCH=<branch>.
 AIE_RT_DEFAULT_REPO="${AIE_RT_REPO:-https://github.com/Xilinx/aie-rt.git}"
-#VITIS_SETTINGS_PATH="/proj/xbuilds/2025.2_0414_1/installs/lin64/HEAD/Vitis/settings64.sh"
-#VITIS_SETTINGS_PATH="/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh"
-VITIS_SETTINGS_PATH="/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh"
+VITIS_SETTINGS_PATH="${VITIS_SETTINGS_PATH:-/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh}"
+AIEHLC_DEV=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -81,6 +81,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --enable-llvmaie)
             USE_LLVMAIE=1
+            shift
+            ;;
+        --dev)
+            AIEHLC_DEV=1
             shift
             ;;
         --path-set-only)
@@ -107,7 +111,7 @@ done
 
 # Run precommit setup only when not in path-set-only mode
 # (must be after argument parsing so --path-set-only is processed)
-if [ "${PATH_SET_ONLY:-0}" -eq 0 ]; then
+if [ "${PATH_SET_ONLY:-0}" -eq 0 ] && [ "${AIEHLC_DEV}" -eq 1 ]; then
     if [ -f "$SCRIPT_DIR/precommitsetup.sh" ]; then
         bash "$SCRIPT_DIR/precommitsetup.sh"
     fi
@@ -124,7 +128,7 @@ if [ "$USE_LLVMAIE" -eq 1 ]; then
         echo "llvm-aie directory already exists. Skipping download and extraction."
     fi
 else
-    echo "Skipping llvm-aie installation due to --skip-llvm option."
+    echo "Skipping llvm-aie installation (pass --enable-llvmaie to install it)."
 fi
 # Respect a caller-set LLVM_AIE_PATH (e.g. a versioned install like llvm-aie-22.*).
 if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
@@ -135,6 +139,10 @@ popd
 #set up the vitis path
 if [ -n "${XILINX_VITIS:-}" ]; then
     echo "XILINX_VITIS is set to $XILINX_VITIS"
+    if ! command -v vitis >/dev/null 2>&1 && [ -f "$XILINX_VITIS/settings64.sh" ]; then
+        echo "Vitis tools not on PATH: sourcing $XILINX_VITIS/settings64.sh"
+        source "$XILINX_VITIS/settings64.sh"
+    fi
 elif which aiecompiler > /dev/null 2>&1; then
     XILINX_VITIS=$(dirname $(which aiecompiler))/../..
     export XILINX_VITIS
@@ -177,6 +185,9 @@ else
         echo "ERROR: sourcing $VITIS_SETTINGS_PATH did not set up the Vitis environment."
         echo "       Pass --vitis-settings <Vitis>/settings64.sh, or (in docker) mount /proj with"
         echo "       rslave propagation (script/docker.sh does) so autofs paths resolve."
+        [ "${_aiehlc_nounset}" -eq 1 ] && set -u
+        unset _aiehlc_nounset
+        return 1
     fi
     if [ -n "${XILINX_VITIS:-}" ]; then
         export XILINX_VITIS
