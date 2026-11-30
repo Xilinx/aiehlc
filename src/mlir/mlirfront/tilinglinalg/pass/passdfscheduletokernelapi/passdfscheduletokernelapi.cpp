@@ -604,8 +604,7 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
     // The MM2S arm(s) of the per-tile dispatch. Only (col,row) -> packet enable, packet
     // id, ooo bd id and BD length vary between tiles; one straight-line arm per tile
     // grew .text by ~310 B per core and overflowed the 16 KB program memory at 8x8, so
-    // more than one tile becomes a const table in data memory + ONE arm in a lookup loop
-    // (AIEHLC_KCO_TABLE=1, aiehlc.sh --kco-table).
+    // more than one tile becomes a const table in data memory + ONE arm in a lookup loop.
     static std::string emitOutTileDispatch(const WindowInfo &w, ArrayRef<const CoreOffloadEntry *> outTiles) {
         bool fitsTable = true;
         for (const CoreOffloadEntry *e : outTiles)

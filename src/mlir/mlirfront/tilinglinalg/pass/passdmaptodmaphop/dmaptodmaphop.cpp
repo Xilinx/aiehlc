@@ -234,7 +234,6 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     int freePktIds = 0;
     for (int id = 1; id < 32; ++id)
         freePktIds += router.getRM()->isPktIdFree(id);
-    // main's global pool while it lasts; a flow it cannot serve is numbered within itself
     const bool perFlowPktIds = freePktIds < coreGroup.getCoreCount();
 
     for (int i = 0; i < coreGroup.getCoreCount(); ++i) {

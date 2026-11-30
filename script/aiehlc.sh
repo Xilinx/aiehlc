@@ -746,10 +746,8 @@ if [[ "$aie_version" == "2" ]]; then
     AIEHLC_ARGS+=(--extra-arg="-DXPAR_CPU_CORTEXA72_0_TIMESTAMP_CLK_FREQ=99999908")
 fi
 
-# hostcompile.sh links every routing_*.cc here, including a previous build's
 rm -f "$(pwd)/aout/worklocal"/routing_*.cc
 
-# not exported: this script is sourced
 PIPE_ENV=()
 if [ "${FAST_SHIM_BD}" -eq 1 ]; then
     PIPE_ENV=(AIEHLC_OUTPUTS_LAST=1 AIEHLC_BDT_PREPARE=1)

@@ -30,12 +30,8 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffunction-sections -fdata-sections -fvi
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -ffunction-sections -fdata-sections -fvisibility=hidden")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -Wl,--icf=all -fuse-ld=gold")
 
-# LLVM/Clang/MLIR 24+ (the .td files use LLVM 24 TableGen options): -DLLVM_INSTALL_DIR=...,
-# else $ENV{LLVM_INSTALL_DIR}, else the first usable candidate below. A usable LLVM has
-# llvm-config, the Clang/MLIR cmake packages and major version >= 24; an older one is skipped
-# (it stays at thirdparty/llvm-project for checkouts still on LLVM 19). If none is usable,
-# script/llvm/build.sh builds the pinned LLVM 24 into AIEHLC_LLVM_SRC_DIR/build (about an
-# hour, shared by every git worktree). -DAIEHLC_AUTO_BUILD_LLVM=OFF turns that into an error.
+# LLVM 24+: -DLLVM_INSTALL_DIR, $ENV{LLVM_INSTALL_DIR}, then the candidates below; none usable ->
+# script/llvm/build.sh builds it into AIEHLC_LLVM_SRC_DIR/build. -DAIEHLC_AUTO_BUILD_LLVM=OFF: error.
 set(AIEHLC_LLVM_MIN_MAJOR 24)
 option(AIEHLC_AUTO_BUILD_LLVM "Build LLVM with script/llvm/build.sh when none is found" ON)
 # Main checkout of this repo: the parent of `git rev-parse --git-common-dir`
@@ -92,7 +88,6 @@ elseif(DEFINED ENV{LLVM_INSTALL_DIR} AND NOT "$ENV{LLVM_INSTALL_DIR}" STREQUAL "
   set(_llvm_explicit TRUE)
   set(_llvm_dir "$ENV{LLVM_INSTALL_DIR}")
 endif()
-# an LLVM 19 build cached by an older configure, or exported by an LLVM 19 environment
 if(_llvm_explicit AND EXISTS "${_llvm_dir}/bin/llvm-config")
   aiehlc_llvm_usable("${_llvm_dir}" _ok)
   if(NOT _ok)

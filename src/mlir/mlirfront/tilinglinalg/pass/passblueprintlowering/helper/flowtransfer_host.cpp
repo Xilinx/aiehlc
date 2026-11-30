@@ -1076,7 +1076,6 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
                 // repeat of k_rounds (the fallback when there is no M / N sub-tiling) re-sends the same
                 // strip k_rounds times: the cores take one copy and the shim never drains (VEK280,
                 // kernel-only gemm_s8 with M rounds: wait_io TIMEOUT on the A shims, half of C wrong).
-                // kernel-only ports only: simplematmul2's B strip is started k_rounds times
                 loopRepeat = 1;
                 llvm::errs() << "[BlueprintToSchedule] 3D K BD is the whole walk with no BD iteration: repeat "
                              << perIterRepeat << " -> 1\n";
