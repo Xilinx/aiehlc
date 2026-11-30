@@ -9,6 +9,7 @@ Crash_Report/
 # build/binary
 aout/
 build/
+build-release/
 .cache/
 
 # git worktrees
