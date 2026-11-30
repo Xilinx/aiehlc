@@ -52,9 +52,22 @@ int apu_can_stop(void);      /* 1 a stop succeeded, 0 the PLM refused one, 2 non
 /* park.S: the patched _exit lands here */
 void nb_park(void);
 
+/* Auxiliary app cores (park_aux.S, aux.c): an app that defines
+ *   struct { uint32_t magic, nslots; uint64_t park, slots; } nb_aux_info;
+ * gets it filled at load time (magic NB_AUX_MAGIC); without the symbol nothing changes. */
+#define NB_AUX_SLOTS 8
+#define NB_AUX_MAGIC 0x5841424EU /* "NBAX" */
+struct nb_aux_info_t {
+    uint32_t magic, nslots;
+    uint64_t park, slots;
+};
+void nb_park_aux(void);
+void nb_aux_fill(struct nb_aux_info_t *info);
+
 /* elfload.c */
 int elf_place(const uint8_t *img, uint64_t size, uint64_t *entry, char *msg, size_t msglen);
 int elf_patch_exit(const uint8_t *img, uint64_t size, uint64_t park_addr);
+int elf_patch_aux_info(const uint8_t *img, uint64_t size); /* 1 = the app has nb_aux_info (filled) */
 
 /* Streaming placement (elfload.c): LOAD_RUN bytes go straight to their
  * PT_LOAD destination as they arrive. The ELF and program headers are buffered
@@ -100,6 +113,7 @@ int elf_stream_feed(struct nb_stream *s, const uint8_t *data, uint64_t len); /* 
  * (msg says "sha256 mismatch ... NEED_RELOAD"; check s->wrote: app image invalid). */
 int elf_stream_finish(struct nb_stream *s, const uint8_t want_sha[32], uint64_t *entry, char *msg, size_t msglen);
 int elf_stream_patch_exit(struct nb_stream *s, uint64_t park_addr);
+int elf_stream_patch_aux_info(struct nb_stream *s);
 /* Before the jump: Xil_DCacheFlushRange over every PT_LOAD, then I-cache invalidate. */
 void elf_stream_sync(struct nb_stream *s);
 
