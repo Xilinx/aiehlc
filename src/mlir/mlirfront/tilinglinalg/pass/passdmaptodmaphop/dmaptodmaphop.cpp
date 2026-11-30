@@ -264,8 +264,26 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
             // the gather's cores are addressed base + index by the host BDs and the kernel (basePacketId + t), so
             // the group takes a run of consecutive ids: one id at a time could step over a reserved id (16 with
             // the control plane on) and leave the later cores' packets unmatched -- a hang (2 x 8 mesh)
-            if (i == 0)
+            if (i == 0) {
                 pktRunBase = router.getRM()->allocatePktIdRun(coreGroup.getCoreCount(), -1);
+                // out of ids (more than 27 gathered cores, e.g. a 4 x 8 mesh): a packet id only has to be unique
+                // on its own gather's route -- every gather has its own switch ports and shim channel -- so this
+                // gather reuses the ids of an earlier one of at least its size
+                static const void *runRm = nullptr;
+                static std::vector<std::pair<int, int>> runs; // (base, count) of this build's gathers
+                if (runRm != router.getRM().get())
+                    runRm = router.getRM().get(), runs.clear();
+                if (pktRunBase)
+                    runs.push_back({*pktRunBase, coreGroup.getCoreCount()});
+                else
+                    for (auto &r : runs)
+                        if (r.second >= coreGroup.getCoreCount()) {
+                            pktRunBase = r.first;
+                            llvm::outs() << "[DmapToDmaphop] packet ids " << r.first << ".." << r.first + r.second - 1
+                                         << " reused by another gather (the pool is exhausted)\n";
+                            break;
+                        }
+            }
             std::optional<int> pktId = pktRunBase ? std::optional<int>(*pktRunBase + i) : std::nullopt;
             if (!pktId) { // a release build has no assert: this used to throw bad_optional_access
                 llvm::errs() << "[DmapToDmaphop] ERROR: out of packet ids (5-bit field, ids 1..31 less the control "

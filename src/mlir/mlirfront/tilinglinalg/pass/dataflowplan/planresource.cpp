@@ -346,12 +346,17 @@ bool assignMemTiles(const DataflowPlan &p, const Used &u, PlanResources &r, std:
 bool assignShim(const DataflowPlan &p, const Used &u, PlanResources &r, std::string &why) {
     const PlanTarget &T = planTarget();
     r.shimBd.assign(p.streams.size(), std::vector<int>(p.meshCols, -1));
+    std::map<int, Pool> pools; // per shim column (a stream may read a mesh column's part from another column's shim)
     for (int c = 0; c < p.meshCols; c++) {
-        const Tile t{p.colLo + c, 0};
-        Pool bd = poolOver(u.bds, {t}, 0, T.shimBds);
         for (size_t si = 0; si < p.streams.size(); si++) {
-            if (!memtileUse(p, p.streams[si], p.colLo + c).present)
+            const MemtileUse mu = memtileUse(p, p.streams[si], p.colLo + c);
+            if (!mu.present)
                 continue;
+            const Tile t{mu.shimRoute->src.col, 0};
+            auto it = pools.find(t.col);
+            if (it == pools.end())
+                it = pools.emplace(t.col, poolOver(u.bds, {t}, 0, T.shimBds)).first;
+            Pool &bd = it->second;
             if ((r.shimBd[si][c] = bd.run(1, 1, /*top*/ true)) < 0) {
                 why = "shim " + tileStr(t) + ": no free BD for stream " + std::to_string(p.streams[si].arg);
                 return false;
@@ -446,7 +451,8 @@ bool adoptPinned(const DataflowPlan &p, const Used &u, PlanResources &r, std::st
                 const int b = pin.shimBd[si][c];
                 if (b < 0)
                     continue;
-                if (clash(u.bds, {p.colLo + (int)c, 0}, b, T.shimBds, "shim BD"))
+                const MemtileUse mu = memtileUse(p, p.streams[si], p.colLo + (int)c);
+                if (clash(u.bds, {mu.present ? mu.shimRoute->src.col : p.colLo + (int)c, 0}, b, T.shimBds, "shim BD"))
                     return false;
                 r.shimBd[si][c] = b;
             }

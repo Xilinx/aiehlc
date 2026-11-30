@@ -227,6 +227,10 @@ static void tramp(void *c, int part, int nparts) {
     const struct qs_job *j = (const struct qs_job *)c;
     __asm__ volatile("msr fpcr, %0" : : "r"(j->fpcr));
     j->fn(j->ctx, part, nparts);
+    /* the stub stores `done` next: every store of the part must be visible to the caller before that one
+     * (without the barrier the caller saw `done` and then read a part's last stores as they were before --
+     * the last row block of every worker's part of a scatter, 2026-11-28) */
+    __asm__ volatile("dsb ish");
 }
 
 void qw_smp_run(qw_part_fn fn, void *ctx) {

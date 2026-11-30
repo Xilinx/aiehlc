@@ -266,6 +266,29 @@ struct MemtileUse {
 };
 MemtileUse memtileUse(const DataflowPlan &p, const PlanStream &s, int col);
 
+// DDR zones: AIEHLC_PLAN_DDR_ZONES="<page bytes>:<zone of mesh column 0>,<zone of column 1>,...". On a board
+// whose DDR controllers are interleaved by address (palmyra 2MC, 4 KB: channel = (addr >> 12) & 3) a shim column
+// reads fastest when all its pages lie on one DRAM channel. A zoned stream is laid out page by page: the columns
+// form regions of one column per zone, and byte o of a column's part sits at
+//   region base + zone * page + (o / page) * zones * page + o % page
+// (the host buffer must be zones * page aligned). The shim BD walks it with 3-D stepping; aiehlc_plan_arrange
+// writes that order. Unset: every column's part is contiguous, as before.
+struct DdrZones {
+    int64_t page = 0;
+    int zones = 0;         // distinct zones (channels)
+    std::vector<int> zone; // per mesh column
+};
+const DdrZones &ddrZones();
+// Whether stream s is zoned in this plan (every column present with the same whole number of pages, read once per
+// launch), and then `len` = a column's bytes.
+bool streamZoned(const DataflowPlan &p, const PlanStream &s, int64_t &len);
+// The DDR offset of mesh column c's part of a zoned stream (relative to the stream's buffer).
+int64_t zonedColumnOffset(int c, int64_t len);
+// The first mesh column whose part of stream s holds the same bytes as column c's (the same strips, taken the
+// same way -- e.g. the copies of a broadcast operand): the columns' shim BDs then read ONE region of DDR and
+// aiehlc_plan_arrange writes it once. c itself when no earlier column matches (and for a zoned stream).
+int sharedShimColumn(const DataflowPlan &p, const PlanStream &s, int c);
+
 // Reads + validates the dmaphop plan ops, derives the DMA program, tags the replaced flows and
 // erases the ops. false (diagnostics on llvm::errs) on a malformed plan; no plan -> !present.
 bool collectDataflowPlan(mlir::ModuleOp module, DataflowPlan &plan, int memtileRows);

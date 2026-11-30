@@ -514,13 +514,21 @@ reverted to the 2026-10-20 engine (~1.61 ms/image at B=32): the faster kernels
 (1.364 ms) hang ~1 run in 3 in residual layers (skill **shimctrlpushloss**).
 
 **Qwen3.5-9B on VEK385_2** (the board the scripts call `palmyra`; `src/APP/qwen/`, README there; plan + log
-`doc/plan/qwen_palmyra.md`): a 9B LLM answering on one board, baremetal, no llama.cpp. **6.9–8.0 tok/s
-decode** on palmyra-14 (two MTP drafts per verify pass, six worker A78 cores for the CPU parts -- skill
-**a78workercores**), 9.2 tok/s on the web page's prompt; 85 % of the time is the AIE reading weights at the board's
-DDR rate (~26 GB/s, independent of the mesh shape), which caps decode near 11 tok/s. Weight matrices on the AIE:
+`doc/plan/qwen_palmyra.md`): a 9B LLM answering on one board, baremetal, no llama.cpp. **14.2–14.7 tok/s
+decode** in the default fast mode (verify lm_head short list + near-tie draft acceptance: not the exact greedy text;
+`-D QW_EXACT=1` / the chat page's "exact" box give the exact decoder at 11.7–13.3; the chat page 14–21 tok/s by how
+predictable the answer is). **Two meshes by one parameter**: `board/qwen_deploy.sh --mesh 4x8` (default, 32 cores)
+or `--mesh 4x4` (16 cores: 11.8–12.1 tok/s, exact 9.6–11.0) builds that mesh's library and blob and loads it; both
+run on the board's default PDI. Measured on palmyra-14 (two MTP drafts per verify pass over a 48 K draft vocabulary ordered on chat text, plus the
+first draft's second choice as a branch token in the pass's spare column -- exact, no extra launch; six worker A78 cores for the CPU parts -- skill
+**a78workercores**), 12 tok/s on the web page's prompt, tokens identical to the first working build: a 4 x 8 mesh
+reading the weights through 8 shim columns placed by DRAM channel (0.268 ms per 4096² launch on the
+default PDI, 3 % faster than on the 4 KB-interleave PDI the layout was designed for; skill **planddrzones**) after the runtime
+stopped re-arming the plan over the config bus every launch (skill **planlaunchmmio**). 82 % of the time is still
+the AIE reading weights. Weight matrices on the AIE:
 `aie/qwen_gemv_kernel.cc`, y[4096][M≤4] = W·x, int4 x int8 `mmul<4,16,16>`, written as the data is laid out
 (w = `[row block][k chunk][8704 B]` by the linear core index, x whole; skill **naturalkernelplan**) -- the compiler
-derives the per-core MemTile-ring streams and x broadcast; persistent kernel, 0.352 ms / 25.3 GB/s per 4096² launch; built as an aiehlc library
+derives the per-core MemTile-ring streams and x broadcast; persistent kernel; built as an aiehlc library
 (`libqwen_gemv_lib.a`, `qwen_gemv_launch`). The rest is a C engine on one A78 (`engine/`: Gated DeltaNet with a
 two-bank state for MTP rollback, lazy decay, gated attention, MTP drafts on a 16 K frequency-ordered vocabulary,
 NEON helpers). Weights: `tools/qwen_convert.py --plan-header <lib build>/aiehlc_plan.h` → a 4.98 GB v7 blob, every
@@ -1080,10 +1088,13 @@ Read the matching skill when the task fits:
 | Dataflow plan with B `.stage = memtile` but no `.keep`: launch 0 passes, launch 1 hangs `wait_io TIMEOUT tile(c,0) ch=0 dir=1` on the B input shims (B MemTile locks `restored` though unbalanced) | planmemtilebperlaunch |
 | Dataflow plan on AIE-ML (`--aie-version 2`, target `aie2`): `no DMA on aie2`, `control spine column has no shim DMA`, `no free path` from a MemTile, plan-route debugging | aie2planbuild |
 | Eltwise / kernel-only conv through the dataflow plan (`.share = broadcast`, `.stage` without `.share`): synthesis errors, `no free path`, `cannot hold its copy`, GOLDEN FAIL from round 1, `create_io ... no users` | plancopystreams |
-| Baremetal app using the other A78 cores (worker cores under netboot): PLM 0x7D3 / 0x7DB on wake, workers dead after another ELF ran, `XPAR_XIPIPSU_NUM_TARGETS` undeclared, a second core reading a DMA output buffer sees a stale tail | a78workercores |
+| Baremetal app using the other A78 cores (worker cores under netboot): PLM 0x7D3 / 0x7DB on wake, workers dead after another ELF ran, `XPAR_XIPIPSU_NUM_TARGETS` undeclared, a job split over the workers wrong only in the last items of each worker's part (no barrier before `done`; first taken for a stale DMA tail) | a78workercores |
 | Mesh wider than 4 columns builds + flowcheck OK but hangs (`wait_io TIMEOUT` on some columns), `[OOO ShimBD] ... bd_id=16`, routing packet ids skipping 16, a one-row mesh computing garbage; "is a wider mesh faster" (no: DDR total) | widemeshgather |
 | Mesh wider than 4 x 4: `bad_optional_access` abort after `Allocated DataIO` lines, `out of packet ids`, `too many tiles (24) for load_kernel_group`, gemm_autotile `packet ids free` | meshsizelimits |
 | Kernel-only GEMM with `output_tile_major` (bf16 C as `N x 2` bytes) GOLDEN FAILs ~everywhere with right values at wrong places; no `routing.tiling`; output BD `len=0` hang; bf16 output one ulp off (floor rounding) | kbtilemajoroutput |
+| A persistent dataflow-plan launch slower in the application than in its self-test, or slower when the tensor's DDR address moves between launches (whole shim BD rewrite, channel starts, go locks per launch); `AIEHLC_PLAN_AHEAD` / `__Runtime_plan_ahead`; `unterminated #ifdef` in the trace harness from a comment on an `#ifdef` line | planlaunchmmio |
+| Qwen engine speculative decoding accepts too few MTP drafts; draft vocabulary size / corpus (`QW_MTP_VOCAB`, `lm_order.npy`); a verify pass's spare token column as a branch token (`qw_commit_branch`); short list for the verify lm_head (no) | mtpdraftcoverage |
+| Dataflow plan through more shim columns / per DRAM channel (`AIEHLC_PLAN_DDR_ZONES`, `AIEHLC_PLAN_SHIM_COLS`, `AIEHLC_PALMYRA_COLS`); zoned build no faster (core-bound); `not a rearrangement of a launch` from qwen_convert.py; x copied once per mesh column | planddrzones |
 | Dataflow-plan GEMM at a new shape hangs on the B input shims or GOLDEN FAILs ~96 % of outputs; B exactly 512 KiB per MemTile; shim BD `iter_step_size=0`; a channel started > 256 times | planbdfieldlimits |
 | A hand-written GemmSpace GEMM (simplematmul2) hangs in `wait_io TIMEOUT ... dir=1` / watchdog after a compiler update; `startio(..., 4)` became `(..., 1)`; `3D K BD is already the whole walk ... repeat 4 -> 1` | kwalkrepeatcollapse |
 | A launch slower after merging main with identical kernel / routing / DMA program: `__aie_launch` now invalidates every output (`__Runtime_sync_for_cpu`) -- allocate outputs uncached | postlaunchoutputinval |

@@ -25,3 +25,26 @@ the buffer right after the launch saw ~0.006 % of its 64-byte lines stale, all a
 wait before the read did not cure it, 64 KB guards around the buffers nearly did, and the launching core reading
 after its own cache invalidate is always right. Not root-caused (the launch's completion test vs the last beats
 reaching DDR is the suspect). Keep output reads on the launching core.
+
+## A part's last stores missing when the caller reads them (2026-11-28)
+
+Symptom: a job split over the workers gives slightly wrong results only for the LAST items of each worker's
+part (the y scatter: the last row block of parts 1..6 -- rb 72, 108, 145, 181, 218, 255 of 256), the caller's
+own part is always right; tokens identical on some prompts, MTP acceptance off by one or two, other prompts
+different.
+
+Cause: the stub stores `done` right after the job function returns, with no barrier. Arm does not order
+that store after the part's last data stores as seen from another core, so the caller saw `done`, read the
+buffer, and got the old contents of the last lines. It was first taken for stale DMA data ("a second core
+reading a DMA output buffer sees a stale tail") -- it is not.
+
+Fix: `dsb ish` at the end of `tramp()` in `board/qwen_smp.c` (in the app image, so no stub change and no
+re-bootstrap). Any new way of running code on the workers needs the same barrier before completion is
+signalled.
+
+How it was found: after the parallel job, the caller compared every item the workers stored with its own
+computation and printed the first / last differing index -- the indices were exactly the part boundaries.
+
+Related, measured: scattering y in parts on the workers is NOT faster once it is safe. A cache invalidate does
+not reach other clusters and a core's prefetcher runs past its part, so every core has to drop the whole
+buffer first (a second round): 0.44 s per run, the same as one core. It stays on the launching core.

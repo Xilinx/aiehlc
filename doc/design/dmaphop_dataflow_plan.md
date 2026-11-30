@@ -434,3 +434,22 @@ dmaphop IR round trips stay byte-identical (`script/test/routing_ir_roundtrip.sh
   same reservation the blueprint lowering makes.
 * **Persistent + KCO**: the plan's core block runs once at kernel start; locks the kernel needs at
   every launch must be re-armed by the kernel itself (go lock).
+
+## Launch cost and DDR placement (2026-11-28)
+
+**Per-launch register writes.** A later launch of a persistent plan costs the host only what changes:
+`rt_plan_go` sets the go locks to `g_rt_plan_ahead` (8) once every 8 launches, `__Runtime_dma_channel_start`
+queues the tile channel starts of the next 8 launches in one start (repeat x 8, capped at the queue's 256), a
+shim BD whose address alone moved gets its low address word (`rt_seq_shim_bd_addr_update`), and the input
+shims are not polled once the outputs are complete. All of it relies on one property of a plan: a core and a
+started tile task only wait for data. `AIEHLC_PLAN_AHEAD=1` / `__Runtime_plan_ahead(1)` restore one launch at
+a time. Skill planlaunchmmio.
+
+**Shim columns and DDR zones.** `AIEHLC_PLAN_SHIM_COLS` reads a mesh column's per-core streams through another
+shim column of the partition; `AIEHLC_PLAN_DDR_ZONES` interleaves the columns' parts page by page so each
+column reads one DRAM channel (zoned shim BD dims, zoned `aiehlc_plan_arrange`). Skill planddrzones.
+
+**Shared column parts.** Mesh columns whose part of a stream holds the same bytes (the copies of a broadcast
+operand) read one DDR region: `sharedShimColumn` gives the first column with the same strip bases, the shim
+BDs of the others take its offset and `aiehlc_plan_arrange` writes the region once. Existing examples are
+byte-identical (none has identical column parts); the Qwen GEMV's x went from 8 copies to 1.
