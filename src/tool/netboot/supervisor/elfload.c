@@ -156,6 +156,50 @@ int elf_place(const uint8_t *img, uint64_t size, uint64_t *entry, char *msg, siz
     return 0;
 }
 
+/* The placed address of symbol `name` (exact match), or 0. */
+static uint64_t find_sym(const struct elf_src *src, const char *name) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)src_at(src, 0, sizeof(Elf64_Ehdr));
+    if (!eh || eh->e_shoff == 0 || eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > src->size)
+        return 0;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)src_at(src, eh->e_shoff, (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr));
+    if (!sh)
+        return 0;
+    const size_t nl = strlen(name) + 1;
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= eh->e_shnum)
+            continue;
+        const Elf64_Shdr *st = &sh[sh[i].sh_link];
+        if (sh[i].sh_offset + sh[i].sh_size > src->size || st->sh_offset + st->sh_size > src->size)
+            return 0;
+        const Elf64_Sym *sym = (const Elf64_Sym *)src_at(src, sh[i].sh_offset, sh[i].sh_size);
+        const char *strs = (const char *)src_at(src, st->sh_offset, st->sh_size);
+        if (!sym || !strs)
+            return 0;
+        for (uint64_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Sym); k++)
+            if (sym[k].st_name < st->sh_size && st->sh_size - sym[k].st_name >= nl &&
+                memcmp(strs + sym[k].st_name, name, nl) == 0)
+                return sym[k].st_value;
+    }
+    return 0;
+}
+
+/* Fill the app's `nb_aux_info` (aux.c) when it has one: where its auxiliary cores park. */
+static int patch_aux_info(const struct elf_src *src) {
+    const uint64_t a = find_sym(src, "nb_aux_info");
+    if (!a || (a & 7) || a + sizeof(struct nb_aux_info_t) > NB_APP_LIMIT)
+        return 0;
+    struct nb_aux_info_t info;
+    nb_aux_fill(&info);
+    memcpy((void *)NB_PHYS(a), &info, sizeof info);
+    Xil_DCacheFlushRange((INTPTR)NB_PHYS(a), sizeof info);
+    return 1;
+}
+
+int elf_patch_aux_info(const uint8_t *img, uint64_t size) {
+    struct elf_src src = {img, NULL, size};
+    return patch_aux_info(&src);
+}
+
 /* Redirect the placed app's _exit to the supervisor's park routine so a finished
  * app core can be reused without the PLM (park.S). Patched only when _exit is the
  * BSP's `b .` followed by 12 bytes of padding, room for
@@ -393,6 +437,11 @@ int elf_stream_finish(struct nb_stream *s, const uint8_t want_sha[32], uint64_t 
 int elf_stream_patch_exit(struct nb_stream *s, uint64_t park_addr) {
     struct elf_src src = {NULL, s, s->size};
     return patch_exit(&src, park_addr);
+}
+
+int elf_stream_patch_aux_info(struct nb_stream *s) {
+    struct elf_src src = {NULL, s, s->size};
+    return patch_aux_info(&src);
 }
 
 void elf_stream_sync(struct nb_stream *s) {
