@@ -6,7 +6,7 @@
 # Fetch and build the LLVM/MLIR/clang aiehlc links against (doc/build.md:
 # LLVM 19.1.4, RTTI on, mlir+clang).
 #   bash script/llvm/build.sh [LLVM_SRC_DIR]
-#   (default: <main checkout>/thirdparty/llvm-project, shared by all git worktrees)
+#   (default: $AIEHLC_LLVM_SRC_DIR, else <main checkout>/thirdparty/llvm-project, shared by all git worktrees)
 # Env: LLVM_TAG (default llvmorg-19.1.4), LLVM_JOBS (default nproc),
 #      LLVM_TARGETS (default "Native;NVPTX;AMDGPU").
 # Result: <LLVM_SRC_DIR>/build -- pass it as LLVM_INSTALL_DIR
@@ -22,7 +22,7 @@ if GCD="$(git -C "$AIEHLC_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
     GCD="$(cd "$GCD" && pwd)"
     [ "$(basename "$GCD")" = ".git" ] && MAIN_DIR="$(dirname "$GCD")"
 fi
-LLVM_SRC="${1:-$MAIN_DIR/thirdparty/llvm-project}"
+LLVM_SRC="${1:-${AIEHLC_LLVM_SRC_DIR:-$MAIN_DIR/thirdparty/llvm-project}}"
 LLVM_JOBS="${LLVM_JOBS:-$(nproc)}"
 LLVM_TARGETS="${LLVM_TARGETS:-Native;NVPTX;AMDGPU}"
 
