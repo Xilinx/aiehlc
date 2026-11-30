@@ -43,7 +43,7 @@ from `-DLLVM_INSTALL_DIR`, then the environment, then the first LLVM 24+ of:
 `/usr/local`. An older LLVM there (or a cached / exported LLVM 19) is skipped. If none fits,
 `cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into
 `thirdparty/llvm-project-24/build`, about an hour; `LLVM_REF=<ref>` to pick another,
-`-DAIEHLC_LLVM_SRC_DIR=<dir>` to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead).
+`AIEHLC_LLVM_SRC_DIR=<dir>` (env or `-D`) to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead).
 aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
 `VITIS_SETTINGS_PATH` (or `--vitis-settings`) picks the Vitis `settings64.sh`; an `XILINX_VITIS`
 already in the environment is kept.

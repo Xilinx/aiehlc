@@ -245,7 +245,7 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
         _gcd="$(cd "$_gcd" && pwd)"
         [ "$(basename "$_gcd")" = ".git" ] && _aiehlc_main="$(dirname "$_gcd")"
     fi
-    for _llvm_cand in "$_aiehlc_main/thirdparty/llvm-project-24/build" "${AIEHLC_LLVM_BUILD:-}" \
+    for _llvm_cand in ${AIEHLC_LLVM_SRC_DIR:+"$AIEHLC_LLVM_SRC_DIR/build"} "$_aiehlc_main/thirdparty/llvm-project-24/build" "${AIEHLC_LLVM_BUILD:-}" \
                       "/scratch/staff/${USER:-}/llvm-project/build" \
                       "$(cd "$AIEHLC_DIR" && pwd)/thirdparty/llvm-project-24/build" \
                       "$_aiehlc_main/thirdparty/llvm-project/build" \
