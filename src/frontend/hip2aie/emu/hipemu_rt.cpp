@@ -44,6 +44,10 @@ extern char __stop_hipemu_lds[] __attribute__((weak));
 
 namespace {
 
+// lanes per wave / warp: 64 (AMD), 32 (NVIDIA, set by the CUDA headers from a static initializer -- a plain
+// constant-initialized int, so no dynamic initialization of the runtime can reset it)
+int g_warp = 64;
+
 struct Watch {
     std::string name;
     uintptr_t base;
@@ -51,7 +55,7 @@ struct Watch {
     int elem;
 };
 
-enum FState { READY, AT_BARRIER, AT_MFMA, DONE };
+enum FState { READY, AT_BARRIER, AT_MFMA, AT_WARP, DONE };
 struct Fiber {
     ucontext_t ctx;
     std::vector<char> stack;
@@ -69,6 +73,13 @@ struct WaveSlot { // one MFMA rendezvous of a wave
     float fc[64][16], fd[64][16];
 };
 
+struct WarpSlot { // one warp-collective operation (shuffle / vote / __syncwarp) of a warp
+    int arrived = 0;
+    uint32_t val[64];
+    int src[64];
+    uint32_t out[64];
+};
+
 struct Rt {
     FILE *out = nullptr;
     std::vector<Watch> watches;
@@ -84,10 +95,13 @@ struct Rt {
     Fiber *cur = nullptr;
     int alive = 0, at_barrier = 0;
     std::vector<WaveSlot> waves;
+    std::vector<WarpSlot> warps;
     const std::function<void()> *body = nullptr;
     // stats
     long n_mfma32 = 0, n_mfma16 = 0, n_sdot4 = 0, n_barriers = 0, n_blocks = 0, n_threads = 0;
     long n_mfma_bf16 = 0, n_mfma_f16 = 0, n_mfma_f32 = 0;
+    long n_dp4a = 0, n_shfl = 0;
+    long n_wmma[4] = {0, 0, 0, 0}; // per lane: s8 -> s32, f16 -> f32, bf16 -> f32, tf32 -> f32 (16 x 16 x 16 / 8)
 } rt;
 
 void record(const void *p, size_t n, int rw) {
@@ -143,13 +157,16 @@ void flush_block(dim3 b) {
 void set_current(Fiber *f) {
     rt.cur = f;
     hipemu_threadIdx = f->tid;
-    rt.cur_wave = f->lin / 64;
+    rt.cur_wave = f->lin / g_warp;
 }
+
+void warp_try_release(int w);
 
 void fiber_entry() {
     (*rt.body)();
     rt.cur->state = DONE;
     rt.alive--;
+    warp_try_release(rt.cur->lin / g_warp); // a finished lane no longer counts for its warp's collective
     // a finished thread no longer counts for a barrier the others wait at
     if (rt.at_barrier > 0 && rt.at_barrier == rt.alive) {
         for (auto &f : rt.fibers)
@@ -169,6 +186,7 @@ void run_block(dim3 block) {
     if ((int)rt.fibers.size() < n)
         rt.fibers.resize(n);
     rt.waves.assign((n + 63) / 64, WaveSlot());
+    rt.warps.assign((n + g_warp - 1) / g_warp, WarpSlot());
     for (int i = 0; i < n; i++) {
         Fiber &f = rt.fibers[i];
         f.lin = i;
@@ -195,7 +213,8 @@ void run_block(dim3 block) {
             progress = true;
         }
         if (!progress) {
-            fprintf(stderr, "hipemu: deadlock -- every live thread waits (divergent __syncthreads or MFMA)\n");
+            fprintf(stderr, "hipemu: deadlock -- every live thread waits (divergent __syncthreads, MFMA or warp "
+                            "collective)\n");
             exit(3);
         }
     }
@@ -384,6 +403,78 @@ int hipemu_sdot4(int a, int b, int c, bool clamp) {
     return (int)s;
 }
 
+// ---- CUDA device model on the same fibers (the CUDA headers of src/frontend/cuda2aie/emu) ------------------
+void hipemu_set_warp(int lanes) { g_warp = lanes < 1 ? 1 : (lanes > 64 ? 64 : lanes); }
+
+int hipemu_dp4a(int a, int b, int c) { // __dp4a: 4 signed int8 products + c, wrapping int32 (no clamp)
+    rt.n_dp4a++;
+    unsigned s = (unsigned)c;
+    for (int j = 0; j < 4; j++)
+        s += (unsigned)((int)byte_of(a, j) * (int)byte_of(b, j));
+    return (int)s;
+}
+
+void hipemu_count_wmma(int kind) {
+    if (kind >= 0 && kind < 4)
+        rt.n_wmma[kind]++;
+}
+
+namespace {
+// The live lanes of warp w (a lane that returned no longer takes part in a collective).
+int warp_live(int w) {
+    int n = 0;
+    const int lo = w * g_warp, hi = std::min<int>((int)rt.fibers.size(), lo + g_warp);
+    for (int i = lo; i < hi; i++)
+        if (rt.fibers[i].state != DONE && i < (int)(hipemu_blockDim.x * hipemu_blockDim.y * hipemu_blockDim.z))
+            n++;
+    return n;
+}
+
+// Every live lane of warp w has deposited: compute each lane's result (out = val of its source lane, or
+// its own value when the source is not a live lane of the segment) and wake the lanes.
+void warp_try_release(int w) {
+    if (w < 0 || w >= (int)rt.warps.size())
+        return;
+    WarpSlot &s = rt.warps[w];
+    if (s.arrived == 0 || s.arrived < warp_live(w))
+        return;
+    const int lo = w * g_warp;
+    auto in = [&](int l) {
+        return l >= 0 && l < g_warp && lo + l < (int)rt.fibers.size() && rt.fibers[lo + l].state == AT_WARP;
+    };
+    uint32_t ballot = 0; // vote: the predicates of the participating lanes
+    for (int q = 0; q < g_warp && q < 32; q++)
+        if (in(q) && s.val[q])
+            ballot |= 1u << q;
+    for (int l = 0; l < g_warp; l++)
+        if (in(l))
+            s.out[l] = s.src[l] == -2 ? ballot : (in(s.src[l]) ? s.val[s.src[l]] : s.val[l]);
+    for (int l = 0; l < g_warp; l++) // wake only after every result is computed
+        if (in(l))
+            rt.fibers[lo + l].state = READY;
+    s.arrived = 0;
+}
+} // namespace
+
+// One warp-collective step: deposit `v`, read the value of lane `src` (-1: none, -2: ballot).
+uint32_t hipemu_warp_exchange(uint32_t v, int src) {
+    if (!rt.cur) // a CPU function: one lane
+        return src == -2 ? (v ? 1u : 0u) : v;
+    rt.n_shfl++;
+    const int w = rt.cur->lin / g_warp, lane = rt.cur->lin % g_warp;
+    WarpSlot &s = rt.warps[w];
+    s.val[lane] = v;
+    s.src[lane] = src;
+    s.arrived++;
+    rt.cur->state = AT_WARP;
+    warp_try_release(w);
+    if (rt.cur->state == AT_WARP)
+        yield();
+    return s.out[lane];
+}
+
+int hipemu_lane() { return rt.cur ? rt.cur->lin % g_warp : 0; }
+
 void hipemu_watch(const char *name, const void *base, size_t bytes, int elem_bytes) {
     rt.watches.push_back({name, (uintptr_t)base, bytes, elem_bytes});
 }
@@ -409,9 +500,11 @@ static void emit_stats() {
     fprintf(rt.out,
             "{\"ev\":\"stats\",\"mfma_32x32x8i8\":%ld,\"mfma_16x16x16i8\":%ld,\"sdot4\":%ld,"
             "\"mfma_32x32x8bf16\":%ld,\"mfma_32x32x8f16\":%ld,\"mfma_32x32x2f32\":%ld,\"barriers\":%ld,"
-            "\"blocks\":%ld,\"threads\":%ld,\"lds_span\":%ld}\n",
+            "\"blocks\":%ld,\"threads\":%ld,\"lds_span\":%ld,\"warp\":%d,\"dp4a\":%ld,\"shfl\":%ld,"
+            "\"wmma_16x16x16s8\":%ld,\"wmma_16x16x16f16\":%ld,\"wmma_16x16x16bf16\":%ld,\"wmma_16x16x8tf32\":%ld}\n",
             rt.n_mfma32, rt.n_mfma16, rt.n_sdot4, rt.n_mfma_bf16, rt.n_mfma_f16, rt.n_mfma_f32, rt.n_barriers,
-            rt.n_blocks, rt.n_threads, rt.lds_lo < 0 ? 0L : rt.lds_hi - rt.lds_lo + 1);
+            rt.n_blocks, rt.n_threads, rt.lds_lo < 0 ? 0L : rt.lds_hi - rt.lds_lo + 1, g_warp, rt.n_dp4a, rt.n_shfl,
+            rt.n_wmma[0], rt.n_wmma[1], rt.n_wmma[2], rt.n_wmma[3]);
 }
 
 void hipemu_trace_close() {

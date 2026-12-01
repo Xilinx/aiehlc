@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""HIP / CPU facts -> AIE decisions: how each construct and each optimization of the source is carried to
+"""HIP / CUDA / CPU facts -> AIE decisions: how each construct and each optimization of the source is carried to
 an aiehlc kernel-only program, and why.
 
 A decision is a (topic, source fact, AIE construct, reason) row; the report prints them and the emitter
@@ -45,6 +45,14 @@ COMPUTE = {
     4: "aie::mmul<8, 8, 8, bfloat16, bfloat16, accfloat> with fp32 C (256 MAC per cycle)",
     5: "aie::mmul<4, 8, 4, float, float, accfloat> (mac_4x8_8x4_fp32, the core's emulated fp32 path)",
 }
+
+# the GPU source languages (kind "hip" / "cuda"; "cpu" is C): what their constructs are called in the report
+GPU = {"hip": {"name": "HIP", "sm": "CUs", "wave": "wave", "lds": "LDS", "mm": "MFMA"},
+       "cuda": {"name": "CUDA", "sm": "SMs", "wave": "warp", "lds": "shared memory", "mm": "wmma"}}
+
+
+def _src(kind: str) -> str:
+    return GPU[kind]["name"] if kind in GPU else "C"
 
 
 @dataclass
@@ -183,7 +191,7 @@ def _division(sem: GemmSem, org: Organization, kind: str, level: str, M: int, N:
     blk = f"{org.block_tile[0]} x {org.block_tile[1]}"
     gm = org.block_map
     src_map = (f"block tile {blk}, i0 = {gm['i0']['y'] or gm['i0']['x']} * blockIdx.{'y' if gm['i0']['y'] else 'x'}, "
-               f"j0 = {gm['j0']['x'] or gm['j0']['y']} * blockIdx.{'x' if gm['j0']['x'] else 'y'}") if kind == "hip" \
+               f"j0 = {gm['j0']['x'] or gm['j0']['y']} * blockIdx.{'x' if gm['j0']['x'] else 'y'}") if kind in GPU \
         else "the loops over i and j run over the whole C (one thread)"
     ib, ob = IN_BYTES[dt], OUT_BYTES[dt]
     if level == "plan":
@@ -229,15 +237,17 @@ def _division(sem: GemmSem, org: Organization, kind: str, level: str, M: int, N:
 
 
 def _staging(org: Organization, p: AiePlan, kind: str, D: list[Decision]) -> None:
-    src = "HIP" if kind == "hip" else "C"
+    src = _src(kind)
     D.append(Decision("grid -> cores", f"{src}: " + (f"{org.grid} blocks at the trace shape, scheduled by the GPU "
-                                                      f"in waves over its CUs" if src == "HIP" else "one thread"),
+                                                      f"in waves over its {GPU[kind]['sm']}" if kind in GPU
+                                                      else "one thread"),
                       "aie::program_id(0 / 1) names the core; the core loops over its own tiles",
                       f"{p.rows * p.cols} cores are {p.rows * p.cols} fixed places: the scheduler's waves become a "
                       f"loop on each core"))
     kb = p.kc // IN_BYTES[p.dtype] if p.level == "plan" else p.kc
     if org.staged_lds:
-        ks = (f"K staged in {org.k_chunk}-element chunks through __shared__ ({org.lds_bytes} B of LDS), "
+        ks = (f"K staged in {org.k_chunk}-element chunks through __shared__ ({org.lds_bytes} B of "
+              f"{GPU.get(kind, GPU['hip'])['lds']}), "
               f"{'double-buffered' if org.double_buffer else 'single-buffered'}")
     else:
         ks = "each output reads its whole K row straight from global memory (no staging)"
@@ -245,12 +255,13 @@ def _staging(org: Organization, p: AiePlan, kind: str, D: list[Decision]) -> Non
     D.append(Decision("K staging", ks,
                       f"aie::load_buffer of a {rows} x {kb}-element block per K chunk ({p.K // kb} chunks), the "
                       f"partial sums held in core memory across chunks",
-                      f"core memory is the AIE's LDS; the chunk is bounded by the port budget ({PORT_BUDGET // 1024} KB)"
+                      f"core memory is the AIE's {GPU.get(kind, GPU['hip'])['lds']}; the chunk is bounded by the port budget ({PORT_BUDGET // 1024} KB)"
                       + ("" if org.staged_lds else "; a core cannot read DDR, so staging is implied, not optional")))
+    g = GPU.get(kind, GPU["hip"])
     D.append(Decision("overlap of load and compute",
-                      "double-buffered LDS + register prefetch" if org.double_buffer else
-                      ("single-buffered LDS (occupancy hides latency: several blocks per CU)" if org.staged_lds
-                       else "none"),
+                      f"double-buffered {g['lds']} + register prefetch" if org.double_buffer else
+                      (f"single-buffered {g['lds']} (occupancy hides latency: several blocks per "
+                       f"{g['sm'][:-1]})" if org.staged_lds else "none"),
                       "{.depth = 2}: ping-pong buffers, the DMA fills one while the core computes the other",
                       "on the GPU double buffering costs occupancy (LDS per block) and may lose; an AIE core runs "
                       "one kernel, so overlap only comes from the DMA ping-pong -- always on, whatever the source chose"))
@@ -258,7 +269,7 @@ def _staging(org: Organization, p: AiePlan, kind: str, D: list[Decision]) -> Non
 
 def _compute(sem: GemmSem, org: Organization, kind: str, level: str, dt: int, features: tuple[str, ...],
              body: ScalarBody | None, D: list[Decision]) -> None:
-    src = "HIP" if kind == "hip" else "C"
+    src = _src(kind)
     if level == "scalar":
         if body is None:
             raise Unsupported(f"--level scalar needs a per-output scalar body (acc += A[..] * B[..]); this "
@@ -268,10 +279,16 @@ def _compute(sem: GemmSem, org: Organization, kind: str, level: str, dt: int, fe
                           f"the same statements on the core, subscripts rewritten to the held blocks "
                           f"(`{body.reduce}`, `{body.epilogue}`)",
                           "the user's arithmetic (types, casts, epilogue) is kept verbatim; only where the operands "
-                          "live changes" + ("; HIP's conversion intrinsics become the AIE's casts" if dt != 1 else "")
+                          "live changes" + (f"; {src}'s conversion intrinsics become the AIE's casts" if dt != 1 else "")
                           + (f"; replaced: {'; '.join(body.dropped)}" if body.dropped else "")))
         return
-    rb = f"{org.regblock[0]} x {org.regblock[1]} MFMA tiles per wave" if org.regblock else "no register blocking"
+    g = GPU.get(kind, GPU["hip"])
+    if org.regblock:
+        rb = f"{org.regblock[0]} x {org.regblock[1]} {g['mm']} tiles per {g['wave']}"
+    elif org.per_thread_outputs > 1:
+        rb = f"register blocking: {org.per_thread_outputs} outputs per thread held in registers"
+    else:
+        rb = "no register blocking"
     two = level == "plan" and dt == 1
     D.append(Decision("compute", f"{org.compute} ({org.compute_count} instructions at the trace shape), {rb}",
                       COMPUTE[dt] + (" in a 2 x 2 accumulator block" if dt != 5 else ", one accumulator per block")
@@ -279,15 +296,22 @@ def _compute(sem: GemmSem, org: Organization, kind: str, level: str, dt: int, fe
                       "the matrix instruction of each machine; register blocking re-uses each loaded operand "
                       "vector for 2 MACs, which an AIE core needs to issue one VMAC per cycle"
                       + ("; the emulated fp32 mmul needs the registers a 2 x 2 block would take" if dt == 5 else "")))
-    D.append(Decision("operand layout", "MFMA fragments are gathered from LDS rows by each lane" if
-                      org.compute.startswith("mfma") else f"{src} reads row-major operands",
+    ib = IN_BYTES[dt]
+    if org.compute.startswith(("mfma", "wmma")):
+        ol = f"{g['mm']} fragments are gathered from {g['lds']} rows by each lane"
+    elif org.staged_lds and org.lds_row and org.lds_row[0] != org.k_chunk * ib:
+        ol = (f"{src} re-lays the operands out in {g['lds']} (rows of {org.lds_row[0]} B where a K chunk row of "
+              f"global memory is {org.k_chunk * ib} B): a transpose for its vector loads")
+    else:
+        ol = f"{src} reads row-major operands"
+    D.append(Decision("operand layout", ol,
                       "the host packs A and B once into mmul operand order (" + ("4 x 8" if dt == 5 else "8 x 8")
                       + " blocks), outside the launches",
                       "the GPU shuffles through LDS on every load; the AIE vector load wants contiguous bytes "
                       "per mmul operand, and the shuffle is not a DMA operation"))
     if org.lds_row and org.lds_row[1] != org.lds_row[0]:
-        pad = (f"LDS rows of {org.lds_row[0]} B at a {org.lds_row[1]} B stride ({org.lds_row[1] - org.lds_row[0]} B "
-               f"of padding against bank conflicts)")
+        pad = (f"{g['lds']} rows of {org.lds_row[0]} B at a {org.lds_row[1]} B stride "
+               f"({org.lds_row[1] - org.lds_row[0]} B of padding against bank conflicts)")
     else:
         pad = "no padding"
     if level == "plan":
@@ -301,9 +325,9 @@ def _compute(sem: GemmSem, org: Organization, kind: str, level: str, dt: int, fe
 
 def _reuse(org: Organization, kind: str, level: str, features: tuple[str, ...], launches_repeat: bool, p: AiePlan,
            D: list[Decision]) -> None:
-    src = "HIP" if kind == "hip" else "C"
+    src = _src(kind)
     M, N, K = p.M, p.N, p.K
-    if kind == "hip":
+    if kind in GPU:
         reuse = (f"every A row strip is read by {N // org.block_tile[1]} blocks and every B row strip by "
                  f"{M // org.block_tile[0]} blocks (served from the GPU's L2 cache)")
     else:

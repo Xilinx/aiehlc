@@ -64,6 +64,16 @@ keeps).
   rounding (bf16 2^-7, fp16 2^-10 relative) plus 2^-14 of the sum of |products| (GPU and AIE sum in
   different orders); the epilogue is `round` (to bf16 / fp16) or `none` (fp32 C).
 
+#### A second language: CUDA (cuda2aie, branch cuda2aie)
+
+`src/frontend/cuda2aie` reuses everything here with `kind` = `"cuda"` ([cuda2aie.md](cuda2aie.md)). What it
+added to the shared code: the runtime's lanes per wave / warp (`g_warp`, 64 by default, 32 for CUDA) and a
+warp rendezvous (`hipemu_warp_exchange`) for shuffles / votes / `__syncwarp`; `__dp4a` and wmma counters;
+`trace.gpu_target(path, kernel, lang)` (`hip_target` = `"hip"`); `source.rewrite_chevrons` (a HIP file using
+`<<<>>>` now traces too); `recognize` reads the warp width and the `dp4a` / `wmma_*` compute kinds;
+`mapping.GPU` holds each language's words; `emit` / `report` take the tool name. hip2aie's outputs are
+unchanged (its 23 tests pass on the same runtime).
+
 ## Trace shape
 
 `trace_dims`: per size, the largest power of two dividing it (capped at 256), scaled by 2 / 1 / 3, so the
