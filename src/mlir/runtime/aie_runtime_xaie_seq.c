@@ -106,6 +106,36 @@ AieRC rt_seq_shim_bd_addr_fields(XAie_DevInst *dev, XAie_LocType tile, uint64_t 
     return XAIE_OK;
 }
 
+/* Move a written shim BD to another DDR address. The low address word is a register of its own: when the
+ * upper bits stay (blocks of one tensor), that is one write; else the driver's update (it rewrites the shared
+ * high-address register by read-modify-write). */
+AieRC rt_seq_shim_bd_addr_update(XAie_DevInst *dev, XAie_LocType tile, uint8_t bd, uint64_t addr, uint64_t old) {
+    uint8_t tt = dev->DevOps->GetTTypefromLoc(dev, tile);
+    if (tt >= XAIEGBL_TILE_TYPE_MAX || !dev->DevProp.DevMod[tt].DmaMod)
+        return XAIE_INVALID_TILE;
+    const XAie_DmaMod *m = dev->DevProp.DevMod[tt].DmaMod;
+    const XAie_ShimDmaBuffer *b = &m->BdProp->Buffer->ShimDmaBuff;
+    if ((addr >> 32U) != (old >> 32U))
+        return XAie_DmaUpdateBdAddr(dev, tile, addr, bd);
+    const u64 reg =
+        (u64)(m->BaseAddr + bd * m->IdxOffset) + XAie_GetTileAddr(dev, tile.Row, tile.Col) + b->AddrLow.Idx * 4U;
+    return XAie_Write32(dev, reg, XAie_SetField(addr >> b->AddrLow.Lsb, b->AddrLow.Lsb, b->AddrLow.Mask));
+}
+
+/* Give a written shim BD another length (bytes): one write when the length field is a register of its own
+ * (XAIE_ERR else -- the caller then rewrites the whole BD). */
+AieRC rt_seq_shim_bd_len_update(XAie_DevInst *dev, XAie_LocType tile, uint8_t bd, uint32_t len_bytes) {
+    uint8_t tt = dev->DevOps->GetTTypefromLoc(dev, tile);
+    if (tt >= XAIEGBL_TILE_TYPE_MAX || !dev->DevProp.DevMod[tt].DmaMod)
+        return XAIE_INVALID_TILE;
+    const XAie_DmaMod *m = dev->DevProp.DevMod[tt].DmaMod;
+    const XAie_RegBdFldAttr *f = &m->BdProp->BufferLen;
+    if (f->Mask != 0xFFFFFFFFU)
+        return XAIE_ERR;
+    const u64 reg = (u64)(m->BaseAddr + bd * m->IdxOffset) + XAie_GetTileAddr(dev, tile.Row, tile.Col) + f->Idx * 4U;
+    return XAie_Write32(dev, reg, XAie_SetField(len_bytes >> 2U, f->Lsb, f->Mask));
+}
+
 StrmSwPortType rt_seq_acr_port(acr_port p) {
     switch (p) {
     case ACR_WEST:

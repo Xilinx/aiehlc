@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
      SPDX-License-Identifier: Apache-2.0 -->
-<html lang="en"><head><meta charset="utf-8"><title>Qwen3.5-9B on vek385_2 (AIE)</title>
+<html lang="en"><head><meta charset="utf-8"><title>Qwen3.5-9B on VEK385_2 (AIE)</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{--bg:#212121;--panel:#171717;--fg:#ececec;--mut:#9b9b9b;--acc:#10a37f;--bub:#2f2f2f}
@@ -48,15 +48,16 @@ table{width:100%;border-collapse:collapse;margin-top:6px}td{padding:3px 4px;bord
 #phase{font-weight:600}
 </style></head><body>
 <div id="chat">
- <header><b>Qwen3.5-9B</b><span class="tag">int4 · vek385_2 · 16 AIE cores + A78 baremetal</span><span class="tag" id="st">idle</span></header>
+ <header><b>Qwen3.5-9B</b><span class="tag" id="hwtag">int4 · VEK385_2 · AIE cores + A78 baremetal</span><span class="tag" id="st">idle</span></header>
  <div id="msgs"></div>
  <div id="form"><div id="box"><textarea id="in" rows="1" placeholder="Message Qwen (on the board)..."></textarea><button id="send">Send</button></div>
   <div class="opts"><label><input type="checkbox" id="think"> thinking</label><label>max tokens <input type="number" id="maxt" value="256" min="16" max="1500"></label>
-  <label><input type="checkbox" id="multi" checked> keep history</label></div></div>
+  <label><input type="checkbox" id="multi" checked> keep history</label>
+  <label title="Exact greedy decoding: no LM-head short list, no near-tie draft acceptance. Slower (about 13 instead of 14 tok/s); the text is then exactly the model's greedy output."><input type="checkbox" id="exact"> exact</label></div></div>
 </div>
 <div id="hw">
  <h3>Hardware <span class="sub" id="phase">idle</span></h3>
- <div class="sub">AIE partition: control column + 4 x 4 compute mesh. While an answer runs the tiles show what is active
+ <div class="sub"><span id="meshtxt">AIE partition: control column + compute mesh.</span> While an answer runs the tiles show what is active
  (AIE weight streaming vs A78 compute); when it ends the board is idle. Utilization comes from the board's measured launch / CPU
  times (not per-core counters).</div>
  <label class="sub"><input type="checkbox" id="avg"> show last-run average on the tiles</label>
@@ -70,14 +71,25 @@ table{width:100%;border-collapse:collapse;margin-top:6px}td{padding:3px 4px;bord
 </div>
 <script>
 const $=id=>document.getElementById(id);
-const ROWS=[["core",6],["core",5],["core",4],["core",3],["mem",2],["mem",1],["shim",0]];
-const COLS=["ctrl","c0","c1","c2","c3"];
+/* the mesh the library was built for (the server's /api/info: --mesh, --shim-cols); 4 x 4 until it answers */
+let ROWS=[["core",6],["core",5],["core",4],["core",3],["mem",2],["mem",1],["shim",0]];
+let COLS=["ctrl","c0","c1","c2","c3"],SHIM=[];
+function setMesh(i){
+  ROWS=[];for(let r=i.rows-1;r>=0;r--)ROWS.push(["core",3+r]);ROWS.push(["mem",2],["mem",1],["shim",0]);
+  COLS=["ctrl"];for(let c=0;c<i.cols;c++)COLS.push("c"+c);SHIM=i.shim_cols||[];
+  $("grid").style.gridTemplateColumns=`54px repeat(${COLS.length},1fr)`;
+  $("hwtag").textContent=`int4 · VEK385_2 · ${i.cores} AIE cores + A78 baremetal`;
+  $("meshtxt").textContent=`AIE partition: control column + ${i.rows} x ${i.cols} compute mesh`+
+    (SHIM.length?`, weights read through shim columns ${SHIM.join(", ")}`:"")+` (PDI: ${i.pdi}).`;
+  ddrPeak=i.ddr_peak_gbs||ddrPeak;if(i.exact_default)$("exact").checked=true;
+  buildGrid();idle()}
 function color(u){ // 0..1 -> blue, teal, green, yellow, red
   const s=[[27,42,68],[31,111,139],[44,162,95],[230,194,41],[228,87,46]];u=Math.max(0,Math.min(1,u))*(s.length-1);
   const i=Math.min(Math.floor(u),s.length-2),f=u-i,c=s[i].map((v,k)=>Math.round(v+(s[i+1][k]-v)*f));return `rgb(${c})`}
 function buildGrid(){const g=$("grid");g.innerHTML='<div></div>'+COLS.map(c=>`<div class="colh">${c}</div>`).join("");
   for(const [kind,row] of ROWS){g.insertAdjacentHTML("beforeend",`<div class="lbl">${kind} r${row}</div>`);
-    COLS.forEach((c,ci)=>g.insertAdjacentHTML("beforeend",`<div class="tile" data-k="${kind}" data-c="${ci}" id="t${row}_${ci}"></div>`))}}
+    COLS.forEach((c,ci)=>g.insertAdjacentHTML("beforeend",`<div class="tile" data-k="${kind}" data-c="${ci}" id="t${row}_${ci}"`+
+      (kind==="shim"&&ci>0&&SHIM.length>=ci?` title="reads through shim column ${SHIM[ci-1]}"`:"")+`></div>`))}}
 buildGrid();
 let util={aie:0,cpu:0,ddr:0},anim=null,last={aie:.78,cpu:.22};
 function paint(aieOn,cpuOn,txt,ddrOn){
@@ -92,7 +104,7 @@ function idle(){clearInterval(anim);anim=null;paint(0,0,false,0);$("phase").text
  * when the AIE is), then the A78 runs its parts (DeltaNet, attention, MTP, sampling) while the AIE waits.
  * The two alternate; the labels give each block's share, from the last measured run (or typical values). */
 const DDR_STREAM=.85; /* ~25 GB/s of the ~30 GB/s DDR peak while a launch streams weights */
-let lastGbs=25.1,ddrPeak=26.0; /* weight GB/s during a launch: the last run's measurement (vek385_2 default) */
+let lastGbs=25.1,ddrPeak=26.0; /* weight GB/s during a launch: the last run's measurement; the peak from /api/info */
 function ddrText(now,avg){$("ddr").querySelector("span").textContent=`${now.toFixed(1)} GB/s now · avg ${avg.toFixed(1)} GB/s`}
 function live(phase){clearInterval(anim);$("phase").textContent=phase;let k=0;
   const a=last.aie,c=last.cpu;
@@ -158,7 +170,7 @@ async function send(){const q=$("in").value.trim();if(!q)return;$("in").value=""
   add("user",q);const b=add("bot","");const body=b.querySelector(".body"),meta=b.querySelector(".meta");body.classList.add("cursor");
   const msgs=($("multi").checked?hist:[]).concat([{role:"user",content:q}]);let answer="";
   try{const r=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({messages:msgs,think:$("think").checked,max_tokens:+$("maxt").value})});
+      body:JSON.stringify({messages:msgs,think:$("think").checked,exact:$("exact").checked||undefined,max_tokens:+$("maxt").value})});
     const rd=r.body.getReader(),dec=new TextDecoder();let buf="";
     for(;;){const {value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;
       while((i=buf.indexOf("\n\n"))>=0){const line=buf.slice(0,i);buf=buf.slice(i+2);if(!line.startsWith("data: "))continue;
@@ -172,5 +184,6 @@ async function send(){const q=$("in").value.trim();if(!q)return;$("in").value=""
   }catch(e){meta.textContent="error: "+e}
   body.classList.remove("cursor");showAvg();$("send").disabled=false;
   if(answer){hist.push({role:"user",content:q},{role:"assistant",content:answer})}}
+fetch("/api/info").then(r=>r.json()).then(setMesh).catch(()=>{}); /* the mesh this server's library was built for */
 $("avg").onchange=showAvg;$("send").onclick=send;$("in").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send()}});
 </script></body></html>

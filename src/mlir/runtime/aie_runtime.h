@@ -424,6 +424,13 @@ void __Runtime_core_run(XAie_DevInst *dev, XAie_LocType *tiles, uint32_t num_til
 void __Runtime_wait_event(XAie_DevInst *dev, struct_event ev);
 /* dataflow plan (dmaphop.plan): skip identical BD / ooo-channel rewrites; persistent kernel (go lock >= 0) */
 void __Runtime_plan_setup(int bd_once, int persistent_go_lock);
+/* launches a persistent plan prepares at once (go locks, tile channel starts); 1 = each launch on its own */
+void __Runtime_plan_ahead(int launches);
+/* an output buffer as a ring of n launches ([BD area][launch][block]): see aie_runtime.c */
+void __Runtime_plan_out_ring(void *base, size_t bytes, int n);
+/* the next launch runs n launches back to back on the grouped argument at `base` (aiehlc_plan_arrange_group
+ * layout; `image` bytes per launch, AIEHLC_PLAN_GROUP_REGION bytes per column region); n = 0: plain launches */
+void __Runtime_plan_group(int n, void *base, size_t image, size_t region);
 int __Runtime_plan_first(void);
 void __Runtime_tile_bd_config(XAie_DevInst *dev, XAie_LocType t, int bd, int addr, int len, int nd, int s0, int w0,
                               int s1, int w1, int s2, int w2, int iter_step, int iter_wrap, int acq, int acqv, int rel,

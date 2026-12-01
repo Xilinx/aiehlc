@@ -529,8 +529,14 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
             if (bdOpt)
                 bid = *bdOpt;
         }
+        if (bid < 0 && resourceMgr) { // the shim's BDs are used up: a guessed id would alias another BD
+            llvm::errs() << "[OOO ShimBD] ERROR: shim (" << c.shimCol << ", " << c.shimRow << ") has no free BD for "
+                         << "gathered core " << t << " of " << numCoreTiles << " (one shim BD per core); spread the "
+                         << "gathers over more shim columns or gather fewer cores per shim\n";
+            llvm::report_fatal_error("out of shim BDs for an out-of-order gather");
+        }
         if (bid < 0)
-            bid = c.shimBdIdVal + (int32_t)t; // fallback
+            bid = c.shimBdIdVal + (int32_t)t; // no ResourceMgr (unit tests): consecutive ids
         shimBdIds.push_back(bid);
     }
     c.shimPerTileBdIds = shimBdIds;

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A chat web page in front of the qwen engine on a vek385_2 board (baremetal A78 + AIE).
+"""A chat web page in front of the qwen engine on a VEK385_2 board (baremetal A78 + AIE; `palmyra` in the scripts).
 
   qwen_web.py --model <Qwen3.5-9B dir> --lib <dir with libqwen_gemv_lib.a, libxaienginea78.a>
               --board palmyra-14 --host gomphus12 [--port 8101]
@@ -30,14 +30,15 @@ class Board:
         self.a = a
         self.lock = threading.Lock()
         self.work = tempfile.mkdtemp(prefix="qwen_web_")
-        defs = ["QW_AIE", "QW_VERIFY=0", "QW_STREAM", "QW_PROMPT_EXTERN", f"QW_SEGS={SEGS}"]
+        defs = ["QW_AIE", "QW_VERIFY=0", "QW_STREAM", "QW_PROMPT_EXTERN", f"QW_SEGS={SEGS}"] + list(a.define or [])
         self.objs = qwen_board.compile_objs(
             os.path.join(self.work, "obj"),
             [os.path.join(HERE, "../board/qwen_main.c"), os.path.join(ENGINE, "qwen_engine.c"),
-             os.path.join(ENGINE, "qwen_aie.c")], defs=defs, incs=[ENGINE])
+             os.path.join(ENGINE, "qwen_aie.c"), os.path.join(HERE, "../board/qwen_smp.c")], defs=defs,
+            incs=[ENGINE, os.path.join(HERE, "../board")])
         self.waiting = 0
 
-    def elf(self, ids, ngen):
+    def elf(self, ids, ngen, exact=False):
         d = tempfile.mkdtemp(dir=self.work)
         src = os.path.join(d, "prompt.c")
         with open(src, "w") as f:
@@ -45,6 +46,8 @@ class Board:
             f.write('extern "C" const int qw_prompt_ids[] = {' + ",".join(map(str, ids)) + "};\n")
             f.write(f'extern "C" const int qw_prompt_n = {len(ids)};\n')
             f.write(f'extern "C" const int qw_prompt_ngen = {ngen};\n')
+            # 1: the exact greedy decoder for this run (no lm_head short list, no near-tie draft acceptance)
+            f.write(f'extern "C" const int qw_prompt_exact = {1 if exact else 0};\n')
         out = os.path.join(d, "qwen.elf")
         qwen_board.build_elf(out, [src], objs=self.objs + [os.path.join(self.a.lib, "libqwen_gemv_lib.a")],
                              heap=0x20000000, opt="-O2", extra_ld=["-L" + self.a.lib],
@@ -62,6 +65,9 @@ class Board:
         p.wait()
 
 
+DDR_PEAK_GBS = 26.0  # the deployment's AIE read bandwidth (set from --ddr-peak in main)
+
+
 def hw_model(perf, prof, aie):
     """Utilization (0..1) per hardware block from the run's measured times."""
     wall = perf.get("prefill", 0) + perf.get("decode", 0)
@@ -71,10 +77,10 @@ def hw_model(perf, prof, aie):
     cpu = max(0.0, wall - aie_s)
     gbs = aie.get("launches", 0) * 8912896 / aie_s / 1e9 if aie_s else 0
     return {
-        "aie": min(1.0, aie_s / wall),           # the 16 cores, their MemTile rings and shims stream weights
+        "aie": min(1.0, aie_s / wall),           # the cores, their MemTile rings and shims stream weights
         "cpu": min(1.0, cpu / wall),             # the A78: DeltaNet, attention, norms, x/y glue
         "ddr_gbs": gbs,                          # int4 weight bytes per second of launch time
-        "ddr_peak_gbs": 26.0,                    # measured AIE read bandwidth on vek385_2
+        "ddr_peak_gbs": DDR_PEAK_GBS,            # measured AIE read bandwidth of this deployment (--ddr-peak)
         "cpu_parts": {k: v for k, v in prof.items() if k not in ("matmul", "lm_head")},
         "glue_s": aie.get("glue_s", 0),
         "wall_s": wall,
@@ -111,6 +117,7 @@ class App:
     def chat(self, body, send):
         msgs = [m for m in body.get("messages", []) if m.get("role") in ("user", "assistant") and m.get("content")]
         think = bool(body.get("think"))
+        exact = bool(body.get("exact", self.a.exact))  # the exact greedy text instead of the fast decoding
         ngen = max(1, min(int(body.get("max_tokens", 256)), 1500))
         text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=think)
         ids = self.tok(text).input_ids
@@ -123,7 +130,7 @@ class App:
             self.board.waiting -= 1
             t0 = time.time()
             send({"type": "status", "text": f"building the board app ({len(ids)} prompt tokens)"})
-            elf = self.board.elf(ids, ngen)
+            elf = self.board.elf(ids, ngen, exact)
             send({"type": "status", "text": "loading on " + self.a.board, "prompt_tokens": len(ids)})
             gen, shown, lines, first = [], "", [], None
             for line in self.board.run(elf):
@@ -163,6 +170,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = open(os.path.join(HERE, "index.html"), "rb").read()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/info":  # what the page draws: the library's mesh, its shim columns, the PDI
+            a = self.app.a
+            rows, cols = (int(v) for v in a.mesh.lower().split("x"))
+            shim = [int(v) for v in a.shim_cols.split(",")] if a.shim_cols else []
+            body = json.dumps({"rows": rows, "cols": cols, "cores": rows * cols, "shim_cols": shim,
+                               "ddr_peak_gbs": DDR_PEAK_GBS, "exact_default": bool(a.exact), "board": a.board,
+                               "pdi": os.path.basename(os.environ.get("BOOT_IMAGE", "")) or "board default"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -206,7 +225,26 @@ def main():
     ap.add_argument("--board", default="palmyra-14")
     ap.add_argument("--host", default="gomphus12")
     ap.add_argument("--port", type=int, default=8101)
+    ap.add_argument("--mesh", default="4x8",
+                    help="the library's compute mesh, ROWSxCOLS (its QG_MR x QG_MC): what the page's hardware panel "
+                         "draws, e.g. 4x8, 2x8, 4x4")
+    ap.add_argument("--shim-cols", default="1,2,3,4,5,0,14,16",
+                    help="the shim column each mesh column reads its weights through (the library's "
+                         "AIEHLC_PLAN_SHIM_COLS; empty: its own column) -- shown on the panel's shim row")
+    ap.add_argument("--ddr-peak", type=float, default=35.0,
+                    help="GB/s the AIE reads weights at in this deployment (the panel's 100 %%): about 35 with 8 "
+                         "shim columns by DRAM channel, 26 with 4 columns on the default PDI")
+    ap.add_argument("--define", action="append", metavar="NAME=VALUE",
+                    help="an engine build option for this server, e.g. QW_ACCEPT_MARGIN=1.5f, QW_MTP_ADAPT=2 "
+                         "(repeatable; see board/qwen_main.c)")
+    ap.add_argument("--exact", action="store_true",
+                    help="default to the exact greedy decoder (no lm_head short list, no near-tie draft acceptance); "
+                         "a request's \"exact\" field / the page's box overrides it per question")
     a = ap.parse_args()
+    global DDR_PEAK_GBS
+    DDR_PEAK_GBS = a.ddr_peak
+    if not __import__("re").fullmatch(r"\d+x\d+", a.mesh.lower()):
+        ap.error("--mesh: ROWSxCOLS, e.g. 4x8")
     Handler.app = App(a)
     print(f"qwen web: http://{os.uname().nodename}:{a.port}/  (board {a.board} on {a.host})", flush=True)
     Server(("0.0.0.0", a.port), Handler).serve_forever()

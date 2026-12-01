@@ -16,7 +16,9 @@
 
 #define QW_MAGIC 0x35335751U /* 'QW35' */
 #define QW_VERSION 7         /* 7: launches in the natural-kernel plan order */
-#define QW_SLICE_K 4096 /* Q4G64: K stored in 4096-wide slices, slice-major */
+#ifndef QW_SLICE_K
+#define QW_SLICE_K 4096 /* Q4G64: K stored in QW_SLICE_K-wide slices, slice-major (the model's hidden size) */
+#endif
 
 enum qw_type { QW_F32 = 1, QW_Q4G64 = 2, QW_Q4R64 = 3, QW_I32 = 4 };
 
@@ -28,6 +30,8 @@ enum qw_type { QW_F32 = 1, QW_Q4G64 = 2, QW_Q4R64 = 3, QW_I32 = 4 };
 #define QW_GROUP_TILES 512
 #define QW_GROUP_SCALES 32
 #define QW_CHUNK_BYTES (QW_CHUNK_G * (QW_GROUP_TILES + QW_GROUP_SCALES))
+#define QW_SLICE_CH (QW_SLICE_K / (QW_G * QW_CHUNK_G)) /* chunks of a row block per K slice */
+#define QW_LAUNCH_CHUNKS (256 * QW_SLICE_CH)           /* one AIE launch: 256 row blocks of one slice */
 /* QW_Q4R64 group: 32 B of nibbles + a bf16 scale */
 #define QW_RGROUP_BYTES 34
 
@@ -55,7 +59,8 @@ struct qw_header {
     uint32_t magic, version, n_ints, n_flts;
     int32_t ints[16];
     float flts[4];
-    uint32_t n_tensors, pad;
+    uint32_t n_tensors, slice_k; /* low 16 bits: the blob's QW_SLICE_K (0 in blobs written before it: 4096);
+                                  * high 16 bits: the launch group (0 / 1: every launch on its own) */
     uint64_t table_off;
 } __attribute__((packed));
 

@@ -892,9 +892,10 @@ static bool remapSharedGrid(const TracePort &port, std::map<std::pair<int, int>,
 } // namespace
 bool viewLinearSplit(std::vector<int> &shape, PortFit &f, int rows, int cols, std::string &note) {
     const int rank = f.rank;
-    if (rank < 2 || (int)shape.size() != rank || f.remap_cols || f.linear_view || rows < 2 || cols < 2)
+    if (rank < 2 || (int)shape.size() != rank || f.remap_cols || f.linear_view || cols < 2)
         return false;
-    const int s1 = f.base_p1[0], s0 = f.base_p0[0];
+    // one mesh row: the split is by p1 alone (c = p1); the same view puts it, and the loop, on dim 1
+    const int s1 = f.base_p1[0], s0 = rows > 1 ? f.base_p0[0] : cols * f.base_p1[0];
     if (s1 <= 0 || s0 != cols * s1 || shape[0] != rows * s0)
         return false;
     long rowElems = 1; // elements of one dim-0 row: the block must take every later dim whole
@@ -1263,6 +1264,15 @@ void checkBlockOpts(const TracePort &p, const PortFit &f, const std::vector<Even
     if (o.share == 2) {
         auto zero = [](const std::vector<int> &v) { return std::all_of(v.begin(), v.end(), [](int x) { return !x; }); };
         ox.axis = zero(f.base_p1) ? 1 : zero(f.base_p0) ? 2 : 0;
+        // the same block for every core: either axis fits. A mesh wider than tall takes one stream per column
+        // (multicast up the column) -- a row stream would cross every column of the mesh from one MemTile.
+        if (zero(f.base_p0) && zero(f.base_p1)) {
+            int rows = 1, cols = 1;
+            for (auto &e : events)
+                rows = std::max(rows, e.p0 + 1), cols = std::max(cols, e.p1 + 1);
+            if (cols > rows)
+                ox.axis = 2;
+        }
         if (!ox.axis)
             err("{.share = aie::share::broadcast} multicasts one stream per mesh row (or column), but the blocks "
                 "move with both program_id(0) (" +

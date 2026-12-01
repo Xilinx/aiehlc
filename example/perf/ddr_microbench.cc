@@ -19,10 +19,10 @@
  *   ddrburst  shim (0,0) MM2S1 one 2-D BD: d0 = <bytes> contiguous (one burst), d1 = n bursts at stride 4096 B
  *             (every burst a different 4 KiB page) -> memtile (0,1) S2MM0 linear BD of bytes*n.
  *             Timed IN HARDWARE at the memtile S2MM (shim FINISHED_TASK fires early, knowledge
- *             2026-11-10-aie2ps-shim-perfctr-semantics): memtile perf ctr0 S2MM_SEL0_START_TASK -> S2MM_SEL0_FINISHED_TASK.
- *             Two n per size (DB_NLO, DB_NHI): the fit takes the slope (cyc_hi-cyc_lo)/(n_hi-n_lo) = AIE cycles per
- *             burst with the fixed start-up (first DDR access, push MMIO) cancelled.
- *     "MB ddrburst bytes=<b> stride=4096 n=<bursts> cyc=<aie cyc> data=OK"
+ *             2026-11-10-aie2ps-shim-perfctr-semantics): memtile perf ctr0 S2MM_SEL0_START_TASK ->
+ * S2MM_SEL0_FINISHED_TASK. Two n per size (DB_NLO, DB_NHI): the fit takes the slope (cyc_hi-cyc_lo)/(n_hi-n_lo) = AIE
+ * cycles per burst with the fixed start-up (first DDR access, push MMIO) cancelled. "MB ddrburst bytes=<b> stride=4096
+ * n=<bursts> cyc=<aie cyc> data=OK"
  */
 #include "xaiengine.h"
 #include <stdarg.h>

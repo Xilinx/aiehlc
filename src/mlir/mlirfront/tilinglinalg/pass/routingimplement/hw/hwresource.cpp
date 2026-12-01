@@ -6,6 +6,7 @@
 /*=============================================================
  *  hw_resource.cpp    (private implementation)
  *===========================================================*/
+#include <cstdlib>
 #include "hw/hwresource.h"
 #include <unordered_map>
 #include <stdexcept>
@@ -284,6 +285,13 @@ template <> struct GenTraits<5> {
     }
 
     // Helper: generate NOC shim set with all columns (AIE2PS: every shim is ShimNOC)
+    // palmyra's columns with a shim NoC DMA: 12 on the first PDIs (the default), 36 on the 2MC PDIs
+    // (AIEHLC_PALMYRA_COLS=36: needed for a partition past column 11, e.g. the DDR-zone column sets)
+    static uint32_t palmyraCols() {
+        const char *e = std::getenv("AIEHLC_PALMYRA_COLS");
+        const long v = e && *e ? std::strtol(e, nullptr, 0) : 12;
+        return v >= 1 && v <= 36 ? (uint32_t)v : 12;
+    }
     static std::unordered_set<uint32_t> allColumnsNoc(uint32_t numCols) {
         std::unordered_set<uint32_t> cols;
         for (uint32_t c = 0; c < numCols; ++c)
@@ -295,8 +303,8 @@ template <> struct GenTraits<5> {
         static const std::unordered_map<std::string, AIEDeviceLayout> db = {
             {"PALMYRA",
              {
-                 7,  // rows: shim(0) + mem(1-2) + core(3-6)
-                 12, // columns
+                 7,             // rows: shim(0) + mem(1-2) + core(3-6)
+                 palmyraCols(), // columns
                  0x2000'0000'000,
                  25,
                  20,
@@ -305,9 +313,9 @@ template <> struct GenTraits<5> {
                      {1, 2, TileType::Mem},
                      {3, 6, TileType::Core},
                  },
-                 allColumnsNoc(12), // all 12 shim tiles are ShimNOC
-                 {3, 7},            // mux (ext→AIE)
-                 {1, 3},            // demux (AIE→ext)
+                 allColumnsNoc(palmyraCols()), // all of them are ShimNOC
+                 {3, 7},                       // mux (ext→AIE)
+                 {1, 3},                       // demux (AIE→ext)
                  defaultPortTemplates(),
                  defaultDmaLimits(),
                  65536, // tileMemoryBytes (64KB)

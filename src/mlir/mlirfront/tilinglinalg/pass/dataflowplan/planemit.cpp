@@ -29,7 +29,13 @@ namespace dfplan {
 // one after the other. Derived from the same streams and routes as the shim BDs (plandma.cpp).
 static std::string emitPlanArrange(const DataflowPlan &plan) {
     std::ostringstream os;
-    os << "#if !defined(__chess__) && !defined(__AIENGINE__)\n#include <string.h>\n"
+    bool anyZoned = false;
+    for (const PlanStream &s : plan.streams) {
+        int64_t l = 0;
+        anyZoned = anyZoned || streamZoned(plan, s, l);
+    }
+    os << "#if !defined(__chess__) && !defined(__AIENGINE__)\n"
+       << (anyZoned ? "#include <stdlib.h>\n" : "") << "#include <string.h>\n"
        << "/* the DDR order the plan's shim transfers read stream `arg` in (src: the tensor, row-major) */\n"
        << "static inline void aiehlc_plan_arrange(int arg, const void *src_, void *dst_) {\n"
        << "    const unsigned char *src = (const unsigned char *)src_;\n"
@@ -48,10 +54,20 @@ static std::string emitPlanArrange(const DataflowPlan &plan) {
         auto colBase = [&](int strip) { return strip < (int)s.stripColBase.size() ? s.stripColBase[strip] : 0L; };
         os << "    if (arg == " << s.arg << ") { /* " << s.role << ": " << s.tensorRows << " x " << s.tensorCols
            << " x " << eb << " B, chunk " << s.chunkRows << " x " << s.chunkCols << " */\n";
+        int64_t zlen = 0;
+        const bool zoned = streamZoned(plan, s, zlen);
+        if (zoned) // the columns' parts go to a scratch buffer first, then page by page to their zones
+            os << "        unsigned char *fin = dst, *tmp = (unsigned char *)malloc(" << zlen * plan.meshCols
+               << "UL);\n        dst = tmp;\n";
         for (int c = 0; c < plan.meshCols; c++) {
             const MemtileUse u = memtileUse(plan, s, plan.colLo + c);
             if (!u.present)
                 continue;
+            if (const int c0 = sharedShimColumn(plan, s, c); c0 != c) {
+                os << "        /* column " << c << ": the same bytes as column " << c0
+                   << " -- its shim reads that region */\n";
+                continue;
+            }
             std::set<int> outGroups;
             for (const PlanRoute *r : u.out)
                 outGroups.insert(s.groupOfHostRow(r->dsts[0].first.row - plan.coreRowBase));
@@ -115,9 +131,86 @@ static std::string emitPlanArrange(const DataflowPlan &plan) {
                 }
             }
         }
+        if (zoned) {
+            const DdrZones &z = ddrZones();
+            os << "        /* DDR zones (AIEHLC_PLAN_DDR_ZONES): a column's pages all on its own DRAM channel */\n";
+            for (int c = 0; c < plan.meshCols; c++)
+                os << "        for (long k = 0; k < " << zlen / z.page << "; k++) /* column " << c << ": zone "
+                   << z.zone[c] << " */\n            memcpy(fin + " << zonedColumnOffset(c, zlen) << "L + k * "
+                   << z.zones * z.page << "L, tmp + " << (int64_t)c * zlen << "L + k * " << z.page << "L, " << z.page
+                   << ");\n";
+            os << "        free(tmp);\n";
+        }
         os << "        return;\n    }\n";
     }
-    os << "}\n#endif\n";
+    os << "}\n";
+    // Launch groups: n consecutive launches read as ONE transfer per shim channel. Every column's part of the
+    // stream then holds its parts of the n launches one after the other (a zoned column: its pages go on in
+    // the same zone), so the shim BD only gets n times as long. Tables per stream: the columns' place in one
+    // launch's image; streams the plan re-reads or iterates have no group form (cols 0).
+    os << "/* n launches' images of stream `arg` (src: n tensors of src_bytes each) as one group: the layout a\n"
+       << " * shim transfer of n x the length reads (__Runtime_plan_group). Returns 0, or -1 when the stream has\n"
+       << " * no group form. */\n"
+       << "#include <stdlib.h>\n"
+       << "static inline int aiehlc_plan_arrange_group(int arg, int n, const void *src_, long src_bytes, void *dst_) "
+          "{\n"
+       << "    const unsigned char *src = (const unsigned char *)src_;\n"
+       << "    unsigned char *dst = (unsigned char *)dst_;\n";
+    std::ostringstream regions;
+    regions << "#define AIEHLC_PLAN_GROUP_REGION(arg) (";
+    for (const PlanStream &s : plan.streams) {
+        int64_t zlen = 0;
+        const bool zoned = streamZoned(plan, s, zlen);
+        const bool ring = s.stage == "memtile_ring";
+        std::vector<int64_t> at, len;
+        int64_t off = 0, image = 0, region = -1;
+        bool ok = ring && !repeatsPerRound(s) && s.rounds == 1;
+        for (int c = 0; c < plan.meshCols && ok; c++) {
+            const MemtileUse u = memtileUse(plan, s, plan.colLo + c);
+            if (!u.present)
+                continue;
+            const int64_t l = u.chunksPerTile * s.chunkBytes();
+            const int c0 = sharedShimColumn(plan, s, c);
+            if (c0 != c) { // reads another column's region: nothing of its own to place
+                continue;
+            }
+            at.push_back(zoned ? zonedColumnOffset(c, l) : off);
+            len.push_back(l);
+            ok = ok && (region < 0 || region == (zoned ? ddrZones().zones * l : l));
+            region = zoned ? ddrZones().zones * l : l;
+            off += l;
+            image = std::max(image, zoned ? at.back() - at.back() % region + region : off);
+        }
+        ok = ok && !at.empty();
+        regions << "(arg) == " << s.arg << " ? " << (ok ? region : 0) << "L : ";
+        if (!ok)
+            continue;
+        os << "    if (arg == " << s.arg << ") {\n        static const long at[] = {";
+        for (size_t i = 0; i < at.size(); i++)
+            os << (i ? ", " : "") << at[i];
+        os << "}, len[] = {";
+        for (size_t i = 0; i < len.size(); i++)
+            os << (i ? ", " : "") << len[i];
+        const int64_t page = zoned ? ddrZones().page : 0, step = zoned ? ddrZones().zones * ddrZones().page : 0;
+        os << "};\n        const long region = " << region << "L, page = " << page << "L, step = " << step
+           << "L; /* a column's region; DDR zones: page, bytes between a column's pages */\n"
+           << "        unsigned char *img = (unsigned char *)malloc(" << image << "UL);\n"
+           << "        if (!img)\n            return -1;\n"
+           << "        for (long i = 0; i < n; i++) {\n"
+           << "            aiehlc_plan_arrange(arg, src + i * src_bytes, img);\n"
+           << "            for (unsigned c = 0; c < sizeof at / sizeof at[0]; c++) {\n"
+           << "                const long rank = at[c] / region, rest = at[c] % region;\n"
+           << "                unsigned char *to = dst + rank * region * n + rest;\n"
+           << "                if (!page)\n"
+           << "                    memcpy(to + i * len[c], img + at[c], (size_t)len[c]);\n"
+           << "                else\n"
+           << "                    for (long k = 0; k < len[c] / page; k++)\n"
+           << "                        memcpy(to + (i * (len[c] / page) + k) * step, img + at[c] + k * step, "
+              "(size_t)page);\n"
+           << "            }\n        }\n        free(img);\n        return 0;\n    }\n";
+    }
+    regions << "0L) /* a column's region of one launch: what __Runtime_plan_group scales (0: no group form) */\n";
+    os << "    (void)src, (void)dst, (void)n, (void)src_bytes;\n    return -1;\n}\n" << regions.str() << "#endif\n";
     return os.str();
 }
 
