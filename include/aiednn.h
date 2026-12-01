@@ -21,7 +21,6 @@
  * quantize / dequantize), shuffle and scaled dot-product attention. Tensors
  * are dense row-major (NCHW for the spatial ops), batch included. Not
  * provided: RNNs, backward / training passes, FP8 / MX block scaling.
- * doc/design/aiednn.md section 8 has the survey and the per-op data types.
  *
  * Dispatch walks an implementation list: every implementation linked
  * into the binary is asked whether it accepts the problem; the most specific
@@ -31,7 +30,7 @@
  *
  * The AIE implementations and their accepted shapes are generated at build
  * time from the AIEK_SPECs of the kernel library (ag.kernel_lib /
- * aiegraph.dnn); see doc/design/aiednn.md.
+ * aiegraph.dnn).
  ******************************************************************************/
 #ifndef AIEDNN_H
 #define AIEDNN_H
@@ -610,7 +609,7 @@ aiednn_status_t aiednn_ctc_loss_create(aiednn_primitive_t *p, const aiednn_memor
                                        const aiednn_memory_desc_t *diff_src /* or NULL */);
 
 /* ── recurrent networks (forward / inference) ──────────────────────────────
- * Multi-layer, uni- or bidirectional RNN / LSTM / GRU over a sequence, in the oneDNN layouts:
+ * Multi-layer, uni- or bidirectional RNN / LSTM / GRU over a sequence, in these layouts:
  *   src_layer     [T, N, SLC]            dst_layer [T, N, DLC] (DLC = DHC, 2 DHC for bi-concat)
  *   src_iter      [L, D, N, DHC]  (NULL: zeros)       dst_iter   [L, D, N, DHC]  (NULL: not written)
  *   src_iter_c    [L, D, N, DHC]  (LSTM; NULL: zeros) dst_iter_c [L, D, N, DHC]  (LSTM; NULL: not written)
@@ -727,7 +726,7 @@ aiednn_status_t aiednn_sdpa_varlen_create_kvq(aiednn_primitive_t *p, const aiedn
                                               const aiednn_memory_desc_t *page_table, float scale, int causal,
                                               const float *kv_scales, const int32_t *kv_zps);
 
-/* AUGRU / linear-before-reset AUGRU (DIEN's interest evolution layer; oneDNN's augru): the GRU cell with the
+/* AUGRU / linear-before-reset AUGRU (DIEN's interest evolution layer): the GRU cell with the
  * update gate scaled by an attention score per step and sequence, u' = (1 - a[t, n]) u, then
  * h = u' h_prev + (1 - u') o. attention [T, N] or [T, N, 1], bound as AIEDNN_ARG_AUGRU_ATTENTION. The other
  * tensors as aiednn_rnn_forward_create (no iter_c). Forward / inference. */
@@ -786,7 +785,7 @@ aiednn_status_t aiednn_pooling_forward_create_nd(aiednn_primitive_t *p, aiednn_a
                                                  const aiednn_pool_nd_params_t *pp);
 
 /* ── training: backward passes and the training forward of the normalizations ──
- * oneDNN's propagation kinds, as separate create functions. Every one runs on ref: in double
+ * One create function per propagation kind. Every one runs on ref: in double
  * (floating types). Gradients use the AIEDNN_ARG_DIFF_* tags; the forward tensors a gradient needs
  * keep their own tags (SRC, WEIGHTS, DST, MEAN, VARIANCE, SCALE). Shapes as the forward's; the
  * convolution family takes the N-D parameters (1..3 spatial dims). */
@@ -923,7 +922,7 @@ aiednn_status_t aiednn_concat_create(aiednn_primitive_t *p, int n, const aiednn_
  * (dst_scale, dst_zero_point) -- dequantize -> concat -> quantize as one primitive (a 256-entry table per source,
  * exact); a source already in dst's quantization is copied. */
 /* reorder + post-ops: the reorder (an integer src dequantized by scale / zero_point) into f32, then attr's
- * post-ops and dst quantization (binary add with src1 = dst's old value is oneDNN's reorder + sum). */
+ * post-ops and dst quantization (binary add with src1 = dst's old value accumulates into dst). */
 aiednn_status_t aiednn_reorder_create_attr(aiednn_primitive_t *p, const aiednn_memory_desc_t *src,
                                            const aiednn_memory_desc_t *dst, const int *perm, float scale,
                                            int32_t zero_point, const aiednn_attr_t *attr);
@@ -973,7 +972,7 @@ aiednn_status_t aiednn_primitive_set_constant_weights(aiednn_primitive_t primiti
 /* zero the counters aiednn_print_stats reports (e.g. between a warm-up run and the timed run) */
 void aiednn_stats_reset(void);
 
-/* MODEL-COMPILER HOOK (doc/design/aiednn.md §0), not part of the primitive contract: an app emitted
+/* MODEL-COMPILER HOOK, not part of the primitive contract: an app emitted
  * by the model compiler calls it before its op i. It feeds per-op usage counting and, in a build
  * whose implementation list carries an op -> megakernel table (dnn_build modes="auto"), switches the
  * resident megakernel. Never required: without it, or without the table, it does nothing. */

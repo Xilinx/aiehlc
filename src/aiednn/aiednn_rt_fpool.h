@@ -124,7 +124,7 @@ static int acc_fpool(const rt_impl *self, const rt_prob *p, rt_bind *bind, char 
     if (!fpool_plan_make(p, &q, why, cap))
         return 0;
     /* aiednn_prefer_fastest only: a small pooling is a few us on the host, a launch ~1 ms (resnet18's global
-     * 512x7x7 average: 2.26 ms on fvec: vs ~0.05 on ref:, galerina13) */
+     * 512x7x7 average: 2.26 ms on fvec: vs ~0.05 on ref:, VEK280) */
     if (rt_cost_refusals() && md_numel(&p->md[0]) < RT_POOL_SMALL) {
         snprintf(why, cap, "ref: measured faster on a small pooling (aiednn_prefer_fastest)");
         return 0;

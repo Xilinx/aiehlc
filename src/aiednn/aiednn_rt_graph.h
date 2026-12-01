@@ -18,7 +18,7 @@
  * when that fails the chain is shortened, then the 8-bit read-through dropped, then the op is
  * unsupported. So a partition is supported exactly when the library can run it.
  *
- * Uses only aiednn.h (doc/design/aiednn_framework_api.md, layering).
+ * Uses only aiednn.h.
  ******************************************************************************/
 #ifndef AIEDNN_RT_GRAPH_H
 #define AIEDNN_RT_GRAPH_H
@@ -1110,7 +1110,7 @@ static aiednn_pool_nd_params_t gr_pool_nd(const aiednn_pool_params_t *c) {
     return n;
 }
 
-/* the 2026-11-14 forward kinds (type_cast .. rms_norm) and the norms' training forward (3 outputs);
+/* the appended forward kinds (type_cast .. rms_norm) and the norms' training forward (3 outputs);
  * -1: not one of them */
 static int gr_build_ext(const struct aiednn_graph *g, int oi, gr_plan *p) {
     const gr_op *o = &g->ops[oi];
@@ -2022,7 +2022,7 @@ static int gr_part_dequant(struct aiednn_graph *g, int di) {
     return gr_part_single(g, di);
 }
 
-/* ── layout propagation (doc/design/aiednn_framework_api.md section 5) ─── */
+/* ── layout propagation ─── */
 
 /* partitions whose primitive takes nhwc natively or for free (elementwise in memory order); everything
  * else would convert inside the primitive (the library's "+fmtwrap"), and a reshape / transpose / GEMM

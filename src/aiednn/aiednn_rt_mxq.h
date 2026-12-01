@@ -27,8 +27,7 @@ static int run_ref_blockq(const rt_impl *self, aiednn_primitive *prim, void *con
     (void)self;
     const rt_prob *p = &prim->prob;
     const int quant = p->flags == 0; /* 0: quantize (SRC -> DST + SCALE), 1: dequantize (SRC + SCALE -> DST) */
-    const aiednn_memory_desc_t *s = rt_md(p, AIEDNN_ARG_SRC), *d = rt_md(p, AIEDNN_ARG_DST),
-                               *sc = rt_md(p, AIEDNN_ARG_SCALE);
+    const aiednn_memory_desc_t *s = rt_md(p, AIEDNN_ARG_SRC), *d = rt_md(p, AIEDNN_ARG_DST);
     const void *x = rt_ptr(p, ptr, AIEDNN_ARG_SRC);
     void *y = rt_ptr(p, ptr, AIEDNN_ARG_DST), *scp = rt_ptr(p, ptr, AIEDNN_ARG_SCALE);
     const aiednn_data_type_t et = quant ? d->data_type : s->data_type; /* the MX element type */

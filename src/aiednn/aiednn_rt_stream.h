@@ -2,8 +2,7 @@
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * aiednn_rt_stream.h -- streams, caller-owned workspace, async execute, find / set_impl
- * (doc/design/aiednn_framework_api.md sections 3 and 4).
+ * aiednn_rt_stream.h -- streams, caller-owned workspace, async execute, find / set_impl.
  *
  *   workspace   an execute's temporaries (packed blocks, im2col columns, staging, the composites'
  *               buffers) come from the caller's workspace through the rt_alloc arena

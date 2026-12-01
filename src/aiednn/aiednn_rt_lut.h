@@ -319,24 +319,4 @@ static int run_lut(const rt_impl *self, aiednn_primitive *prim, void *const *ptr
     return AIEK_OK;
 }
 
-/* x86 stand-in for the AIE lut / steps block (the functions the core runs): items, tables, geom, out
- * as above. For workstation runs of lut: without a board. */
-static int rt_lut_block_x86(const aiek_tensor *t, int n) {
-    if (n != 4)
-        return AIEK_ERR_ARGS;
-    for (int64_t k = 0; k < t[0].shape[0]; k++) {
-        const int32_t *g = (const int32_t *)t[2].data + 4 * k;
-        uint8_t d[11];
-        aie_lut_desc(d, g);
-        const uint8_t *in = (const uint8_t *)t[0].data + k * AIE_LUT_ITEM;
-        const uint8_t *tab = (const uint8_t *)t[1].data + k * AIE_LUT_TBYTES;
-        uint8_t *out = (uint8_t *)t[3].data + k * AIE_LUT_ITEM;
-        if (((uint32_t)g[3] >> 27) & 1) /* steps: (aiednn_rt_steps.h) */
-            aie_steps_apply(in, out, d, tab);
-        else
-            aie_lut_apply(in, out, d, tab);
-    }
-    return AIEK_OK;
-}
-
 #endif /* AIEDNN_RT_LUT_H */

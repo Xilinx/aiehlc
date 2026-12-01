@@ -953,12 +953,12 @@ static aiednn_status_t create(aiednn_primitive_t *primitive, const rt_prob *p0) 
         impl = prim->impl, bind = prim->bind;
         if (!canon && !native) /* wrap: dense run, execute converts the nhwc operands */
             rt_fmt_wrap_plan(prim, pf);
-        if (bind.inner && bind.inner2)
-            snprintf(prim->info, sizeof prim->info, "%s+%s+%s", impl->name, bind.inner->name, bind.inner2->name);
-        else if (bind.inner)
-            snprintf(prim->info, sizeof prim->info, "%s+%s", impl->name, bind.inner->name);
-        else
-            snprintf(prim->info, sizeof prim->info, "%s", impl->name);
+        snprintf(prim->info, sizeof prim->info, "%s", impl->name);
+        const rt_impl *ins[2] = {bind.inner, bind.inner2};
+        for (int k = 0; k < 2 && ins[k]; k++) {
+            const size_t l = strlen(prim->info);
+            snprintf(prim->info + l, sizeof prim->info - l, "+%s", ins[k]->name);
+        }
         if (qr) { /* the tail runs after the GEMM half (aiednn_primitive_execute_args); no autotuning of the half */
             prim->qres = 1, prim->qtail = tail, prim->qtail_src1 = qs1, prim->tuned = 1;
             prim->qs1_cvt = qs1_cvt, prim->qs1_md = qs1_md; /* 1: dense -> nhwc, 2: nhwc -> dense */
@@ -1712,7 +1712,7 @@ extern "C" aiednn_status_t aiednn_concat_create(aiednn_primitive_t *pr, int n, c
     return create(pr, &p);
 }
 
-/* int8 concat (oneDNN's int8_concat_fusion: dequantize each source -> concat -> quantize): 8-bit sources with their
+/* int8 concat (dequantize each source -> concat -> quantize): 8-bit sources with their
  * own (scale, zero point), an 8-bit dst with its own; a source already in dst's quantization is a plain copy */
 extern "C" aiednn_status_t aiednn_concat_create_q(aiednn_primitive_t *pr, int n, const aiednn_memory_desc_t *srcs,
                                                   const float *scales, const int32_t *zero_points, int axis,
@@ -1769,7 +1769,7 @@ extern "C" aiednn_status_t aiednn_reorder_create(aiednn_primitive_t *pr, const a
     return reorder_create_(pr, s, d, perm, scale, zero_point, nullptr);
 }
 
-/* reorder + post-ops (oneDNN's reorder + sum / binary, x8 reorder chains): the reorder (dequantizing an integer
+/* reorder + post-ops (reorder + sum / binary, x8 reorder chains): the reorder (dequantizing an integer
  * src by scale / zero_point) into f32, then the attr's post-ops and dst quantization (aiednn_rt_ptail.h) */
 extern "C" aiednn_status_t aiednn_reorder_create_attr(aiednn_primitive_t *pr, const aiednn_memory_desc_t *s,
                                                       const aiednn_memory_desc_t *d, const int *perm, float scale,
@@ -1881,7 +1881,7 @@ extern "C" aiednn_status_t aiednn_primitive_execute_args(aiednn_primitive_t prim
 
 /* Megakernel switches priced in (aiednn_prefer_fastest). A library build keeps its modes in several core ELFs;
  * an op whose mode is not in the resident one reloads an ELF first (aiednn_megakernel_need), and the next op
- * needing the old one reloads it back: ~0.6 ms each on AIE-ML (VEK280), 20-27 ms on VEK385 (phase2's graph
+ * needing the old one reloads it back: ~0.6 ms each on AIE-ML (VEK280), 20-27 ms on VEK385 (graph
  * runs: tiny_llama's nine lut: calls 206 ms). Dispatch cannot see that -- which ELF is resident depends on
  * the op before. So the first execute that switched also runs the primitive's ref: candidate, timed, and
  * keeps ref: when it beats the AIE run (which included the switch in) plus one switch back. Only switching
@@ -2107,7 +2107,9 @@ extern "C" void aiednn_kernel_stats_reset(void) __attribute__((weak)); // a kern
  * megakernels per model (dnn_build modes="auto" splitting the ops into segments whose modes fit a
  * core's program memory), the generated implementation list carries op -> megakernel and the
  * persistent runtime's aiednn_megakernel_select reloads the cores' ELF when a segment starts. */
-extern "C" int aiednn_cur_op = -1;
+extern "C" {
+int aiednn_cur_op = -1;
+}
 extern "C" const int aiednn_mk_nops __attribute__((weak));
 extern "C" const unsigned char aiednn_mk_of_op[] __attribute__((weak));
 extern "C" void aiednn_megakernel_select(int k) __attribute__((weak));

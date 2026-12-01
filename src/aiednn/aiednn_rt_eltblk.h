@@ -200,15 +200,4 @@ static int run_eltblk(const rt_impl *self, aiednn_primitive *prim, void *const *
     return AIEK_OK;
 }
 
-/* x86 stand-in for the AIE eltwise block (the macro the core runs). */
-static int rt_elt_block_x86(const aiek_tensor *t, int n) {
-    if (n != 3)
-        return AIEK_ERR_ARGS;
-    uint8_t dsc[4];
-    AIE_MODE_ELTWISE_DESC(dsc, (const int32_t *)t[1].data);
-    for (int64_t k = 0; k < t[0].shape[0]; k++)
-        AIE_MODE_ELTWISE((const int8_t *)t[0].data + k * AIE_MODE_IN, (int32_t *)t[2].data + k * AIE_MODE_OUT, dsc);
-    return AIEK_OK;
-}
-
 #endif /* AIEDNN_RT_ELTBLK_H */

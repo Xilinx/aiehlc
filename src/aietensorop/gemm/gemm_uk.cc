@@ -17,7 +17,7 @@
  * K is 512 on purpose, equal to the program's B row count N: aiehlc offsets
  * each mesh column's B chunk by tile * N bytes while the BD inside strides by
  * K, so a B with N != K is read from the wrong rows (columns 1..3 got padding
- * and returned zeros on the board with K = 576). Skill gemmnonsquareb.
+ * and returned zeros on the board with K = 576).
  *
  * aiehlc's kernel codegen gives all windows one element type, so the program
  * is all-int8 and C is the int32 result's BYTES: [128][512] int8. That makes

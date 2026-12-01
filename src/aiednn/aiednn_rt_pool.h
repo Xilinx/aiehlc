@@ -90,7 +90,7 @@ static int acc_poolblk(const rt_impl *self, const rt_prob *p, rt_bind *bind, cha
     if (!pool_plan_make(p, &q, why, cap))
         return 0;
     /* one item per (plane, band): with little window work per item the launches cost more than ref:'s
-     * loop (board, muscaria18: global 7x7 avg pool of 512 channels 5.1 ms vs ref: 0.23 ms; 3x3 s2 max
+     * loop (VEK280: global 7x7 avg pool of 512 channels 5.1 ms vs ref: 0.23 ms; 3x3 s2 max
      * pool of 64 x 112 x 112, ~9k window ops an item, 12.5 ms vs 26.4 ms) */
     if (rt_cost_refusals() && q.rout * q.Wo * q.KH * q.KW < RT_PL_MIN_WORK) { /* aiednn_prefer_fastest only */
         snprintf(why, cap, "%lld window ops per item (< %d): ref: is faster", (long long)(q.rout * q.Wo * q.KH * q.KW),
@@ -221,21 +221,6 @@ static int run_poolblk(const rt_impl *self, aiednn_primitive *prim, void *const 
         }
         g_phase[RT_PH_EPI] += rt_ticks() - te0;
     }
-    return AIEK_OK;
-}
-
-/* x86 stand-in for the AIE pool block (same macro the core runs): items,
- * geom, out as above. For workstation runs of poolblk: without a board. */
-static int rt_pool_block_x86(const aiek_tensor *t, int n) {
-    if (n != 3)
-        return AIEK_ERR_ARGS;
-    const int8_t *items = (const int8_t *)t[0].data;
-    const int32_t *geom = (const int32_t *)t[1].data;
-    int32_t *out = (int32_t *)t[2].data;
-    uint8_t d[11];
-    AIE_MODE_POOL_DESC(d, geom);
-    for (int64_t k = 0; k < t[0].shape[0]; k++)
-        AIE_MODE_POOL(items + k * RT_PL_BYTES, out + k * RT_PL_OUT, d);
     return AIEK_OK;
 }
 

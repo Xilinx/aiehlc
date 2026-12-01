@@ -193,7 +193,7 @@ static inline void fvec_axis(const aiednn_memory_desc_t *m, int axis, int64_t *L
  * does), the op, relu / clip post-ops; the quantize runs in the unpack as the reorder's. add / sub / max / min
  * (mul's product of two f32 values is not exact on the AIE: ref:). */
 static int fvec_qbinary_plan(const rt_prob *p, fvec_plan *q, char *why, int cap) {
-    const aiednn_memory_desc_t *a = &p->md[0], *b = &p->md[1], *d = &p->md[2];
+    const aiednn_memory_desc_t *a = &p->md[0], *d = &p->md[2];
     /* mul only with AIEDNN_ATTR_TOLERANCE_1CODE: the core's f32 product is not ref:'s correctly rounded one */
     const int tol1 = (p->attr_flags & AIEDNN_ATTR_TOLERANCE_1CODE) != 0;
     const int fi = p->alg == aiednn_binary_add           ? AIE_FVI_ADD
@@ -563,7 +563,7 @@ static int acc_fvec(const rt_impl *self, const rt_prob *p, rt_bind *bind, char *
     fvec_plan q;
     if (!fvec_plan_make(p, &q, why, cap))
         return 0;
-    /* aiednn_prefer_fastest only: where ref: measured faster (muscaria17, fvec_app, 256 K floats): a binary op
+    /* aiednn_prefer_fastest only: where ref: measured faster (VEK280, fvec_app, 256 K floats): a binary op
      * with an operand per element (add 6.0 vs 0.35 ms, div 6.4 vs 3.1: the host's loop is memory-bound, the
      * item gather is not free), layer / RMS norm (1.07 vs 0.97, 1.07 vs 0.80), batch norm (2.90 vs 1.28).
      * Not eltwise backward: size-dependent (relu's 6.3 vs 7.6 at 256 K, 19.6 vs 15.9 at 3.2 M; gelu_tanh's 8.9 vs 48)

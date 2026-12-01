@@ -846,8 +846,8 @@ static int is_gemm_q_block(const aiednn_impl_t *g) {
            g->args[4].ndims == 2 && g->args[0].ndims == 2 && g->args[2].dims[0] >= 6 + 6 * g->args[1].dims[0];
 }
 
-static void *g_qa, *g_qb, *g_qc, *g_qp;
-static size_t g_qa_cap, g_qb_cap, g_qc_cap, g_qp_cap;
+static void *g_qc, *g_qp;
+static size_t g_qc_cap, g_qp_cap;
 
 /* C8[M][N] = requant(A[M][K] * B[N][K]^T) for output channels ch0 .. ch0+N of E: the core
  * requantizes (0xF1). K <= BK: one launch per block; K > BK (with the chained block): the K

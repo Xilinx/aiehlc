@@ -35,10 +35,10 @@
 #define DW_ITEM_BYTES 4096 /* = 8 A rows of K bytes */
 #define DW_WBYTES 64       /* weights at the item's tail: KH*KW <= 49 (7x7); requant params in the 32 before */
 #define DW_OUT 1024        /* int32 outputs per item (one core's C tile) */
-#define GEMM_K 512         /* = N below: aiehlc offsets B by N per column (skill gemmnonsquareb) */
+#define GEMM_K 512         /* = N below: aiehlc offsets B by N per column */
 #if HW_COLS != 4
 #error                                                                                                                 \
-    "gemm_uk: HW_COLS must be 4 -- B rows N = 128 * HW_COLS must equal K = 512 (gemmnonsquareb), and a core row's 32 A rows hold HW_COLS 8-row items"
+    "gemm_uk: HW_COLS must be 4 -- B rows N = 128 * HW_COLS must equal K = 512, and a core row's 32 A rows hold HW_COLS 8-row items"
 #endif
 /* the partition: core rows 3 .. 2 + HW_ROWS (VEK280), and enough NoC shims for HW_ROWS output
  * channels + the input streams (4x4: cols 2, 3, 6; 6x4: also 7, 14) */
@@ -52,10 +52,10 @@
 #define GEMM_PARTITION {0, 8, 0, 7}
 #elif HW_ROWS == 6
 #define GEMM_PARTITION {0, 16, 0, 8}
-#elif HW_ROWS == 8 /* all 8 VEK280 core rows: co-resident mode's two 4x4 stages (doc/design/aiednn.md §18) */
+#elif HW_ROWS == 8 /* all 8 VEK280 core rows: co-resident mode's two 4x4 stages */
 #define GEMM_PARTITION {0, 16, 0, 10}
 #else
-#error "gemm_uk: add the partition for this mesh (endRow = 2 + HW_ROWS, skill nonsquaremesh)"
+#error "gemm_uk: add the partition for this mesh (endRow = 2 + HW_ROWS)"
 #endif
 
 #ifndef M
