@@ -11,7 +11,7 @@ Engine array: VCK190 (AIE), VEK280 (AIE-ML), VEK385 (AIE2PS); bare metal or Linu
   on x86, records those data accesses, and derives from them the DMA buffer
   descriptors, stream-switch routing, ping-pong buffers, locks and launch
   schedule. No ADF graph, no PLIO, no hand-written buffer descriptors.
-- **CUDA/RCOM-style host code.** Allocate, launch with `kernel<<<mesh>>>(...)`, check
+- **CUDA/ROCm-style host code.** Allocate, launch with `kernel<<<mesh>>>(...)`, check
   the result -- the runtime wraps the AIE driver and loads a pre-built hardware
   design (PDI), so no FPGA flow is involved.
 - **Checked before the board.** Blocks outside a tensor, data used without
@@ -126,6 +126,8 @@ Other platforms (PetaLinux, AIE-ML, llvm-aie) and the simulator:
 | [tutorial/model](tutorial/model) | Whole models on the AIE ([chapter index](tutorial/model/README.md)): [quickstart](tutorial/model/01_quickstart_resnet18.md), [ResNet18](tutorial/model/02_resnet18.md), [yolov26](tutorial/model/04_yolov26.md), [tiny SD UNet](tutorial/model/03_tiny-sdm-unet.md). |
 | [doc/tutorial_aiegraph.md](doc/tutorial_aiegraph.md) | `aiegraph`: take a model from Python (ONNX / PyTorch) to int8 C, offload layers to AIE kernels, build the board ELF. |
 | [doc/tutorial_userkernel.md](doc/tutorial_userkernel.md) | Plugging your own AIE kernel into one layer of a model. |
+| [tutorial/hip2aie](tutorial/hip2aie/README.md) | Bringing a ROCm HIP (or plain C) GEMM to the AIE with `hip2aie`: how each HIP construct and optimization maps, step by step from 0.05 % to 85 % of peak. |
+| [tutorial/cuda2aie](tutorial/cuda2aie/README.md) | The same for CUDA with `cuda2aie`: line by line CUDA -> AIE, plus the [op / construct support list](tutorial/cuda2aie/op_support.md). |
 | [tutorial/tutorial.md](tutorial/tutorial.md) | The low-level driver API underneath: one kernel loaded, routed and run by hand. |
 
 A model from Python, in short:
@@ -143,6 +145,42 @@ module.register_kernel(name="conv2dstem", op="conv2d",
 module.assign(region="conv1", backend="aie:conv2dstem")
 module.build(target="a78", output="resnet18_a78")                  # main.elf
 ```
+
+## From GPU code: ROCm HIP and CUDA to the AIE
+
+`hip2aie` ([src/frontend/hip2aie](src/frontend/hip2aie)) and `cuda2aie`
+([src/frontend/cuda2aie](src/frontend/cuda2aie)) turn an existing GPU GEMM -- or a plain C loop
+nest -- into an aiehlc kernel-only program, with no `load_buffer` / `store_buffer` written by hand.
+They run the GPU launch on x86 (threads as fibers; wavefronts / 32-lane warps, MFMA, `__dp4a`, wmma
+and warp shuffles emulated), prove from the real output what it computes, read the tiling from the
+recorded memory accesses (block and warp tiles, K chunks, double buffering, shared-memory padding),
+and map each optimization by its intent: double buffering -> `.depth = 2`, cache reuse -> a shared
+MemTile stream, MFMA / tensor-core tiles -> `aie::mmul`. Every decision and its reason is written
+to a report.
+
+```bash
+cd src
+python3 -m frontend.hip2aie translate ../example/hip2aie/hip/gemm_hip.cpp --kernel 'gemm_mf<64, 128, 64, 1>' \
+    --dim M=7680 --dim N=512 --dim K=2560 --level plan -o /tmp/h2a_plan --build
+python3 -m frontend.cuda2aie translate ../example/cuda2aie/cuda/gemm_cuda.cu --kernel 'gemm_dp<128, 2>' \
+    --dim M=7680 --dim N=512 --dim K=2560 --level plan -o /tmp/c2a_plan --build
+```
+
+`--level scalar` keeps the source's own statements, `vector` lifts them to `aie::mmul`, `plan`
+emits an explicit dataflow plan; `--mesh RxC` picks the mesh. int8, bf16, fp16, bf16-in/fp32-out
+and fp32 sources are accepted. Measured on VEK385_2 (int8, 7680 x 512 x 2560, every run
+bit-exact against the GPU's output checksum):
+
+| source | on its GPU | -> AIE (`plan`, 4 x 4 mesh) |
+|---|---|---|
+| HIP `gemm_mf` v6 (MFMA) | AMD Instinct MI210: 59.7 % of peak (v7) | **85.3 %** of 8.19 TMAC/s |
+| CUDA `gemm_dp<128, 2>` v4 (`__dp4a`) | NVIDIA Quadro P2000: 88.5 % of peak | **87.1 %** |
+| plain C loops | -- | 85.7 % |
+
+Smaller meshes reach 88.8-90.5 %; the 16-bit float paths reach 25-36 % (the level of the AIE float
+microkernel). Tutorials: [tutorial/hip2aie](tutorial/hip2aie/README.md),
+[tutorial/cuda2aie](tutorial/cuda2aie/README.md); design: [doc/design/hip2aie.md](doc/design/hip2aie.md),
+[doc/design/cuda2aie.md](doc/design/cuda2aie.md).
 
 ## How it works
 
@@ -195,6 +233,55 @@ measure what each optimization buys
 a conv2d configured over the control-packet plane runs one launch in 185 us
 ([conv2dstem](doc/performance/conv2dstem_perf_review.md)). More numbers:
 [doc/reference/performance.md](doc/reference/performance.md).
+
+### int8 GEMM at 85 % of the array's peak
+
+[`gemm_plan.cc`](example/tileprogram/ccode/gemm_plan/gemm_plan.cc) is one C++ file, with no hand edits
+to the generated code. Its loads carry dataflow options (`.share`, `.stage = memtile_ring`, `.keep`)
+plus `#pragma persistent_kernel`; from these the compiler derives the shared-operand MemTile streams,
+the DMA program and the routes. 7680 x 512 x 2560 int8 on a 4 x 4 mesh, every launch bit-exact:
+
+| board | time per launch (10.07 G MAC) | % of the int8 peak |
+|---|---|---|
+| VEK385 | 1.147-1.153 ms | **85.5 %** |
+| VEK385_2 (1 GHz AIE) | 1.435 ms | **85.7 %** |
+
+Other meshes: 4 x 2 86.7 %, 3 x 3 88.8 %, 2 x 4 89.8 %, 2 x 2 90.1 %. bf16 and larger-K shapes also
+build (`GP_DTYPE`, `GP_M/N/K`). On a single core the int8 MAC loop reaches 97.6 % of peak
+(`aie::mmul<8,8,8>`, 512 MAC/cycle). The path from 0.01 % to 85 %, one source change per step
+(`gemm_plan/step0..7`), with the IR at each level: [tutorial/compilerinside](tutorial/compilerinside/README.md);
+design: [doc/design/dmaphop_dataflow_plan.md](doc/design/dmaphop_dataflow_plan.md).
+
+### Qwen3.5-9B, int4 weights, on one VEK385_2
+
+A 9B LLM answering on one board, bare metal, with no OS and no llama.cpp
+([src/APP/qwen](src/APP/qwen/README.md)). The weight matrices run on the AIE as
+int4 x int8 GEMVs (int4, one scale per 64 weights; a 4.98 GB blob in DDR). The
+rest of the model runs on the A78 cores. Decode speed, measured with a 1 GHz AIE
+on prompts en / zh / poem:
+
+| speculative decoding (MTP) | 4 x 8 mesh (32 cores, default) | 4 x 4 mesh (16 cores) |
+|---|---|---|
+| **on, fast mode** (default; text can differ slightly from greedy) | **14.7 / 14.2 / 14.7 tok/s** | **12.1 / 11.8 / 12.1 tok/s** |
+| on, exact mode (`-D QW_EXACT=1`; tokens identical to greedy decoding) | 13.3 / 13.3 / 11.7 tok/s | 11.0 / 11.0 / 9.6 tok/s |
+| off (plain greedy, one token per weight pass) | ~6 tok/s, *estimate, not measured* | -- |
+
+- **On:** each pass reads the weights once and checks the next token plus two
+  MTP draft tokens, plus one alternative token in a spare slot, so a pass
+  produces about 2-3 tokens. Fast mode also limits the checking pass's output
+  layer (lm_head) to the 96 K most frequent tokens, and accepts a draft when the
+  model scores it within one logit of its own top choice.
+- **Off:** an estimate from the model's size, not a run. Without drafts, each
+  token reads all 4.2 GB of weights; at the AIE's measured DDR read rate of
+  ~26 GB/s that gives ~6 tok/s.
+- On the chat page (4 x 8), the speed depends on how predictable the answer is:
+  13.9-21.3 tok/s (a count 21.3, a translation 20.8, code 16.5-17.2,
+  explanations 13.9-14.9).
+- About 82 % of decode time is the AIE reading weights from DDR. One
+  4096 x 4096 launch takes 0.268 ms (4 x 8) or 0.335 ms (4 x 4).
+
+Build, deploy and the optimization log: [src/APP/qwen/README.md](src/APP/qwen/README.md),
+[doc/plan/qwen_palmyra.md](doc/plan/qwen_palmyra.md).
 
 ## Cost model
 
