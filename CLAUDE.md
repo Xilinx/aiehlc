@@ -513,6 +513,35 @@ eager (kernel reloaded per layer), eager layer-major (B images per layer). Kerne
 reverted to the 2026-10-20 engine (~1.61 ms/image at B=32): the faster kernels
 (1.364 ms) hang ~1 run in 3 in residual layers (skill **shimctrlpushloss**).
 
+**Qwen3.5-9B on VEK385_2** (the board the scripts call `palmyra`; `src/APP/qwen/`, README there; plan + log
+`doc/plan/qwen_palmyra.md`): a 9B LLM answering on one board, baremetal, no llama.cpp. **14.2–14.7 tok/s
+decode** in the default fast mode (verify lm_head short list + near-tie draft acceptance: not the exact greedy text;
+`-D QW_EXACT=1` / the chat page's "exact" box give the exact decoder at 11.7–13.3; the chat page 14–21 tok/s by how
+predictable the answer is). **Two meshes by one parameter**: `board/qwen_deploy.sh --mesh 4x8` (default, 32 cores)
+or `--mesh 4x4` (16 cores: 11.8–12.1 tok/s, exact 9.6–11.0) builds that mesh's library and blob and loads it; both
+run on the board's default PDI. Measured on palmyra-14 (two MTP drafts per verify pass over a 48 K draft vocabulary ordered on chat text, plus the
+first draft's second choice as a branch token in the pass's spare column -- exact, no extra launch; six worker A78 cores for the CPU parts -- skill
+**a78workercores**), 12 tok/s on the web page's prompt, tokens identical to the first working build: a 4 x 8 mesh
+reading the weights through 8 shim columns placed by DRAM channel (0.268 ms per 4096² launch on the
+default PDI, 3 % faster than on the 4 KB-interleave PDI the layout was designed for; skill **planddrzones**) after the runtime
+stopped re-arming the plan over the config bus every launch (skill **planlaunchmmio**). 82 % of the time is still
+the AIE reading weights. Weight matrices on the AIE:
+`aie/qwen_gemv_kernel.cc`, y[4096][M≤4] = W·x, int4 x int8 `mmul<4,16,16>`, written as the data is laid out
+(w = `[row block][k chunk][8704 B]` by the linear core index, x whole; skill **naturalkernelplan**) -- the compiler
+derives the per-core MemTile-ring streams and x broadcast; persistent kernel; built as an aiehlc library
+(`libqwen_gemv_lib.a`, `qwen_gemv_launch`). The rest is a C engine on one A78 (`engine/`: Gated DeltaNet with a
+two-bank state for MTP rollback, lazy decay, gated attention, MTP drafts on a 16 K frequency-ordered vocabulary,
+NEON helpers). Weights: `tools/qwen_convert.py --plan-header <lib build>/aiehlc_plan.h` → a 4.98 GB v7 blob, every
+launch put in the plan's DDR order by the compiler's generated `aiehlc_plan_arrange` (rebuild the blob when the plan
+changes; the engine refuses another version), put into
+**DDR_LOW1** (`0x8_0000_0000`, 6 GB on the 2026-11-25 PDI) by loader ELFs (`board/qwen_board.py loaders/load`,
+since netboot places segments in DDR_LOW0 only). Chat page `web/qwen_web.py` (port 8101), Markdown answers +
+AIE/A78/DDR panel. Farm palmyras (`-board palmyra-N -host <farm host>` in `apppaltest.py`); **VEK385 cannot
+hold the 9B** (A78 sees 2 + 2 GB). Goal 1 (the GEMM weights-streamed / activations-resident on Qwen shapes)
+reached 85–87 % of peak after `plandma.cpp` learned to load a held B > one MemTile BD as a BD chain.
+Traps: x/y cached + explicit flush (uncached A78 stores ~0.5 GB/s); a library from before the routing fix
+needs a rebuild (skill **aiehlclibraryrouting**).
+
 ### Dataflow options on kernel-only kernels (`.depth` / `.resident` / `.tile`)
 
 `aie::load_buffer(p, off, shape, {.depth = 1|2, .resident = true, .tile = {tr, tc}})`
@@ -535,6 +564,110 @@ the dataflow. Port buffers get **32 KB**, not 48
 (`checkPortBuffers`). Design: `doc/design/trace_to_routing.md` "Dataflow
 options"; skill **gemmdataflowoptions**.
 
+**int8 GEMM core MAC loop** (`example/tileprogram/ccode/simplegemm_peak.cc`; the 2x4 / shape-knob version that reaches
+**97.6 %** is `perftest/gemm90/simplegemm_peak_2x4.patch`, kept out of the tree because it changes the example's default):
+AIE2PS (`__AIE_ARCH__` 22) uses the aie2p mmul backend, where `mmul<8,8,8,int8,int8>`
+is ONE `mac_8x8_8x8` = **512 MAC/cycle per core** (not the 256 older docs assume).
+Both operands `{.resident}`, host-packed in mmul order (aligned 64-byte loads),
+2x2 register blocking, C written tile-major; the in-tree default is 32x32x384 per core (768 MAC
+instructions; 839 cycles = 91.5 % on an older toolchain, 891 = 86.2 % on VEK385_2 2026-11-25). Every
+accumulator group pays ~20-30 cycles outside its K loop, so K steps per group set it: with the patch,
+2x4 blocking (all 8 `dm` accumulators) and 16x32x1152 per core = 1152 MAC instructions in **1180 cycles**
+(97.6 %). Measured per core by klog `CYC` around the compute; the launch around it is kernel load.
+
+### Explicit dataflow plans (C / routing / dmaphop -> code, no hand edits)
+
+The 2 x 8 shared-operand GEMM that `share2x8.py` reached by rewriting the generated files now
+comes from the compiler: **85.5 % of the VEK385 peak from `example/tileprogram/ccode/gemm_plan/gemm_plan.cc`
+alone** (1.147-1.153 ms per 10.07 G MAC, every launch, GOLDEN PASS). VEK385_2 on the PDI of 2026-11-25: **85.7 %** (1.435 ms
+at 1000 MHz, GOLDEN PASS), core-bound like VEK385 -- that PDI's DDR is no longer the limit
+(`example/perf/ddr_microbench.cc`, now with `kind=rdwr`: one shim channel ~7.6 GB/s, reads ~26 / writes ~25 GB/s,
+read + write overlapped 33-36 GB/s; the PDI before it gave 16.1 / 3.58 GB/s serialized and 47 %). Three ways in, each lowering to the next:
+`load_buffer {.share = aie::share::neighbor, .stage = aie::stage::memtile_ring|memtile, .ring = N,
+.keep = true}` + `#pragma persistent_kernel` -> routing IR `#routing.dataflow<...>` (typed) on the tensor's
+`routingcreatescheduletensor` + `routing.persistent_kernel` -> plan synthesis
+(`pass/dataflowplan/plansynth.cpp`: host-tile matching, views, locks, MemTile ring / resident B,
+dump `4_DataflowPlan.mlir`) -> dmaphop: per stream a `create_path` carrying `#dmaphop.stream`, its routes as
+`create_hop`s, plus the `dmaphop.plan` header (`collectDataflowPlan` reads that or the attribute-only `plan_route` /
+`plan_stream` input form, validates, tags replaced flows `dmaphop.plan_replaced`, `planpaths.cpp`) -> dfscheblueprint
+carries the whole plan (`#dmaphop.stream` per shared `declare_data`, `#dmaphop.route`s on the module; the DMA
+program is derived from what `planFromBlueprint` reads back) -> the DMA program
+derived (`plandma.cpp`) as **dfschedule** ops `config.tile_bd` / `lock_set` / `channel_enable` /
+`channel_start` (MemTiles on the host module, cores on the kernel module via `declaretile.self`) +
+shim `config.dma_bd`/`start_io`, lowered by DfscheduleToApi / DfscheduleToKernelApi; routes: the
+the plan paths' hops lowered in **DmaphopToRoutinghwPass** to ordinary routinghw ops (`passdmaphoptoroutinghw/planroutes.cpp`,
+router port model, around the generated routes + control plane) -- no text branch in routing.cc; `aiehlc_plan.h`
+(constants + the generated host `aiehlc_plan_arrange`, the DDR layout the shim BDs read).
+**B staged by MemTile capacity**: held whole (`.keep`) when its column's strips fit, else a `memtile_ring` too (re-read from DDR per output tile; ring depth keeps every channel start <= 256, `plantarget.h` `chMaxRepeat`), so bf16 / large-K shapes build (`gemm_plan_4096x512x4096_{int8,bf16}.cc`; shape / dtype knobs `GP_M/N/K/DTYPE` in `gemm_plan_body.cc`). Shape / dtype at build time: `aiehlc.sh --define GP_M=4096 ...` (also `AIEHLC_DEFINES`) reaches the front end, the
+x86 trace, the plan and both compiles (aiehlc writes `#define` lines at the top of the source text; `EXTRA_DEFS` is
+host-only and refused for a macro the source uses); `#pragma gemm_autotile` (`gemm_plan_auto.cc`,
+`src/llvm/convautotile/gemm_autotile.cpp`) picks mesh rows x columns and A's ring with a calibrated cost model
+(`[GemmAutoTile]` ranking in the build log). Per-core copies: `.share = aie::share::broadcast` (one multicast stream per mesh row or column) and a `.stage`
+without `.share` (one stream per core) -- eltwise 0.365 ms and kernel-only conv 0.098 ms per launch, GOLDEN PASS
+(`simpleeltwise_add_plan.cc`, `simpleeltwise_add_none.cc`, `simpleconv2dkernel_port_plan.cc`; skill **plancopystreams**).
+Work plan for generalizing: `doc/plan/dataflowplan_generalize.md`. **Protocol + layout from the IR**: `plan_stream` carries `channels / slots / readers / parts / elem_bytes /
+row_groups / strips`; any column count >= A strips (4 x 4 85.5 %, **4 x 2** `gemm_plan_4x2.cc` 86.5 %, both GOLDEN PASS).
+**Readback**: every plan op is tagged (`dfplan.tag`); `NN_DataflowPlanProgram.mlir` (the dfschedule program alone)
+edited and fed back with `AIEHLC_DFSCHEDULE_PLAN_IN` is lifted (ids, addresses, ring) and regenerated identically
+or the build names the line it cannot express; the result is dumped to dfscheblueprint (`dfscheblueprint.plan`)
+and dmaphop (`dmaphop.plan_resources`, re-enterable) -- `planreadback.cpp`. The kernel is ONE body of `load_buffer` / `store_buffer` (no `#if __chess__`):
+`.parts` / `.align` options, the kernel analysis accepts the shared-operand grid; its block calls on the shared ports
+are served by `src/mlir/runtime/aie_block_io_plan.h` (always_inline, operand by descriptor, tile sync at commit).
+**No literals:** device facts in `pass/dataflowplan/plantarget.h` (incl. per-tile-kind BD wrap limits -- core 8 bits),
+every BD / lock id, MemTile buffer and the core chunk slots allocated by `planresource.cpp` against the generated
+flows (`[DataflowPlan] resources (aie2ps): ...`), channels from the `plan_route`s (`arg = N`). Runtime
+`__Runtime_plan_setup`: BD write-once, persistent kernel (go lock), `restored` MemTile locks written once. A build without a plan is byte-identical; round trips stay identical;
+flowcheck simulates the plan routes. Design **[doc/design/dmaphop_dataflow_plan.md](doc/design/dmaphop_dataflow_plan.md)**;
+skill **dmaphopdataflowplan**.
+**Natural kernels (2026-11-27):** a dim split over the linear core index `p0 * C + p1` is routed as a 2-D
+view (`viewLinearSplit`), a per-core input is promoted to the plan, `.ring` is optional (auto 2 / 1, one-chunk
+ring buffers when needed), a shim chunk row over the BD wrap is split, and plan-fed core buffers are sized from
+the plan when the stand-in windows are too small -- each only where a build used to fail (`plan_regress.sh`
+byte-identical). The Qwen GEMV written without workarounds runs bit-exact at the same 0.345 ms; skill
+**naturalkernelplan**.
+
+### HIP / C GEMMs -> kernel-only programs (`hip2aie`)
+
+`src/frontend/hip2aie/` translates a ROCm HIP GEMM (up to MFMA kernels) or a scalar C GEMM into an aiehlc
+kernel-only program: `python -m frontend.hip2aie translate SRC --kernel 'gemm_mf<64, 128, 64, 1>' | --function
+gemm_cpu --dim M=.. --dim N=.. --dim K=.. --level scalar|vector|plan -o OUT [--build] [--run <board args>]`.
+It **runs** the launch on x86 instead of parsing it (`emu/`: HIP threads as ucontext fibers, MFMA as a
+wave rendezvous with the documented lane layout -- both i8 layouts checked on an MI210 -- and the access
+recorder is `-fsanitize=thread` instrumentation linked WITHOUT the TSan runtime, `__tsan_readN/writeN`
+implemented in `hipemu_rt.cpp`), proves the contraction on the trace shape (size roles x layouts x
+epilogue vs the real output), reads the tiling from the access trace (block / wave tile, blockIdx map, K
+chunk per barrier phase, double buffering, LDS padding, MFMA register block), and maps each fact by
+**intent** (`mapping.py` decision table -> `hip2aie_report.md`): double buffer -> `.depth = 2`, LDS padding
+-> `.parts = 2`, L2 reuse -> `.share = neighbor` + MemTile ring / `.keep`, MFMA -> `aie::mmul<8,8,8>`,
+cheap launch -> `persistent_kernel`. Levels: `scalar` keeps the source's own statements with rewritten
+subscripts (`acc += A_BLK(i, k) * B_BLK(j, k);`; CPU loops and naive HIP), `vector` lifts to mmul on the
+generic path, `plan` emits the dataflow plan. palmyra-14, 7680 x 512 x 2560, all GOLDEN PASS with the
+MI210's out_crc: HIP v6 -> plan **85.29 %** (vector 28.6 %), C -> plan 85.65 %, C -> scalar 0.052 %. The HIP ladder itself
+(`example/hip2aie/hip/gemm_hip.cpp`, MI210 int8 peak 181 TOPS): 69.9 % at 8192^3 (v3), 59.7 % at the AIE
+shape (v7); a runtime load guard serialized the prefetch (38 % -> 60 %, skill **hipguardserialize**).
+**Dtypes and meshes (branch rom-nxn):** bf16 / fp16 / bf32 (bf16 in, fp32 out) / fp32 sources too (HIP
+`gemm_hip_fp.cpp` with the fp32-accumulating MFMAs -- lane layouts checked on the MI210 --, C
+`gemm_cpu_fp.c`), proven within the output type's rounding; `--mesh RxC`; the plan level emits gemm_plan's
+body with the facts as `GP_*` knobs (one program for HIP and C). On the board: HIP v6 -> plan 85.7 % (4 x 4),
+89.7 % (2 x 4); bf16 MFMA -> plan 35.5 %; bf32 28.6 % with the MI210's out_crc; fp16 C -> scalar on 2 x 2
+GOLDEN PASS. 1 x 1 is refused (no mesh axis to fit). Tutorial chapter 3.
+Design **[doc/design/hip2aie.md](doc/design/hip2aie.md)**; tutorial **[tutorial/hip2aie/](tutorial/hip2aie/README.md)**;
+skill **hip2aie**.
+
+### Dataflow-plan GEMM: data types and any mesh (`gemm_plan_body.cc`, branch rom-nxn)
+
+`--define GP_DTYPE=1..5` (int8, bf16, fp16, bf32 = bf16 in / fp32 out, fp32): the ports stay byte windows,
+only the microkernel (`gemm_plan_tile.h` int8, `gemm_plan_fp.h` floats) and the host see element types
+(`gplan_ref.h` has data, rules and crc for all five).
+`GP_HW_ROWS x GP_HW_COLS` any mesh the array holds: layout 1 (shared 2 x 8, exactly 4 rows) or layout 2
+(row / column `.share = broadcast`, any R <= C) -- `GP_LAYOUT`, chosen by plain arithmetic. palmyra-14 int8:
+4 x 4 85.6 %, 4 x 2 86.7 %, 3 x 3 88.8 %, 2 x 2 90.1 %, 2 x 4 89.8 %, 4 x 4 in layout 2 85.1 %; bf16 / fp16
+~35 %, bf32 28.6 %, fp32 correct but 0.27 % (AIE2PS emulates fp32 mmul). Compiler changes, each byte-identical
+for existing builds (conv2d stem, the YOLO conv library, the int8 GEMM checked against the pre-change
+binary): float16 / float windows; a 4-byte output block is the K accumulator (`planresource.cpp`); plan-fed
+window capacity counts the last buffer unpadded (3 x 3); a start_io repeat > 256 is split into queued starts
+(`passdfscheduletoapi.cpp`, 4 x 6). Skills **gemmplandtypes**, **gemmplanmesh**.
+
 ### bfloat16 ports (`input_window_bfloat16`)
 
 A kernel-only kernel can take / produce bf16 tensors
@@ -545,7 +678,7 @@ only the kernel body sees `bfloat16` (chess native; RNE type in
 `const bfloat16 *`. Element size is decided in two front ends (`aiehlc.cc` bit
 width, `kernel_trace.cpp elemBytesOf`) plus the conv cross-check's
 `Target.elem_bytes`. Limits: one element type per kernel, scalar only (no bf16
-mmul in the x86 emulation yet), blocks twice the bytes (7x14 tile). palmyra:
+mmul in the x86 emulation yet), blocks twice the bytes (7x14 tile). VEK385_2:
 802,816 bit-exact, 12/12 runs. Design `doc/design/bf16_support.md`; skill
 **bf16kernel**.
 
@@ -569,7 +702,7 @@ analysis / port parser / kernel extraction (they all read shapes as text):
 keeps the name, several become `k__a_b_c` kernels in one host ELF (board:
 two instances, both bit-exact). Never-launched / argument-count / no-default
 are errors; a source without a template kernel is returned untouched.
-palmyra: 4 instances bit-exact; a cold launch is 98-99 % kload, so TK 64 (33 ms)
+VEK385_2: 4 instances bit-exact; a cold launch is 98-99 % kload, so TK 64 (33 ms)
 beats TK 128 (53.6 ms) -- the buffers are BSS reloaded per launch. Needed two
 GEMM lowering fixes (B's window divided by m_rounds; the 3-D K BD started
 k_rounds times -- the latter only where its len is not already the walk, or
@@ -673,7 +806,7 @@ needs the BSP's `libxil.a` de-duplicated against `libxaienginea78.a`.
 `arm_build.build_arm_elf(run_make=False)` into `worklocal/aiegraph/<model>/`, cached by a
 model-hash stamp `aiegraph.json`) → `emod.detect / offload_check / offload / build /
 run_local` (all `aiekernel.flow` + `arm_build`), one-call `ag.compile(m, target, offload)`,
-`ag.open(workdir)` adopts any deploy tree, `emod.run()` / `emod.run(ag.VEK385, "host")` runs `main.elf` on a lab board (`board.py` over `script/test/apppaltest.py` / `appvek385.py`; palmyra defaults to `--netload`, VEK385 powers off after; refuses a second concurrent run; `emod.run(profile=True)` builds a `make PROFILE=1` ELF (default off; `emod.profile` otherwise prints `profiling not enabled`), so `emod.profile(ag.ALL)` then prints each call/layer's board time; `emod.AI_perf_analysis("layer1")` explains it (facts + cost model + rules + read-only `claude -p`, skill **kernelperfcheck**) and `emod.AI_kernel_accelerate("layer1", report)` lets Claude optimize a copy, gated by `offload_check` + aiehlc build, re-predicted from the new build (`aiperf.py`), `by="layer"`, `top=N` -- `arm_build.sync_make_vars` deletes `graph_driver.o`/`main.o`/`main.elf` when the make vars change, since objects don't depend on CFLAGS), CLI `aiegraph …`, plus an `aiehlc` command
+`ag.open(workdir)` adopts any deploy tree, `emod.run()` / `emod.run(ag.VEK385, "host")` runs `main.elf` on a lab board (`board.py` over `script/test/apppaltest.py` / `appvek385.py`; VEK385_2 defaults to `--netload`, VEK385 powers off after; refuses a second concurrent run; `emod.run(profile=True)` builds a `make PROFILE=1` ELF (default off; `emod.profile` otherwise prints `profiling not enabled`), so `emod.profile(ag.ALL)` then prints each call/layer's board time; `emod.AI_perf_analysis("layer1")` explains it (facts + cost model + rules + read-only `claude -p`, skill **kernelperfcheck**) and `emod.AI_kernel_accelerate("layer1", report)` lets Claude optimize a copy, gated by `offload_check` + aiehlc build, re-predicted from the new build (`aiperf.py`), `by="layer"`, `top=N` -- `arm_build.sync_make_vars` deletes `graph_driver.o`/`main.o`/`main.elf` when the make vars change, since objects don't depend on CFLAGS), CLI `aiegraph …`, plus an `aiehlc` command
 (`bash -c 'source script/aiehlc.sh "$@"'` in the caller's cwd). **One install command:**
 `pip install -e .` — verified in a fresh venv: no `PYTHONPATH`, no setup step, `doctor`
 green, quickstart converts/checks/offloads/links. Traps: **editable only** — the flow
@@ -900,6 +1033,12 @@ source script/aiehlc.sh --aie-version 5 --runtime-source-file ./example/tileprog
 3. Verify      script/test/verify_host.sh → pass: "device_teardown done", fail: "AIE ERROR"
 ```
 
+The local AIE2PS test board's address is never written in the repo: export
+`AIE2PS_LOCAL_TEST_BOX_IP=<board ip>`. `script/test/envlocal.sh` turns it into
+`PALIP` (and fails naming the variable when it is unset); `aiedump.py palmyra_local`,
+the debug server's `pal` device and `script/perf/*` read it too. Tests fall back to
+the never-routable `192.0.2.213`.
+
 ### Per-Dialect Unit Tests
 
 Each dialect has its own `unitest/` directory with independent CMake build:
@@ -919,6 +1058,7 @@ Each dialect has its own `unitest/` directory with independent CMake build:
 - **[doc/tilinglinalg.md](doc/tilinglinalg.md)** — TilingLinalg deep dive: dialects, passes, routing engine, build/HW-run flow
 - **[doc/modelsupportevaluate.md](doc/modelsupportevaluate.md)** — Gap analysis for Gemma / ResNet-50 / YOLO / MobileNet / BERT / ViT (none run on AIE today); proposed `aiephase` + `aiecfg` dialects (phase-based control-plane reconfiguration, overlay kernels), new Depthwise/Eltwise/Reduce/Attention/Pipeline/Move spaces, milestones M0–M8
 - **[doc/design/resnet_aie_engine.md](doc/design/resnet_aie_engine.md)** — whole int8 ResNet-18 on the AIE in 2.81 ms, bit-exact: persistent engine architecture, exactness proofs (fusions, 8-bit tensors, on-core residuals), measured optimization steps 1270 → 2.81 ms, what did not help, remaining limits
+- **[doc/design/dmaphop_dataflow_plan.md](doc/design/dmaphop_dataflow_plan.md)** — explicit dataflow plans: C `load_buffer` options / routing `dataflow` attrs / `dmaphop.plan*` ops -> routing.cc + host.cc + kernel.cc; the 2 x 8 GEMM at 84.9 % with no hand edits
 - **[doc/design/kernel_config_offload.md](doc/design/kernel_config_offload.md)** — `#pragma KERNELCONFIGOFFLOAD`: core self-configured DMA, lock asymmetry, BD-id reservation
 - **[doc/design/aie_offload_byoc.md](doc/design/aie_offload_byoc.md)** — `--aie-offload`: TVM BYOC → `libconv2dstem.a`, fused boundary, uint8 shift, weight-fingerprint layer mapping
 - **[doc/design/kernel_dma_aggregation.md](doc/design/kernel_dma_aggregation.md)** — `DfscheduleKernelAggregationPass`, `declaretile.self`, `packet_id`/`ooo_bd_id` operands
@@ -927,10 +1067,13 @@ Each dialect has its own `unitest/` directory with independent CMake build:
 - **[doc/tutorial_aiegraph.md](doc/tutorial_aiegraph.md)** — `aiegraph` user guide: `pip install -e .`, `aiegraph doctor`, ONNX/PyTorch steps, `ag.compile`, API + CLI reference, limits
 - **[doc/design/aiegraph_python_api.md](doc/design/aiegraph_python_api.md)** — Design (M0–M3 implemented in `src/aiegraph/`): user-facing `import aiegraph as ag` facade — `ag.load` (ONNX/PyTorch) → `ag.convert(m, "a78")` (int8 + per-layer C) → `register_kernel` → `check_offload(region=, kernel=)` → `assign` → `partition` → `build(target=, output=)` (§4.8; the older `offload_check("layer1", k.cc)` → `offload(...)` remains), one-call `ag.compile(m, "aie", "layer1=k.cc")`; prior art (PyTorch/ExecuTorch, TVM BYOC, MLIR/IREE, Triton, ORT); maps onto `deploy_flow` + `aiekernel`; milestones M0–M5
 - **[doc/tutorial_userkernel.md](doc/tutorial_userkernel.md)** — Bring your own AIE kernel: `aie_user_kernel.h` contract (`AIEK_ENTRY/SPEC/REFERENCE`), lint → detect → calibrate → emulate → build → link, stem + 3×3 "bunch of layers" walkthroughs, one-library-per-ELF limit
-- **[doc/design/lwip_elf_bootloader.md](doc/design/lwip_elf_bootloader.md)** — netboot, **implemented** (`src/tool/netboot/`, `apppaltest.py --netload`): lwIP TCP supervisor resident on A78 core 0 at `0x7800_0000` runs each ELF on core 1 via xilpm; 15 MB ELF in ~0.2 s vs ~150 s JTAG; the target ELF is streamed from the dev box through `netboot_proxy.py` on PALIP over ssh (no scp), and a finished app parks core 1 (patched `_exit`) so the next run needs no bootstrap. Section 12 = board facts: `0x8_0000_0000` mirrors `0x0`; `Xil_SetTlbAttributes` >4 GB rewrites a 1 GB block; `p_memsz` includes the 1 GB heap; this PDI denies stopping core 1 (auto re-bootstrap). Section 13 = protocol v2: the board acks each request's header before the ELF is sent (`ok` / `busy` + time left / `overtime` / `stuck` / `serving`), per-run `max_run_ms` (default 60 s), `--force` preempts only an app past its max (on palmyra: `apppaltest` frees core 1 over JTAG -- `stop; rst -proc; pc=park_addr; con` -- ~17 s instead of a ~60 s re-bootstrap; the supervisor is polled, because that reset disables the GIC); `netload.py --wait/--force/--max-run-ms`, `apppaltest --netload-wait/--netload-max-run-ms/--netload-no-force`; `apppaltest --netload-force-now` takes over a run still within its max (JTAG park, re-bootstrap fallback; kills any running app). Section 14 = VEK385: `apppaltest.py -board vek385 -host gomphus3 [--netload]` (farm board: systest-client, the host's hw_server, `vek385_netboot.BIN`, com3; supervisor built with `NETBOOT_DMA_BASE=0xA00000000` because the LPD GEM cannot reach DDR_LOW0; apppaltest starts the A78 system counter, which is off after the PDI boot, and resets only A78 #0.0 since `rst -cores` leaves #0.1 in Reset Catch)
+- **[doc/design/lwip_elf_bootloader.md](doc/design/lwip_elf_bootloader.md)** — netboot, **implemented** (`src/tool/netboot/`, `apppaltest.py --netload`): lwIP TCP supervisor resident on A78 core 0 at `0x7800_0000` runs each ELF on core 1 via xilpm; 15 MB ELF in ~0.2 s vs ~150 s JTAG; the target ELF is streamed from the dev box through `netboot_proxy.py` on PALIP over ssh (no scp), and a finished app parks core 1 (patched `_exit`) so the next run needs no bootstrap. Section 12 = board facts: `0x8_0000_0000` mirrors `0x0`; `Xil_SetTlbAttributes` >4 GB rewrites a 1 GB block; `p_memsz` includes the 1 GB heap; this PDI denies stopping core 1 (auto re-bootstrap). Section 13 = protocol v2: the board acks each request's header before the ELF is sent (`ok` / `busy` + time left / `overtime` / `stuck` / `serving`), per-run `max_run_ms` (default 60 s), `--force` preempts only an app past its max (on VEK385_2: `apppaltest` frees core 1 over JTAG -- `stop; rst -proc; pc=park_addr; con` -- ~17 s instead of a ~60 s re-bootstrap; the supervisor is polled, because that reset disables the GIC); `netload.py --wait/--force/--max-run-ms`, `apppaltest --netload-wait/--netload-max-run-ms/--netload-no-force`; `apppaltest --netload-force-now` takes over a run still within its max (JTAG park, re-bootstrap fallback; kills any running app). Section 14 = VEK385: `apppaltest.py -board vek385 -host gomphus3 [--netload]` (farm board: systest-client, the host's hw_server, `vek385_netboot.BIN`, com3; supervisor built with `NETBOOT_DMA_BASE=0xA00000000` because the LPD GEM cannot reach DDR_LOW0; apppaltest starts the A78 system counter, which is off after the PDI boot, and resets only A78 #0.0 since `rst -cores` leaves #0.1 in Reset Catch)
 - **[doc/resnetlaye1timeoutdebug.md](doc/resnetlaye1timeoutdebug.md)** — Step-by-step summary of the ResNet-18 layer-01 `--aie-offload` timeout debug: symptom, allconv review, source/pragma bisection, KCO absolute-column root cause + fix, `-O3` (2232 → 1282 ms), lessons
 - **[doc/debug/troubleshoot_aie_offload_timeout.md](doc/debug/troubleshoot_aie_offload_timeout.md)** — `--aie-offload` main.elf hangs (`ENTER` without `EXIT`, `wait_io TIMEOUT`): reading the deadlock, allconv review, HW bisection (committed stem passes, control-plane WIP hangs standalone too), `AIE_DEBUG_LOG`-gated timeout dump
 - **[doc/design/op_mapping_programming_model.md](doc/design/op_mapping_programming_model.md)** — Op + mapping model on top of convautotile: native-support plan (op/mapping in routing IR, `OpMappingToTilingPass`, more ops), evaluation, and §4 the Triton block-load kernel style (`aie::program_id`, `aie::load_buffer/store_buffer` in tensor coordinates, checked against the derived DMA by `aie_block_io.h`), its x86 emulator `simpleconv2ddebug/emu_conv2d_spatial.sh`, and why a load is an assertion, not a request, on a DMA-streamed array; §5 kernel analysis: kernel-only sources (`aie::shape` ports, no `conv`/`map`, `simpleconv2dkernel_port.cc`) whose DMA is inferred from the traced `load_buffer` calls and verified (too big/small, out of tensor, data used without load, use after release, never committed, loop order, data-dependent schedule, coverage), plus static bounds (`kernel_static.cpp`: names the constant behind an out-of-block access, e.g. `oc_t = 15` -> fits with 16); `aiehlc-convtile trace`; §6 tensor form (`simpleconv2dkernel.cc`: `aie::in<aie::tensor>`, `.pad` / `.reuse`, block views, `aie::autotune`; `kernel_front.cpp` lowers it via a logical trace + staged layout, `emu_conv2d_tensor.sh`); §7 vector kernels: `simpleconv2dkernel_port.cc` on `aie::mmul<8,8,8>`, traced via the AIE API x86 emulation `src/mlir/runtime/aie_api_x86emu.h` (ASan + vector alignment checks)
+- **[doc/design/hip2aie.md](doc/design/hip2aie.md)** — HIP / C GEMM -> aiehlc kernel-only translator: x86 HIP emulation (fibers, MFMA rendezvous, TSan-hook access recorder), proven semantics, organization from the trace, intent-based decision table, scalar / vector / plan levels, limits
+- **[tutorial/hip2aie/README.md](tutorial/hip2aie/README.md)** — tutorial: how HIP and C are transferred to kernel-only programs and how each HIP optimization maps (or does not), plus every measured milestone on the MI210 and the AIE
+- **[tutorial/compilerinside/README.md](tutorial/compilerinside/README.md)** — the compiler inside, per performance level (0.01 / ~14 / ~50 / ~80 / 85 % on VEK385_2, `gemm_plan/step0..7`): how the IR lowers at each level and what each one-word source change moves at routing (`#routing.dataflow`), dmaphop (plan paths: `create_hop` / `create_path` + `#dmaphop.stream`), dfscheblueprint (the plan typed on `declare_data` / module) and dfschedule; excerpts from real dumps, measured 2026-11-26
 - **[tutorial/aieprogram/README.md](tutorial/aieprogram/README.md)** — kernel-only programming tutorials by operator family, then GEMM optimization: `01_contraction/` (GEMM: every host/kernel line, pid -> tile figures, trace -> DMA -> routing / dmap / dmaphop / dfschedule / routinghw pipeline figure; conv2d), `02_elementwise/` .. `05_indexing/` (4x4 by redundant broadcast -- a mesh row's data broadcast, work split by `pn`; reduction in two levels; model + limits; their kernels pass the kernel analysis but the lowering still derives windows from the GEMM model -- pending), `06_gemm_optimization/` (step 0 baseline 90.6 ms -> `.depth`/`.resident` 101.1 ms (slower: compute-bound) -> `aie::mmul` + `.tile` 79.6 ms; conv scheduling + vector with `output_tile_major`); listings synced by `sync_code.py`, figures from `img/make_figures.py`
 - **[doc/design/tile_dim_structured_design.md](doc/design/tile_dim_structured_design.md)** — Structured `tile_dim` for `aie::SpatialPolicy`
 - **[doc/design/spatial_space_composition.md](doc/design/spatial_space_composition.md)** — Composition-based spatial op spaces (GemmSpace, Conv2dSpace)
@@ -960,11 +1103,11 @@ Read the matching skill when the task fits:
 | Core register write succeeds on-core but host reads 0 / DMA never starts (`ST` vs `ST.TM`) | coretmregisterwrite |
 | Shim BD stuck on wrong/locked BD (index overflow into channel-control regs) | shimbdindexoverflow |
 | Vector kernel (aie_api SRS/requantize) off by +1 / data-dependent rounding on HW but exact on host; `control_rnd`/`sync_buffer` at DMb 0x0 in kernel.map | bcfglobalplacement |
-| netboot (`src/tool/netboot`, `apppaltest --netload`): `[netboot] ready` but `No route to host` / `Auto negotiation timeout` (PHY link down after bootstrap); supervisor dies on LOAD_RUN, uploads crawl, "app core busy" / PLM 0x7DB 0x7D2, watchdog fires at launch; board busy / how long to wait / max run time / forcing an overdue app (netload exit 3/4/5); `0x8_0000_0000` mirrors `0x0` on palmyra | netbootsupervisor |
-| palmyra hws (hw_server service) gone again: `[hws] status DOWN` / `3121 closed` every hour, hws session ends with no `hws_down` log, hw_server killed when another systest exits; does hws detect "service up but board gone" | hwsservicedrops |
+| netboot (`src/tool/netboot`, `apppaltest --netload`): `[netboot] ready` but `No route to host` / `Auto negotiation timeout` (PHY link down after bootstrap); supervisor dies on LOAD_RUN, uploads crawl, "app core busy" / PLM 0x7DB 0x7D2, watchdog fires at launch; board busy / how long to wait / max run time / forcing an overdue app (netload exit 3/4/5); `0x8_0000_0000` mirrors `0x0` on VEK385_2 | netbootsupervisor |
+| VEK385_2 hws (hw_server service) gone again: `[hws] status DOWN` / `3121 closed` every hour, hws session ends with no `hws_down` log, hw_server killed when another systest exits; does hws detect "service up but board gone" | hwsservicedrops |
 | VEK385 run via `apppaltest -board vek385 -host <farm host>` (JTAG or `--netload`): no output / nbspin never ends (system counter off), supervisor never answers ARP (GEM DMA in DDR_LOW0), `wake of app core FAILED` / #0.1 in Reset Catch (`rst -cores`), `APU core power request denied`, systest-client `User signal 1` | vek385netboot |
 | `KERNELCONFIGOFFLOAD` + partition start col ≠ 0 hangs; high core columns' MM2S never armed (`get_coreid()` absolute vs plan relative) | kcocoreidpartition |
-| Print values from an AIE kernel (`klog`); klog output never appears; `aie::print_log` (does not exist) | kernelklog |
+| Print values from an AIE kernel (`klog`); klog output never appears (`no log (write_index=0)`, e.g. a build run outside the repo root); `aie::print_log` (does not exist) | kernelklog |
 | Sim PS.so load segfault | aiesimloaddebug |
 | aiesim live debug register socket | aiesim-debug-socket |
 | HW performance counters | aiehwprofile |
@@ -976,6 +1119,7 @@ Read the matching skill when the task fits:
 | `bash script/docker.sh` shell starts in an empty root-owned dir, no repo files, `Permission denied` on every write (checkout outside /proj and /scratch) | dockerworkdirmount |
 | Build fails on missing snap cmake / libz.so / ZLIB::ZLIB; fast single-file compile check | mlirbuildsandbox |
 | `aiehlc.sh` rebuild caches: `alib up to date` / `alib needs a rebuild`, `KOBJ cache hit/store`, `object cache ... reused`; suspect a stale kernel or library, force a rebuild (`--rebuild-alib`, `HOSTCOMPILE_KERNEL_REBUILD=1`) or turn a cache off | aiehlcbuildcache |
+| `fatal error: host_ctrlpkt.h: No such file or directory` right after `[hostcompile] KOBJ cache hit` (AOT control-packet build; first build passed) | kobjctrlpktheader |
 | `aiehlc.sh` hangs at `waiting for alib lock .../.aiehlc_alib.lock` with no other build running (a shell that sourced an older aiehlc.sh still holds the flock fd) | alibflocklease |
 | Declarative conv2d (`aie::Conv2d`/`aie::Mapping`): `[ConvAutoTile] ERROR`, `MESH_ROW` unresolved, OFM chunked `numRounds=2 bufferSize=4096`, `M-tile mismatch` with `tile(OW, OW)`, tuning d1/d2/d3 (`AIEHLC_CONV_TUNE`, `frontend.convtune`) | convautotile |
 | GEMM / non-conv block-load kernel (kernel-only `aie::shape` or hand-written 2-D GemmSpace) builds and traces OK but hangs in `wait_io TIMEOUT ... dir=0`, or only mesh column 0 is right; `Tensor param: a [16x16]`; B offset `subview[16, 0] [64, 64]` | gemmblockloadhang |
@@ -984,10 +1128,29 @@ Read the matching skill when the task fits:
 | Kernel-only `{.depth / .resident / .tile}` options; `the core window is N elements x R round(s) ... but the kernel's blocks (#routing.kernel_block) are`; `the port buffers take N B of core memory`; a GEMM with B loaded once / full-K A strips; kernel macro under `#ifndef` undeclared | gemmdataflowoptions |
 | Misspelled `#include` reported as `` `HW_ROWS` ... no #define `` instead of `file not found`; kernel-only kernel: `kernel analysis needs the launch mesh: no device.partition(...)` though the call exists (mesh macros behind `#include <x.h>`) or with `aieArray device(4, 4)` + `k<<<device>>>`; xchesscc `no matching function for call to 'aiehlc_load_buffer'` (window port by value, missing `*`); per-core `offset has 4 ... but the tensor has 3` / `outside the tensor extent 4` from a wrong port `aie::shape` (now a `hint:` line); a kernel-analysis error that names a port but not the call line to fix; adding an early source-level diagnostic | kernelanalysisdiagnostics |
 | bfloat16 ports: `input_window_bfloat16`, DMA lengths twice/half, `output block bytes per round` mismatch on a 16-bit conv, `bfloat16` does not compile for tracing, a few hundred outputs reading 0 on 1 run in 6 | bf16kernel |
+| Streaming GEMM end to end: a 300 ms launch, a host `for` over rounds in host.cc, GOLDEN FAIL after an input stops being re-armed per round, `Memory budget exceeded` / CoreMemAllocator out of memory for a >32 KB resident block, a run phase that does not move when the compute gets faster (mixed DDR read/write wall) | gemmendtoend |
 | AIEDNN template kernel (GEMM/conv, one launch per layer, fp32 K accumulation): window `N x R ... kernel's blocks are 4N` with M and K rounds, input-shim `wait_io TIMEOUT` ch 1, `.tile` on a K chunk refused, `[KernelTemplate]` / template kernel "never launched" or argument-count errors, bigger TK slower | aiednnkernel |
 | Kernel-only kernel: `hand-written GemmSpaces checked ...` + `parameter `aie::port<..., aie::port<..., ...` is not an aie::port<T, <GemmSpace>>` (whole list as one parameter); `the `<` of aie::port is never closed` — a port missing its closing `>` | portunclosedangle |
 | `data used without being loaded` and WHICH constant causes it (`oc_t = 15` vs loops walking 16); `cause (static analysis)` / `out-of-block access (static analysis)` lines; extending `kernel_static.cpp` | blockstaticbounds |
 | Edit the routing / dmaphop IR and feed it back (`AIEHLC_ROUTING_IR_IN`, `AIEHLC_DMAPHOP_IR_IN`, `aiebackend.routing_ir`: view / set_level / lint / check / build), round-trip test, an IR edit that does nothing or is silently accepted although illegal; `flowcheck FAILED` / `FLOWCHECK ERROR ... does not reach / also reaches` after a build | routingirreentry |
+| GOLDEN FAIL with an identical match count every run and unchanged perf after changing BD dims; core BD wrap > 255 (8-bit field, MemTile / shim 10-bit) | bdwrapfieldwidth |
+| Persistent kernel (dataflow plan) passes launch 0 and hangs from launch 1 (`wait_io TIMEOUT` on the input shims), cores read `core_status=0 pc=0`; only on a non-16-core mesh | persistentkernelreload |
+| Dataflow plan with B `.stage = memtile` but no `.keep`: launch 0 passes, launch 1 hangs `wait_io TIMEOUT tile(c,0) ch=0 dir=1` on the B input shims (B MemTile locks `restored` though unbalanced) | planmemtilebperlaunch |
+| Dataflow plan on AIE-ML (`--aie-version 2`, target `aie2`): `no DMA on aie2`, `control spine column has no shim DMA`, `no free path` from a MemTile, plan-route debugging | aie2planbuild |
+| Eltwise / kernel-only conv through the dataflow plan (`.share = broadcast`, `.stage` without `.share`): synthesis errors, `no free path`, `cannot hold its copy`, GOLDEN FAIL from round 1, `create_io ... no users` | plancopystreams |
+| Baremetal app using the other A78 cores (worker cores under netboot): PLM 0x7D3 / 0x7DB on wake, workers dead after another ELF ran, `XPAR_XIPIPSU_NUM_TARGETS` undeclared, a job split over the workers wrong only in the last items of each worker's part (no barrier before `done`; first taken for a stale DMA tail) | a78workercores |
+| Mesh wider than 4 columns builds + flowcheck OK but hangs (`wait_io TIMEOUT` on some columns), `[OOO ShimBD] ... bd_id=16`, routing packet ids skipping 16, a one-row mesh computing garbage; "is a wider mesh faster" (no: DDR total) | widemeshgather |
+| Mesh wider than 4 x 4: `bad_optional_access` abort after `Allocated DataIO` lines, `out of packet ids`, `too many tiles (24) for load_kernel_group`, gemm_autotile `packet ids free` | meshsizelimits |
+| Kernel-only GEMM with `output_tile_major` (bf16 C as `N x 2` bytes) GOLDEN FAILs ~everywhere with right values at wrong places; no `routing.tiling`; output BD `len=0` hang; bf16 output one ulp off (floor rounding) | kbtilemajoroutput |
+| A persistent dataflow-plan launch slower in the application than in its self-test, or slower when the tensor's DDR address moves between launches (whole shim BD rewrite, channel starts, go locks per launch); `AIEHLC_PLAN_AHEAD` / `__Runtime_plan_ahead`; `unterminated #ifdef` in the trace harness from a comment on an `#ifdef` line | planlaunchmmio |
+| Qwen engine speculative decoding accepts too few MTP drafts; draft vocabulary size / corpus (`QW_MTP_VOCAB`, `lm_order.npy`); a verify pass's spare token column as a branch token (`qw_commit_branch`); short list for the verify lm_head (no) | mtpdraftcoverage |
+| Dataflow plan through more shim columns / per DRAM channel (`AIEHLC_PLAN_DDR_ZONES`, `AIEHLC_PLAN_SHIM_COLS`, `AIEHLC_PALMYRA_COLS`); zoned build no faster (core-bound); `not a rearrangement of a launch` from qwen_convert.py; x copied once per mesh column | planddrzones |
+| Dataflow-plan GEMM at a new shape hangs on the B input shims or GOLDEN FAILs ~96 % of outputs; B exactly 512 KiB per MemTile; shim BD `iter_step_size=0`; a channel started > 256 times | planbdfieldlimits |
+| A hand-written GemmSpace GEMM (simplematmul2) hangs in `wait_io TIMEOUT ... dir=1` / watchdog after a compiler update; `startio(..., 4)` became `(..., 1)`; `3D K BD is already the whole walk ... repeat 4 -> 1` | kwalkrepeatcollapse |
+| A launch slower after merging main with identical kernel / routing / DMA program: `__aie_launch` now invalidates every output (`__Runtime_sync_for_cpu`) -- allocate outputs uncached | postlaunchoutputinval |
+| A non-square mesh (4 x 2) places core groups on columns it does not have; `No free shim DMA slot` before a dataflow plan replaces the flows; a `#ifndef` / `#define` default missing in the trace harness or the kernel TU | nonsquaremeshplan |
+| Kernel-only kernel written naturally fails analysis / plan: `dim 0 moves with both program_id`, input `unique per core`, `.ring` needed / does not divide, chunk over a BD wrap, `cannot hold its copy`; tempted to hand-arrange a tensor (strided views, halves, converter interleave) | naturalkernelplan |
+| Dataflow plans: `load_buffer {.share / .stage / .ring / .keep}`, `#pragma persistent_kernel`, routing `#routing.dataflow<...>`, `dmaphop.plan*` ops, `[DataflowPlan]` errors, `aiehlc_plan.h` not found, replacing hand edits of host.cc / kernel.cc / routing.cc | dmaphopdataflowplan |
 | Kernel-only kernel without options hangs in `wait_io TIMEOUT ... dir=0` (output) but works with `{.depth = 2}`; output `pp_depth=1`, one output MM2S BD with `next_bd=-1` vs ping/pong `window_init`; `{.depth = 1} on aie::store_buffer` error | outputpingponghang |
 | A dialect attribute's dumped IR does not parse back (`expected integer value`, `failed to parse ...Attr parameter ... ArrayRef<int64_t>`, `AIEHLC_*_IR_IN ... does not parse / verify`, roundtrip FAIL at the re-entry build): `struct(params)` with an `ArrayRefParameter` | mlirattrarrayroundtrip |
 | Adding/reading tiling or per-tensor DMA info in routing IR (halo, shim_dma, pp_depth, kernel rounds); "where did `tensor_N.halo` / `routing.spatial_out_rounds` go"; value reads 0 inside a conversion pattern | routingirtilingcarriers |
@@ -995,6 +1158,7 @@ Read the matching skill when the task fits:
 | Gen2-only build break: missing `xpseudo_asm_armclang.h`, or `XPAR_CPU_TIMESTAMP_CLK_FREQ` undeclared | bspheadergen2 |
 | hostcompile / missing compile_kernel.sh | hostcompile-entrypoint |
 | App source with no `main()` → static lib; "return-statement with a value, in function returning 'void'" | hostlibrarymode |
+| An aiehlc `lib<app>.a` linked into your own ELF hangs on the first launch; `w _Z7routingP12XAie_DevInst` in host.o, no `routing` in the ELF; old `-Wl,--undefined=...routing...` link flags | aiehlclibraryrouting |
 | aiehlc stuck after `[KernelAnalysis]` with a `/tmp/aiehlc_trace_*/h` at 100% CPU (endless loop in the kernel body); `did not finish within N s` / `AIEHLC_TRACE_TIMEOUT`; `int main(int argc, char *argv[])` built `lib<app>.a` instead of the host ELF | kerneltracehang |
 | Entry file `#include`s a kernel `.cc`; `unknown type name '__global__'` or `acquire_input_window` errors pointing at an INCLUDED file | aiehlcincludekernel |
 | Pipeline "succeeds" but emits an EMPTY module (0 routing connections, no BCF/PRX → `Couldn't open aie2ps.prx`): `__global__` in a comment, or a prototype above the kernel | aiesourcetextrewrite |
@@ -1020,10 +1184,17 @@ Read the matching skill when the task fits:
 | Plug a user-written kernel into a TVM layer (`AIEK_ENTRY`/`AIEK_SPEC`, `--aie-kernel`, `aiekernel check/offload`); an L0xx lint code, calibrate MISMATCH, emulate FAIL, or `rejected at link -- ... routing()` | aieuserkernel |
 | An offloaded layer is slow: attribute its measured ms (MMIO kernel+BSS load, config writes, teardown, console printf in the timed adapter, scalar compute) and rank fixes; `emod.AI_perf_analysis` / `AI_kernel_accelerate` | kernelperfcheck |
 | `AI_kernel_accelerate` / `offload_AI_proto` FileNotFoundError in `_stage` and an EMPTY `aiopt/` dir (kernel deleted); recovering it from Claude transcripts | aistagenodelete |
+| Hand-routed stream through a MemTile never arrives (upstream DMA backpressured, MemTile switch config reads 0): SOUTH/NORTH lane must stay the same index | memtilepassthroughlane |
 | Run/extend the persistent ResNet-18 engine (`resnetengine`: gen_engine.py model mismatch, core memory overflow, ENG FAIL, new layer kind) | resnetengine |
 | resnetengine eager layer-major hangs ~1 run in 3 in a residual layer: `shim_bd_ctrl TIMEOUT ... owing an ack`, input shim with no task; or a few wrong logits | shimctrlpushloss |
 | AIE kernel: +1 errors / constant garbage right after ADDING a code path; statics above `DM_stack` overwritten | aiecorestackoverflow |
 | Kernel cycle counters around `acquire_greater_equal` read ~2 cycles; measuring AIE clock | aiecoretimerlock |
+| int8 `aie::mmul` kernel below ~92 % of the core peak though its loop issues one VMAC per cycle; 2x2 vs 2x4 blocking, K per accumulator group, resident operand size limit, klog CYC efficiency | coremacpeak |
+| Where a kernel's missing % of peak goes: per-core loss table (VMAC / other instr / memory stall / lock stall / host launch) from core counters (`perftest/gemm90/` patches: `__Runtime_core_loss_arm/read`, gemm_plan `--define GP_LOSS=1`, `losstable.py`); lock stall or active larger than the launch | coreloss |
+| Translate a HIP / C GEMM to an aiehlc kernel-only program (`python -m frontend.hip2aie translate`); `not a GEMM`, `no launch of`, `--level scalar needs a per-output scalar body`, `hipemu: deadlock`, a trace with no accesses | hip2aie |
+| HIP prefetch / double-buffered version slower than single-buffered on the MI210; `s_waitcnt vmcnt(0)` before every `global_load`, a runtime guard around cooperative tile loads | hipguardserialize |
+| gemm_plan in bf16 / fp16 / bf32 / fp32 (`GP_DTYPE`), float16 / float ports; `block dim 1 covers [2560, 2688) outside the tensor extent` after an `#if` chain in a shape macro; `A and B blocks must have the same row count`; `the K accumulator (16384 B) does not fit`; fp32 correct but ~0.3 % | gemmplandtypes |
+| gemm_plan / hip2aie on a mesh other than 4 x 4 (`GP_HW_ROWS/COLS`, `--mesh`): layout 1 vs 2, `cannot hold its copy (2 slots of 8192 B)` on 3 x 3, `Invalid Repeat Count: 360` + output `wait_io TIMEOUT` on 4 x 6, `facc` does not fit on a small mesh, 1 x 1 hangs | gemmplanmesh |
 | AEG IPC sim C++ headers | aeg-sim-cxx-headers |
 | Host codegen | hostcodegen |
 | Kernel codegen | kernelcodegen |
@@ -1057,11 +1228,12 @@ to reload the MCP server.
 ### Build notes
 
 - **[script/verify_env.sh](script/verify_env.sh)** — validate Vitis, LLVM, toolchain, board vars before build
-- **[script/hostcompile.sh](script/hostcompile.sh)** — kernel build via `compile_one_kernel()` → `kc.sh`; do not restore deleted `compile_kernel.sh` (skill: hostcompile-entrypoint). `compile_one_kernel` reuses `build/kernel.o` when `build/kernel.stamp` (sha256 of `kernel.cc`, `aieml.bcf`, `aieml.prx`, `kc.sh` + func/version/platform/llvm/debug knobs) matches -- aiekernel's install re-runs this script after editing only `host.cc` and used to recompile the identical kernel (~30 s per `offload`); `HOSTCOMPILE_KERNEL_REBUILD=1` forces it. Picks `HOST_ENTRY_KIND` from the generated `host.cc`: `int main()` / `void main()` link an ELF, **no main() archives `lib<app>.a`** instead (skill: hostlibrarymode). The `return;`→`return 0;` fixup is main-only — it rewrites the *first* `return;` in the file and corrupts `host_canonicalized` if applied without a main.
+- **[script/hostcompile.sh](script/hostcompile.sh)** — kernel build via `compile_one_kernel()` → `kc.sh`; do not restore deleted `compile_kernel.sh` (skill: hostcompile-entrypoint). `compile_one_kernel` reuses `build/kernel.o` when `build/kernel.stamp` (sha256 of `kernel.cc`, `aieml.bcf`, `aieml.prx`, `kc.sh` + func/version/platform/llvm/debug knobs) matches -- aiekernel's install re-runs this script after editing only `host.cc` and used to recompile the identical kernel (~30 s per `offload`); `HOSTCOMPILE_KERNEL_REBUILD=1` forces it. Picks `HOST_ENTRY_KIND` from the generated `host.cc`: `int main()` / `void main()` link an ELF, **no main() archives `lib<app>.a`** instead (skill: hostlibrarymode). That archive's `host.o` member has `routing.o` merged in (`ld -r`): the generated host.cc references `routing` only weakly, and a weak reference never pulls an archive member, so the consumer used to link without routes and hang (skill: aiehlclibraryrouting). The `return;`→`return 0;` fixup is main-only — it rewrites the *first* `return;` in the file and corrupts `host_canonicalized` if applied without a main.
 - **`script/hooks/pre-push`** (install: `bash script/install_git_hooks.sh`, also run by `source script/setup.sh`) — blocks `git push` unless `script/ci/check_opensource.py --all` (license headers + English-only text) passes on each pushed commit tip, checked in a throw-away detached worktree (so uncommitted fixes neither hide nor cause a violation; ~12 s). `--no-verify` bypasses it; the server-side gate is `.github/workflows/opensource-check.yml` as a required check.
 - **Rebuild caches (default ON; skill aiehlcbuildcache)** — a plain rerun of `aiehlc.sh` on an unchanged source went 94 s → 5.5 s (simplematmul2, `main.elf` byte-identical). Three layers, each keyed on content: **alib** (`aiehlc_alib_ensure`: skips `build_hw_lib` when `alib/.aiehlc_libcache_key` matches -- aie-rt tree, BSP, toolchain, flags, `AIE_GEN`, the recipe; flock SHARED to use, exclusive to rebuild; `--rebuild-alib`); **kernel .o** (`hostcompile.sh` KOBJ cache, `~/.cache/aiehlc/kobj`, key includes every file `kernel.cc` `#include`s via host `g++ -M -MG` -- the user kernel body `matmul.cc`/`conv2d.cc` can change while `kernel.cc` stays byte-identical; `AIEHLC_KOBJ_CACHE=off`); **host objects** (ccache-style `-E -P` key, `~/.cache/aiehlc/hobj`, off for `-g`; `HOSTCOMPILE_OBJ_CACHE=off`). A miss rebuilds alib with `-j` and without the unused x86 aie-rt build (~23 s → ~3 s).
 - **[script/aiehlc.sh](script/aiehlc.sh)** — `--platform sim` is build-only; launch sim separately via `runsim.sh` or debug UI **Run** (skills: sim-build-run-separation, raw-xaie-sim-debug-bundle)
 - **`include/bspcompat/`** — shims for standalone-BSP headers present only on the armclang branch (`thirdparty/alib/include/` is a flattened copy of *one* BSP, picked by `--aie-version`, wiped every run, gitignored). `aiehlc.sh` appends `-I${AIEHLC_DIR}/include/bspcompat` **last** in `AIEHLC_ARGS` so the real Gen5 header still wins — add it to the **front-end only**, never to the host/kernel compiles. Details and the related `AIE_GEN > 2` XTime gate: skill **bspheadergen2**.
+- **`script/perf/macloop.py old/kernel.lst new/kernel.lst`** — did the MAC loop change? Compares the VMAC blocks of two kernel listings by their vector instructions bundle by bundle (NOPs and the scalar address arithmetic, which chess reschedules on every rebuild, are reported, not counted); use it instead of bundle counts.
 - **[script/kc.sh](script/kc.sh)** — after linking the kernel ELF, `strip_kernel_debug_loc` drops `.debug_loc` + the `.debug_info` group via `llvm-objcopy` (13.7 MB → 82 KB on matmul; this is JTAG download time, since the kernel ELF is embedded into the host ELF and `dow -force`d). `.debug_line` is kept, so `kernel.linemap.json` / aiediag pc are unaffected; the full-DWARF original is parked at `<out>/kernel_debug`. `--keep-debug-loc` opts out. Must be `llvm-objcopy` — GNU binutils rejects the chess `e_machine 0x108`.
 
 ## Key Terms

@@ -58,15 +58,20 @@ HOST_OPT_FLAGS="${HOSTCOMPILE_HOST_OPT:-${OPT_FLAGS}}"
 
 KERNEL_FUNC_NAME="computekernel"   # default fallback; overridden by auto-detection below
 
-# Hash of everything build/kernel.o is made from: kernel.cc, the bcf/prx the
-# linker places it with, kc.sh itself, kernel_build_flags.sh (klog on/off), and
-# the knobs that change its output.
+# Hash of everything build/kernel.o is made from: kernel.cc and the worklocal files it
+# #includes "..." (the kernel body lives in an included <func>.cc -- hashing kernel.cc alone
+# reused a stale kernel.o after a body-only edit), the bcf/prx the linker places it with,
+# kc.sh itself, kernel_build_flags.sh (klog on/off), and the knobs that change its output.
 kernel_stamp() {
-    local f
+    local f inc
     {
         for f in "${WORKLOCAL_DIR}/kernel.cc" "${WORKLOCAL_DIR}/aieml.bcf" "${WORKLOCAL_DIR}/aieml.prx" \
                  "${AIEHLC_ROOT}/script/kc.sh" "${KERNEL_DIR%/}/kernel_build_flags.sh"; do
             [ -f "$f" ] && sha256sum < "$f"
+        done
+        for inc in $(sed -nE 's/^[[:space:]]*#[[:space:]]*include[[:space:]]+"([^"]+)".*/\1/p' \
+                         "${WORKLOCAL_DIR}/kernel.cc" 2>/dev/null); do
+            [ -f "${WORKLOCAL_DIR}/${inc}" ] && { echo "${inc}"; sha256sum < "${WORKLOCAL_DIR}/${inc}"; }
         done
         echo "$1 ${AIE_VERSION:-5} ${PLATFORM:-baremetal} ${USE_LLVM_AIE:-false} ${DEBUG_SYMS:-0}"
     } | sha256sum | cut -d' ' -f1
@@ -193,7 +198,11 @@ kobj_cache_put() {
     f=$(sed -nE 's/.*id="bridge.cfg" value="([^"]+)".*/\1/p' ./aieml.prx 2>/dev/null | head -1)
     if [ -n "$f" ] && [ -f "./$f" ]; then echo "$f" > "$t/bcf.name"; cp -L "./$f" "$t/bcf.after"; fi
     mkdir -p "$t/cwd"
-    for f in "./host_ctrlpkt_${fn}.h" "./kernel_${fn}_ctrlpkt.h" "./ctrlpkt_${fn}"; do
+    # The single-kernel path's kc.sh writes host_ctrlpkt.h / ctrlpkt/ without the _<f> suffix: store
+    # them too, or a hit restores kernel.o but no host_ctrlpkt.h and the host compile fails on its
+    # #include (the key covers host.cc + the sites file whenever they exist, so the copy is valid).
+    for f in "./host_ctrlpkt_${fn}.h" "./kernel_${fn}_ctrlpkt.h" "./ctrlpkt_${fn}" \
+             ${KOBJ_SINGLE_KERNEL:+"./host_ctrlpkt.h" "./ctrlpkt"}; do
         # -L: in the parallel path these may be links into the worklocal that kc.sh wrote through
         [ -e "$f" ] && cp -rpL "$f" "$t/cwd/"
     done
@@ -202,6 +211,13 @@ kobj_cache_put() {
     mv -T "$t" "$e" 2>/dev/null || rm -rf "$t"   # lost a race: another build stored the same key
     echo "[hostcompile] KOBJ cache store ${fn} ($2)"
     return 0
+}
+
+# sha256 of the control-packet image kc.sh encoded from build/kernel (what a
+# control_plan_op_control_packet build actually loads onto the cores), or "none".
+kernel_ctrlpkt_sha() {
+    local h="${WORKLOCAL_DIR}/kernel_$1_ctrlpkt.h"
+    [ -f "$h" ] && sha256sum < "$h" | cut -d' ' -f1 || echo none
 }
 
 # check_kernel_stack <prx>: the BCF stack is [0x70000, buffer area start). CoreMemAllocator
@@ -246,8 +262,14 @@ compile_one_kernel() {
     kstamp="$(kernel_stamp "${kernel_func_name}")"
     if [ "${HOSTCOMPILE_KERNEL_REBUILD:-0}" != "1" ] && [ -f "${BUILD_DIR}/kernel.o" ] &&
         [ "$(cat "${BUILD_DIR}/kernel.stamp" 2>/dev/null)" = "${kstamp}" ]; then
-        echo "[hostcompile] Reusing ${BUILD_DIR}/kernel.o (kernel.cc, bcf, prx, kc.sh unchanged)"
-        return 0
+        # The control-packet image in the worklocal must be the one encoded with this kernel.o:
+        # a worklocal copied from another build keeps that build's image, and the cores would be
+        # loaded with the OTHER kernel (hang). No record = unknown provenance = rebuild.
+        if [ "$(cat "${BUILD_DIR}/kernel.ctrlpkt.sha" 2>/dev/null)" = "$(kernel_ctrlpkt_sha "${kernel_func_name}")" ]; then
+            echo "[hostcompile] Reusing ${BUILD_DIR}/kernel.o (kernel.cc + includes, bcf, prx, kc.sh, ctrlpkt image unchanged)"
+            return 0
+        fi
+        echo "[hostcompile] kernel.o not reused: the worklocal's kernel_${kernel_func_name}_ctrlpkt.h was not encoded from it"
     fi
     rm -f "${BUILD_DIR}/kernel.stamp"
 
@@ -315,6 +337,7 @@ compile_one_kernel() {
     fi
     if [ ${kc_rc} -eq 0 ] && [ -f "${BUILD_DIR}/kernel.o" ]; then
         echo "${kstamp}" > "${BUILD_DIR}/kernel.stamp"
+        kernel_ctrlpkt_sha "${kernel_func_name}" > "${BUILD_DIR}/kernel.ctrlpkt.sha"
         [ -n "${kobj_key}" ] && (cd "${WORKLOCAL_DIR}" && kobj_cache_put "${kernel_func_name}" "${kobj_key}")
         if [ -n "${kobj_key}" ]; then
             bash "${AIEHLC_ROOT}/script/kobj_cache_prune.sh" "${AIEHLC_KOBJ_CACHE}" >/dev/null || true
@@ -324,7 +347,7 @@ compile_one_kernel() {
 }
 
 if [ "${KERNEL_ONLY:-0}" = "1" ]; then
-    compile_one_kernel "${1:-compute_kernel}"
+    KOBJ_SINGLE_KERNEL=1 compile_one_kernel "${1:-compute_kernel}"
     _kret=$?
     cd "${_HOSTCOMPILE_ORIG_PWD}" 2>/dev/null || true
     return $_kret 2>/dev/null || exit $_kret
@@ -486,7 +509,7 @@ else
         fi
     fi
     pushd ${WORKLOCAL_DIR}
-    compile_one_kernel "${KERNEL_FUNC_NAME}"
+    KOBJ_SINGLE_KERNEL=1 compile_one_kernel "${KERNEL_FUNC_NAME}"
     if [ $? -ne 0 ]; then
         echo "Error: kernel build failed"
         exit 1
@@ -822,7 +845,7 @@ if [ -n "${_HCA_DIR}" ] && [ "${HOST_ENTRY_KIND}" = "library" ] && [ "${REBUILD}
     _hca_kobj="$(printf '%s\n' ${KERNEL_OBJ_LIST} | xargs -r -P 8 -n 8 sha1sum | sed -e 's#  .*/#  #' | LC_ALL=C sort -k2 | sha1sum)"
     wait
     if ! ls "${_hca_t}"/*.fail >/dev/null 2>&1; then
-        _HCA_KEY="$( { echo hca1; echo "${HOST_LIB_NAME} ${HAS_ROUTING}"; ${TOOL_PREFIX}g++ --version; ${TOOL_PREFIX}ar --version
+        _HCA_KEY="$( { echo hca2; echo "${HOST_LIB_NAME} ${HAS_ROUTING}"; ${TOOL_PREFIX}g++ --version; ${TOOL_PREFIX}ar --version
                        sha1sum < "${BASH_SOURCE[0]}"; echo "${_hca_kobj}"
                        for _n in "${_hca_names[@]}"; do echo "${_n} $(cat "${_hca_t}/${_n}")"; done; } | sha1sum | cut -c1-40)"
     fi
@@ -1068,9 +1091,25 @@ if [ "${HOST_ENTRY_KIND}" = "library" ]; then
     # with the library; the final executable still needs the BSP/XAie libs that
     # the link branch below passes, since an archive records no dependencies.
     echo "Archiving host static library (no main() in host.cc)..."
+    # Fold routing.o into the host.o member. The generated host.cc names routing()
+    # only through a WEAK declaration (a host-only build has no routing.cc), and a
+    # weak undefined reference never pulls an archive member: a consumer linking
+    # lib<app>.a got host.o without routing.o, so the partition came up with no
+    # stream-switch routes and the first launch hung (skill aiehlclibraryrouting).
+    # `ld -r` resolves the weak reference inside one object, so pulling host.o now
+    # brings routing() with it -- no --undefined=routing at the consumer's link.
+    _lib_objs="${HOST_OBJS}"
+    if [ -n "${ROUTING_OBJ}" ]; then
+        rm -rf .libmerge && mkdir -p .libmerge
+        if ! ${TOOL_PREFIX}ld -r -o .libmerge/host.o host.o "${ROUTING_OBJ}"; then
+            echo "Error: failed to merge ${ROUTING_OBJ} into host.o for ${HOST_LIB_NAME}"
+            exit 1
+        fi
+        _lib_objs="$(echo " ${HOST_OBJS} " | sed -e 's| host\.o | .libmerge/host.o |' -e "s| ${ROUTING_OBJ} | |")"
+    fi
     set -x
     rm -f "${HOST_LIB_NAME}"
-    ${TOOL_PREFIX}ar rcs "${HOST_LIB_NAME}" ${HOST_OBJS}
+    ${TOOL_PREFIX}ar rcs "${HOST_LIB_NAME}" ${_lib_objs}
     _ar_rc=$?
     set +x
     if [ ${_ar_rc} -ne 0 ]; then

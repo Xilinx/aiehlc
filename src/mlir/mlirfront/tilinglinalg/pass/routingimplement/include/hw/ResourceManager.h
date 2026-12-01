@@ -229,6 +229,14 @@ public:
     int row() const { return row_; }
     int col() const { return col_; }
 
+    // Channels of `direct` already allocated on this shim tile.
+    int allocatedCount(DMADIRECTION direct) const {
+        int n = 0;
+        for (const auto &ch : (direct == DMADIRECTION::MM2S ? mm2s_ : s2mm_))
+            n += ch.allocated ? 1 : 0;
+        return n;
+    }
+
     bool isReserved() const { return reserved_; }
     int getReservedByIoId() const { return reservedByIoId_; }
 
@@ -521,6 +529,7 @@ struct CoreOffloadTileConfig {
     int bdLenBytes = 0;
     int ppDepth = 1;
     int flowIndex = -1;
+    int funcArgIdx = -1; // kernel argument the flow moves (a dataflow plan's replaced args are not resources)
     // --- BD chain detail, so the debug provenance map can describe the DMA the
     // core programs for itself exactly as it describes a host-programmed one.
     // Without these the aiedbg device map shows a core tile with no channels.
@@ -553,6 +562,8 @@ public:
   /// Call before any allocation. When not set, full mesh is used.
   void setPartitionBounds(int startCol, int endCol, int startRow, int endRow);
   bool hasPartition() const { return partitionStartCol_ >= 0; }
+  /// Tile (r, c) lies in the partition (or no partition is set) -- for routers outside this class.
+  bool tileInPartition(int r, int c) const { return isTileInPartition(r, c); }
   static std::shared_ptr<ResourceMgr> instance();
   uint32_t allocdioid();
 
@@ -637,6 +648,9 @@ public:
 
   // Global pkt_id pool management (5-bit AIE field, valid 0-31)
   std::optional<int> allocatePktId(int ownerId = -1);
+  // The lowest free run of n consecutive ids (a gather's cores are addressed base + index: the run may not
+  // straddle a reserved or used id). nullopt when no such run is free.
+  std::optional<int> allocatePktIdRun(int n, int ownerId = -1);
   bool releasePktId(int pktId, int ownerId = -1);
   bool isPktIdFree(int pktId) const;
 

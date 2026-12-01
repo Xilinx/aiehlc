@@ -63,8 +63,11 @@ segment)? Without that, the design falls back to the JTAG paths in section 10.
 
 The app ELFs use `0x0 .. ~0x42C9_AE80` (1 GB `.heap` included), and AIE buffers come
 from that heap (`XAie_MemAllocate`), so the top 128 MB of the 2 GB is free for the
-supervisor. **`0x8_0000_0000` ("DDR_LOW1") is NOT usable on this board**: it
-mirrors `DDR_LOW0` (section 12).
+supervisor. **`0x8_0000_0000` ("DDR_LOW1")**: on the PDI this design was first built on it mirrored
+`DDR_LOW0` (section 12, item 1). On the PDI of 2026-11-25 it is **6 GB of real DDR**
+(`0x8_0000_0000 .. 0x9_7FFF_FFFF`, as `xparameters.h` says; `0x9_8000_0000 ..` aliases `DDR_LOW0`), the
+AIE shim DMA reaches it, and its contents survive between runs -- the qwen weight loader puts a model
+there (`src/APP/qwen/board/qwen_board.py`). The supervisor still loads `PT_LOAD`s into `DDR_LOW0` only.
 
 ## 4. Components
 
@@ -305,7 +308,7 @@ Each item below was found on the board, not on paper.
 
 | # | Finding | Evidence | Resolution |
 |---|---|---|---|
-| 1 | **`0x8_0000_0000` mirrors `0x0`**: the design's "unused DDR_LOW1" is the same 2 GB of DDR | xsdb physical writes: a value written at `0x8_0000_0000` reads back at `0x0`, and `0x100000` ↔ `0x8_0010_0000` | supervisor moved to the top of DDR_LOW0 (section 3). The symptom was nasty: placing the app at `0x0` overwrote the supervisor's own MMU tables (`ESR 0x9600004A`, access-flag fault level 2) and then its code (`EC 0` loop) |
+| 1 | **`0x8_0000_0000` mirrors `0x0`** (on the PDI of that time; no longer on the PDI of 2026-11-25: 6 GB of real DDR_LOW1, measured 2026-11-26 by writing a marker at 5 offsets in each 2 GB window -- `0x8_0`, `0x8_8`, `0x9_0` distinct, `0x9_8` = `DDR_LOW0`): the design's "unused DDR_LOW1" is the same 2 GB of DDR | xsdb physical writes: a value written at `0x8_0000_0000` reads back at `0x0`, and `0x100000` ↔ `0x8_0010_0000` | supervisor moved to the top of DDR_LOW0 (section 3). The symptom was nasty: placing the app at `0x0` overwrote the supervisor's own MMU tables (`ESR 0x9600004A`, access-flag fault level 2) and then its code (`EC 0` loop) |
 | 2 | **`Xil_SetTlbAttributes` above 4 GB rewrites a 1 GB block.** The GEM port marks its `emac_bd_space` non-cacheable, which took the whole supervisor uncached | uploads crawled and the client gave up at 60 s | BD ring linked into its own MMU block (`.netboot_bd` section) |
 | 3 | **`p_memsz` includes the 1 GB `.heap` and `.stack`** (BSP `lscript` puts them in the one `PT_LOAD`) | both test ELFs: `memsz ≈ 0x4042_05C0` | copy `p_filesz` only; zero exactly the allocated `SHT_NOBITS` sections minus `.heap`/`.stack`. `crt0` cannot be trusted to: it skips BSS clearing when `APU_PWRCTL` flags a warm boot |
 | 4 | **This PDI gives the supervisor no way to stop a running app core.** `XPm_ForcePowerDown` -> `ERR XPm_ForcePowerdown: 0x2`; `XPm_ResetAssert(PM_RST_APU0_CORE1_WARM/COLD)` -> `0x7D2` `XPM_PM_NO_ACCESS` (even after `XPm_RequestNode`); `XPm_ReleaseNode` returns success but the core **keeps running**; `XPm_RequestWakeUp` of a running core -> `0x7DB` `XPM_ERR_WAKEUP` | PLM console | the kill chain (power-down, warm reset, cold reset) stays in `apu.c` for PDIs that permit it, and every attempt is logged. On this PDI, `STATUS` reports `app core busy`, `LOAD_RUN` is refused with that reason, and `apppaltest --netload` **re-bootstraps** the supervisor (`device program` frees core 1) and retries automatically. Lifting this needs a subsystem-permission change in BOOT.BIN |
@@ -347,7 +350,7 @@ board -> host   netboot_rep (48 B + msg) unchanged
 | `OK` | app core free or parked; or a forced run terminated an app past its max | send the ELF (0) |
 | `BUSY` | an app runs within its `max_run_ms` | retry after `retry_after_ms`; `--wait N` polls every <= 2 s (3) |
 | `OVERTIME` | the app ran past its `max_run_ms`, request not forced | resend with `--force` (4) |
-| `STUCK` | forced, but the PLM refuses to stop the app core (palmyra, section 12 item 4) | re-bootstrap; `apppaltest --netload` does it (5) |
+| `STUCK` | forced, but the PLM refuses to stop the app core (VEK385_2, section 12 item 4) | re-bootstrap; `apppaltest --netload` does it (5) |
 | `SERVING` | another client's request is in progress (one at a time) | retry after 0.5 s (3) |
 | `REJECT` | malformed header | fix the request (1) |
 
@@ -360,7 +363,7 @@ console wait on `exited`, `killed` or `watchdog-timeout`.
 
 **Forced run.** `FORCE` only preempts an app *past* its limit; an app within its
 limit is never preempted (`BUSY`). The supervisor stops the old app through the
-PLM kill chain (power-down, warm reset, cold reset). On palmyra the PLM refuses
+PLM kill chain (power-down, warm reset, cold reset). On VEK385_2 the PLM refuses
 all three, so the verdict is `STUCK` and the client terminates the app by
 re-bootstrapping (power cycle + `device program`). `can_stop` in the ack says
 which case the board is in (1 yes, 0 refused, 2 not tried yet).
@@ -385,7 +388,7 @@ median 839 ms (810-863) vs 837 ms (828-932); client send median 1.52 s vs
 client talking to a v1 supervisor gets the v1 error reply, detects it and says
 to re-bootstrap, which `apppaltest --netload` does on its own.
 
-Measured on palmyra with `src/tool/netboot/test/nbspin.c` (busy-waits N s):
+Measured on VEK385_2 with `src/tool/netboot/test/nbspin.c` (busy-waits N s):
 `BUSY` with the exact time left; `OVERTIME` at 11.4 s of an 8 s max; `STUCK` with
 `--force`; `exited` detected after the timeout; `SERVING` for a second client
 while one connection is held mid-header; a v1 client still served;
@@ -408,7 +411,7 @@ was down and had to be brought up. A resident supervisor needs none of it, so
 netload now defers the check: `Preflight.need_jtag(why)` runs `ensure_service`
 once, right before the first JTAG use in `netload_start` -- the park of a busy or
 stuck app core, or the supervisor bootstrap -- and a failure is remembered for the
-run, not retried. The run's own `load` is the smoke test. Measured on palmyra:
+run, not retried. The run's own `load` is the smoke test. Measured on VEK385_2:
 preflight 10.3 s -> 0 s, `load rc=0` 0.35 s after start. `--hws-eager`
 restores the up-front check (status + smoke test); full and attach modes are
 unchanged.
@@ -432,11 +435,11 @@ link up, 1000 Mb/s` and load.
 VEK385 farm board (README "VEK385"). Verified on vek385-3: full JTAG boot,
 netload bootstrap (power cycle, `vek385_netboot.BIN`, supervisor, 2.8 MB app in
 ~0.1 s on core 1, `Kernel test passed!`), fast path with a parked core, and
-palmyra unchanged. Board facts, each of which silently breaks a run:
+VEK385_2 unchanged. Board facts, each of which silently breaks a run:
 
 1. **GEM DMA cannot reach DDR_LOW0.** The GEM is an LPD master; on the vek385 base
    platform LPD_AXI_NOC0 decodes only DDR_CH1 (0xA_0000_0000) and DDR_CH2. With the
-   palmyra layout TX reports HRESP, RX resource errors, the PLM logs NOCTYPE1_NCR and
+   VEK385_2 layout TX reports HRESP, RX resource errors, the PLM logs NOCTYPE1_NCR and
    ARP never answers. `NETBOOT_DMA_BASE=0xA00000000` links lwIP's heap/pools there,
    the BD ring 1 GB above, maps the block at boot (`dma_map`) and builds
    `-mcmodel=large` (Jane).

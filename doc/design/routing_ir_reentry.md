@@ -39,7 +39,7 @@ round trip: `#routing.kernel_block` (kernel-only ports) first printed its arrays
 unbracketed and re-entry failed to parse it (skill **mlirattrarrayroundtrip**);
 `simplegemm_dataflow.cc` exercises it with `.resident` / `.tile`.
 
-Edits that take effect, board-verified (palmyra 213): output C `pp_depth` 2 -> 1
+Edits that take effect, board-verified (VEK385_2): output C `pp_depth` 2 -> 1
 (host.cc + aieml.bcf change, `PASS: all 4096 output elements match`).
 
 ## Step 2: Python API (`aiebackend.routing_ir`)
@@ -110,6 +110,13 @@ through the routing IR or the source.
 dmap re-entry is not implemented: `RoutingToDmapPass` occupies links and creates
 DataIOs in `rtopology` that `DmapToDmaphopPass` continues from, so a dmap edit hits
 the same problem one stage earlier.
+
+**Dataflow plans are the safe way to change dmaphop data movement.** `dmaphop.plan*` ops are an
+*addition*, not an edit: `readIROverride` compares the file without them (and, for the routing IR,
+without the derived control-plane placement attributes `control_plan_shim_col / _mm2s_ch /
+_s2mm_ch / _exclusive`), so a plan is accepted together with the control-packet plane, and the
+plan's routes are routed around the generated ones instead of re-pairing them. See
+`doc/design/dmaphop_dataflow_plan.md`.
 
 ## flowcheck: catch a re-paired flow at build time
 

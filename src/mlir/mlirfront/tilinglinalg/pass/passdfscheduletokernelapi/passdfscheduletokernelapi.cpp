@@ -5,6 +5,8 @@
 
 #include "passdfscheduletokernelapi.h"
 #include "hw/ResourceManager.h"
+#include "dataflowplan/dataflowplan.h"
+#include "dataflowplan/plantarget.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -123,8 +125,15 @@ static void collectAggregatedOutTiles(KernelModuleOp kernelModuleOp, SmallVector
 /// Always matches and does full conversion so we do not depend on nested patterns
 /// firing first (conversion may try the parent before descending into regions).
 struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
-    KernelModuleToEmitCPattern(const TypeConverter &tc, MLIRContext *ctx, int partStartCol)
-        : OpConversionPattern(tc, ctx), partStartCol(partStartCol) {}
+    KernelModuleToEmitCPattern(const TypeConverter &tc, MLIRContext *ctx, int partStartCol,
+                               std::string planKernelBlock = "", int planGoLock = -1, std::set<int> planS2mm = {})
+        : OpConversionPattern(tc, ctx), partStartCol(partStartCol), planKernelBlock(std::move(planKernelBlock)),
+          planGoLock(planGoLock), planS2mm(std::move(planS2mm)) {}
+    std::string planKernelBlock; // lowered dataflow-plan ops of the kernel module (dfplan::lowerKernelPlanOps)
+    int planGoLock;              // dfschedule.plan_go_lock: persistent kernel go lock, -1 = none
+    std::set<int> planS2mm;      // S2MM channels of the plan's core channel_start ops
+    // MemTile rows below the core rows (the plan's tile kinds); from the plan's own
+    // core tiles: the lowest core row - 1.
 
     int partStartCol;
 
@@ -287,7 +296,6 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 }");
                 */
                 // AIEML Gen-2 lock protocol (acquire_greater_equal / release with value).
-                // Reference: cardano/src/windowfunctions/window.h lines 1232-1286.
                 // Input window: DMA S2MM writes data then releases lockids[1].
                 //   Kernel acquire: acquire_greater_equal(lockids[1], 1)  -- wait for "data ready"
                 //   Kernel release: release(lockids[0], 1)               -- signal "buffer free"
@@ -441,7 +449,10 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         // trusting either side alone, and fail the build on disagreement.
         const bool isOut = (w.direction == "out");
         for (const auto &e : offloadPlan) {
-            if (e.isOutput != isOut)
+            // Same direction AND same core DMA channel: two inputs (a streamed A
+            // and a {.resident} B) sit on different S2MM channels with different
+            // depths, and must not be checked against each other.
+            if (e.isOutput != isOut || e.channel != w.channel)
                 continue;
             if (e.ppDepth == 1 && !w.singleBuffer) {
                 windowDefOp.emitError()
@@ -591,6 +602,7 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                                           KernelModuleOp kernelModuleOp,
                                           const llvm::StringMap<WindowInfo> &windowInfoMap,
                                           ArrayRef<CoreOffloadEntry> offloadPlan) const {
+        const std::set<int> &planCoreS2mm = planS2mm; // core S2MM channels the plan's channel_start ops own
         for (Operation &inner : kernelModuleOp.getBody().front()) {
             auto windowDefOp = dyn_cast<WindowDefOp>(&inner);
             if (!windowDefOp)
@@ -603,6 +615,16 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
             if (!isOut && w.direction != "in")
                 continue;
 
+            // Dataflow plan (dmaphop.plan*): an input window on a core S2MM channel the
+            // plan programs itself is NOT armed here -- the plan's block below owns that
+            // channel (its BDs, locks and start queue). The window's buffers and
+            // window_init stay, so the kernel signature is unchanged.
+            if (!isOut && planCoreS2mm.count(w.channel)) {
+                rewriter.create<emitc::VerbatimOp>(loc, "// " + windowDefOp.getSymName().str() + ": core S2MM ch " +
+                                                            std::to_string(w.channel) +
+                                                            " programmed by the dataflow plan");
+                continue;
+            }
             if (failed(checkWindowOffloadIds(windowDefOp, w, offloadPlan)))
                 return failure();
 
@@ -678,6 +700,10 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
             }
             rewriter.create<emitc::VerbatimOp>(loc, block);
         }
+        // The dataflow plan's core DMA program (dfschedule.config.tile_bd / lock_set / channel_start
+        // on declaretile.self, lowered before the conversion -- runOnOperation).
+        if (!planKernelBlock.empty())
+            rewriter.create<emitc::VerbatimOp>(loc, planKernelBlock);
         return success();
     }
 
@@ -779,6 +805,21 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                     }
                 }
                 rewriter.create<emitc::VerbatimOp>(loc, "// kernel_invoke " + callee);
+                const int goLock = planGoLock;
+                if (goLock >= 0) {
+                    // #pragma persistent_kernel (dataflow plan): the kernel stays loaded; every launch
+                    // is one call, released by the host through the go lock (initialised to 1 by the
+                    // plan block, so the first launch runs at once).
+                    rewriter.create<emitc::VerbatimOp>(
+                        loc, "for (;;) { // persistent kernel: one call per launch, released by go lock " +
+                                 std::to_string(goLock));
+                    rewriter.create<emitc::VerbatimOp>(
+                        loc, "  acquire_greater_equal(" +
+                                 std::to_string(dfplan::planTarget().coreOwnLockBias + goLock) + ", 1);");
+                    rewriter.create<emitc::VerbatimOp>(loc, "  " + callee + "(" + argList + ");");
+                    rewriter.create<emitc::VerbatimOp>(loc, "}");
+                    continue;
+                }
                 rewriter.create<emitc::VerbatimOp>(loc, callee + "(" + argList + ");");
                 continue;
             }
@@ -816,8 +857,21 @@ void DfscheduleToKernelApiPass::runOnOperation() {
     TypeConverter typeConverter;
     typeConverter.addConversion([](Type type) { return type; });
 
+    // Dataflow plan ops in a kernel module (DataflowPlanToDfschedule) -> the core's own DMA config text,
+    // emitted with the KERNELCONFIGOFFLOAD blocks; the ops are erased here.
+    std::string planBlock;
+    std::set<int> planS2mm;
+    moduleOp.walk([&](dfschedule::ConfigChannelStartOp c) {
+        if (c.getDirection() == "S2MM")
+            planS2mm.insert((int)c.getChannel());
+    });
+    moduleOp.walk([&](KernelModuleOp km) { planBlock += dfplan::lowerKernelPlanOps(km, partStartCol); });
+    int goLock = -1;
+    if (auto a = moduleOp->getAttrOfType<IntegerAttr>("dfschedule.plan_go_lock"))
+        goLock = (int)a.getInt();
+
     RewritePatternSet patterns(ctx);
-    patterns.add<KernelModuleToEmitCPattern>(typeConverter, ctx, partStartCol);
+    patterns.add<KernelModuleToEmitCPattern>(typeConverter, ctx, partStartCol, planBlock, goLock, planS2mm);
 
     if (failed(applyPartialConversion(moduleOp, target, std::move(patterns))))
         signalPassFailure();
