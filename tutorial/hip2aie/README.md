@@ -42,4 +42,5 @@ python3 -m pytest -q frontend/hip2aie/test/test_hip2aie.py
 `--level` picks how far the translation goes: `scalar` (the source's statements), `vector` (`aie::mmul`),
 `plan` (explicit dataflow plan; `--features ring,keep,persistent,parts` turns its parts on one at a time);
 `--mesh RxC` picks the mesh (chapter 3).
-Design and limits: [doc/design/hip2aie.md](../../doc/design/hip2aie.md).
+Design and limits: [doc/design/hip2aie.md](../../doc/design/hip2aie.md). The same translator for CUDA:
+[tutorial/cuda2aie](../cuda2aie/README.md).

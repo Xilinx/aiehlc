@@ -24,6 +24,8 @@ import numpy as np
 from . import source as S
 
 EMU_DIR = Path(__file__).resolve().parent / "emu"
+# cuda2aie's device model (<cuda_runtime.h>, <mma.h>, ...) on the same runtime; searched before EMU_DIR
+CUDA_EMU_DIR = Path(__file__).resolve().parents[1] / "cuda2aie" / "emu"
 
 
 def _cxx() -> str:
@@ -82,15 +84,21 @@ class Trace:
 
 @dataclass
 class Target:
-    """What to run: a launch statement of a HIP file, or a CPU function."""
+    """What to run: a launch statement of a HIP / CUDA file, or a CPU function."""
     path: Path
-    launch: S.Launch | None = None  # HIP
+    launch: S.Launch | None = None  # HIP / CUDA
     function: S.Function | None = None  # CPU (or the kernel of `launch`)
     params: list[S.Param] = field(default_factory=list)  # the callee's parameters
     arg_names: list[str] = field(default_factory=list)  # names bound in the harness (positional)
+    lang: str = "hip"  # "hip", "cuda" or "cpu"
 
 
 def hip_target(path: Path, kernel: str) -> Target:
+    return gpu_target(path, kernel, "hip")
+
+
+def gpu_target(path: Path, kernel: str, lang: str) -> Target:
+    """The launch of `kernel` in a HIP (`lang` "hip") or CUDA ("cuda") file."""
     text = Path(path).read_text()
     launches = S.find_launches(text)
     want = "".join(kernel.split())
@@ -110,7 +118,7 @@ def hip_target(path: Path, kernel: str) -> Target:
     if len(lau.args) != len(fn.params):
         raise ValueError(f"launch at line {lau.line} passes {len(lau.args)} arguments, `{fn.name}` takes "
                          f"{len(fn.params)}")
-    return Target(Path(path), lau, fn, _bind_template(fn, lau.kernel), [a.strip() for a in lau.args])
+    return Target(Path(path), lau, fn, _bind_template(fn, lau.kernel), [a.strip() for a in lau.args], lang)
 
 
 def _bind_template(fn: S.Function, kernel: str) -> list[S.Param]:
@@ -131,7 +139,7 @@ def _bind_template(fn: S.Function, kernel: str) -> list[S.Param]:
 
 def cpu_target(path: Path, function: str) -> Target:
     fn = S.find_function(Path(path).read_text(), function)
-    return Target(Path(path), None, fn, fn.params, [p.name for p in fn.params])
+    return Target(Path(path), None, fn, fn.params, [p.name for p in fn.params], "cpu")
 
 
 def _mix_fill(n: int, seed: int, dtype: str = "int8") -> str:
@@ -149,7 +157,7 @@ def _mix_fill(n: int, seed: int, dtype: str = "int8") -> str:
     return f"for (size_t i_ = 0; i_ < {n}; i_++) ((unsigned char *)p_)[i_] = (unsigned char)(hipemu_mix(i_ + {seed}u));"
 
 
-def _harness(t: Target, dims: dict[str, int], bytes_per_buf: int, launch_stmt: str) -> str:
+def _harness(t: Target, dims: dict[str, int], bytes_per_buf: int, launch_stmt: str, user: Path | None = None) -> str:
     assert t.function is not None
     decl, setup = [], []
     for k, (p, name) in enumerate(zip(t.params, t.arg_names)):
@@ -170,7 +178,7 @@ def _harness(t: Target, dims: dict[str, int], bytes_per_buf: int, launch_stmt: s
         proto = f"extern \"C\" void {t.function.name}({', '.join(p.ctype + ' ' + p.name for p in t.params)});"
         head = ['#include "hip/hip_runtime.h"', proto]
     else:
-        head = ["#define main hipemu_user_main", f'#include "{t.path.resolve()}"', "#undef main"]
+        head = ["#define main hipemu_user_main", f'#include "{(user or t.path).resolve()}"', "#undef main"]
     return "\n".join(head + [
         "#include <cstdio>",
         "#include <cstdint>",
@@ -207,7 +215,8 @@ def run(t: Target, dims: dict[str, int], workdir: Path, timeout: int = 600) -> T
     big = sorted(ints)[-2:] if len(ints) >= 2 else ints + [1]
     nbytes = max(4096, (big[0] * big[1] * max([p.elem_bytes for p in t.params if p.is_pointer] or [1]) + 4095)
                  // 4096 * 4096)
-    hsrc = _harness(t, dims, nbytes, _launch_stmt(t))
+    user = _user_copy(t, workdir)
+    hsrc = _harness(t, dims, nbytes, _launch_stmt(t), user)
     (workdir / "harness.cpp").write_text(hsrc)
     cxx = _cxx()
     rt_o = workdir / "hipemu_rt.o"
@@ -215,10 +224,11 @@ def run(t: Target, dims: dict[str, int], workdir: Path, timeout: int = 600) -> T
     stamp = hashlib.sha256(rt_src.read_bytes() + cxx.encode()).hexdigest()[:16]
     stamp_f = workdir / "hipemu_rt.stamp"
     if not rt_o.exists() or not stamp_f.exists() or stamp_f.read_text() != stamp:
-        subprocess.run([cxx, "-std=c++17", "-O2", "-c", str(rt_src), "-o", str(rt_o)], check=True)
+        subprocess.run([cxx, "-std=c++17", "-O2", "-w", "-c", str(rt_src), "-o", str(rt_o)], check=True)
         stamp_f.write_text(stamp)
     objs = [str(rt_o)]
-    base = [cxx, "-std=c++17", "-O1", "-g", "-w", f"-I{EMU_DIR}", "-fsanitize=thread", "-c"]
+    inc = ([f"-I{CUDA_EMU_DIR}"] if t.lang == "cuda" else []) + [f"-I{EMU_DIR}", f"-I{t.path.resolve().parent}"]
+    base = [cxx, "-std=c++17", "-O1", "-g", "-w", *inc, "-fsanitize=thread", "-c"]
     _sh(base + [str(workdir / "harness.cpp"), "-o", str(workdir / "harness.o")], "harness compile")
     objs.append(str(workdir / "harness.o"))
     if t.launch is None:
@@ -234,6 +244,20 @@ def run(t: Target, dims: dict[str, int], workdir: Path, timeout: int = 600) -> T
     if r.returncode != 0:
         raise RuntimeError(f"harness failed (rc {r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
     return _parse(t, dims, workdir, trace_path)
+
+
+def _user_copy(t: Target, workdir: Path) -> Path | None:
+    """A GPU file that launches with `kernel<<<grid, block>>>(..)` is not C++: the harness includes a copy with
+    those statements rewritten into calls (same lines; `#line` keeps diagnostics on the original file, and the
+    harness adds the original directory to the include path for its relative #includes)."""
+    if t.launch is None:
+        return None
+    text = t.path.read_text()
+    if "<<<" not in S.strip_comments(text):
+        return None
+    dst = workdir / ("user_" + t.path.name + ".cpp")
+    dst.write_text(f'#line 1 "{t.path.resolve()}"\n' + S.rewrite_chevrons(text))
+    return dst
 
 
 def _sh(cmd: list[str], what: str):

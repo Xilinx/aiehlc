@@ -55,7 +55,7 @@ class Function:
 _CTYPES = {
     "int8_t": 1, "uint8_t": 1, "char": 1, "signed char": 1, "unsigned char": 1,
     "int16_t": 2, "uint16_t": 2, "short": 2, "half": 2, "_Float16": 2, "bfloat16": 2, "__bf16": 2,
-    "__half": 2, "__hip_bfloat16": 2, "hip_bfloat16": 2, "float16": 2,
+    "__half": 2, "__hip_bfloat16": 2, "hip_bfloat16": 2, "float16": 2, "__nv_bfloat16": 2, "nv_bfloat16": 2,
     "int32_t": 4, "uint32_t": 4, "int": 4, "unsigned": 4, "float": 4,
     "int64_t": 8, "uint64_t": 8, "long": 8, "double": 8, "size_t": 8,
 }
@@ -80,6 +80,7 @@ def ctype_dtype(ctype: str) -> str:
         "int16_t": "int16", "short": "int16", "int32_t": "int32", "int": "int32", "float": "fp32",
         # floating point: canonical names (recognize.py decodes them; numpy has no bfloat16)
         "__hip_bfloat16": "bf16", "hip_bfloat16": "bf16", "bfloat16": "bf16", "__bf16": "bf16",
+        "__nv_bfloat16": "bf16", "nv_bfloat16": "bf16",
         "__half": "fp16", "half": "fp16", "_Float16": "fp16", "float16": "fp16",
     }
     return table.get(t, t)
@@ -179,6 +180,33 @@ def find_launches(text: str) -> list[Launch]:
         out.append(Launch(m.group(1).strip(), cfg[0], cfg[1] if len(cfg) > 1 else "1", split_top(src[lp + 1:rp]),
                           src.count("\n", 0, m.start()) + 1, " ".join(src[m.start():rp + 2].split())))
     return out
+
+
+_CHEVRON = re.compile(r"([A-Za-z_][\w:]*(?:\s*<[^<>;]*>)?)\s*<<<")
+
+
+def rewrite_chevrons(text: str) -> str:
+    """Every `kernel<<<grid, block[, shmem[, stream]]>>>(args)` as `hipemu_launch(kernel, grid, block, args)`,
+    so a host compiler (the x86 trace) can compile a CUDA / HIP file that uses the triple-chevron launch.
+    Line numbers are kept (the rewritten text has the same newlines); comments are left alone."""
+    src = strip_comments(text)
+    out, last = [], 0
+    for m in _CHEVRON.finditer(src):
+        if m.start() < last:
+            continue
+        cfg_end = src.index(">>>", m.end())
+        cfg = split_top(src[m.end():cfg_end])
+        lp = src.index("(", cfg_end)
+        rp = _match(src, lp, "(", ")")
+        args = src[lp + 1:rp]
+        call = f"hipemu_launch({m.group(1).strip()}, {cfg[0]}, {cfg[1] if len(cfg) > 1 else '1'}"
+        call += (", " + args) if args.strip() else ""
+        call += ")"
+        span = text[m.start():rp + 1]
+        call += "\n" * (span.count("\n") - call.count("\n"))  # keep the line count
+        out.append(text[last:m.start()] + call)
+        last = rp + 1
+    return "".join(out) + text[last:]
 
 
 def parse_params(plist: str) -> list[Param]:
