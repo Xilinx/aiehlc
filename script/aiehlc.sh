@@ -1089,7 +1089,7 @@ dbg_echo "BAREMETAL_AIENGINE_LIB: ${BAREMETAL_AIENGINE_LIB}"
 
 # Full src/mlir/runtime set to link into the single-kernel (raw-XAie) host.
 # Previously only aie_runtime_common.c was linked; the tiling flow
-# (script/hostcompile.sh) links all four. Kept in ONE array so the baremetal
+# (script/hostcompile.sh) links the same set. Kept in ONE array so the baremetal
 # and linux link branches below cannot drift. The raw aout/host.cc references
 # no __Runtime_* symbols, so -Wl,--gc-sections (added on the links) dead-strips
 # the unused runtime, including __Runtime_routing_init's unconditional call to
@@ -1105,6 +1105,8 @@ RUNTIME_SRCS=(
     "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_common.c"
     "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_control_plan.c"
     "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_resource.c"
+    "${AIEHLC_DIR}/src/mlir/runtime/aie_ctrlpkt_encode.c"
+    "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_xaie_seq.c"
 )
 RT_ROUTING_STUB="$(pwd)/aout/rt_routing_stub.c"
 cat > "${RT_ROUTING_STUB}" <<'EOF'
