@@ -41,6 +41,7 @@ usage() {
     echo "  --fast-shim-bd faster host shim-BD programming: outputs programmed after the inputs, shim BD"
     echo "                templates built before the launch, VEK280 shim BDs written from a cached template"
     echo "  --kco-table   KERNELCONFIGOFFLOAD output dispatch as a table + loop (smaller .text on big meshes)"
+    echo "  --gen-only    stop after code generation (host.cc / kernel*.cc / routing*.cc under aout/)"
     return 1
 }
 
