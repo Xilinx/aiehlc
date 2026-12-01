@@ -272,8 +272,14 @@ def organization(tr: Trace, g: GemmSem) -> Organization:
             lds_row = (lens.most_common(1)[0][0], strides.most_common(1)[0][0])
     st = tr.stats
     threads = tr.block[0] * tr.block[1] * tr.block[2]
+    warp = st.get("warp", 64)  # lanes per wave (AMD 64) / warp (NVIDIA 32)
     fmf = [(key, st[key]) for key in ("mfma_32x32x8bf16", "mfma_32x32x8f16", "mfma_32x32x2f32") if st.get(key)]
-    if fmf:
+    # wmma: every lane of the emulation computes the whole tile, the instruction count is per warp
+    wmm = [(key, st[key]) for key in ("wmma_16x16x16s8", "wmma_16x16x16f16", "wmma_16x16x16bf16", "wmma_16x16x8tf32")
+           if st.get(key)]
+    if wmm:
+        compute, cnt, mt = wmm[0][0], wmm[0][1] // warp, 16
+    elif fmf:
         compute, cnt, mt = fmf[0][0], fmf[0][1] // 64, 32
     elif st.get("mfma_32x32x8i8"):
         compute, cnt, mt = "mfma_32x32x8i8", st["mfma_32x32x8i8"] // 64, 32
@@ -281,10 +287,12 @@ def organization(tr: Trace, g: GemmSem) -> Organization:
         compute, cnt, mt = "mfma_16x16x16i8", st["mfma_16x16x16i8"] // 64, 16
     elif st.get("sdot4"):
         compute, cnt, mt = "sdot4", st["sdot4"], 0
+    elif st.get("dp4a"):
+        compute, cnt, mt = "dp4a", st["dp4a"], 0
     else:
         compute, cnt, mt = "scalar", dm * dn * dk, 0
     regblock = (wtile[0] // mt, wtile[1] // mt) if (mt and wtile) else None
-    return Organization(tr.grid, threads, max(1, threads // 64), btile, wtile, bmap, k_chunk,
+    return Organization(tr.grid, threads, max(1, threads // warp), btile, wtile, bmap, k_chunk,
                         (st.get("barriers", 0) / max(1, len(blocks))) / nchunks, staged, double,
                         st.get("lds_span", 0), lds_row, compute, cnt, regblock,
                         btile[0] * btile[1] // max(1, threads), notes)

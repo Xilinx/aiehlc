@@ -25,6 +25,8 @@ HEADER_EXTS = {
     ".cc",
     ".cpp",
     ".cxx",
+    ".cu",
+    ".cuh",
     ".h",
     ".hh",
     ".hpp",
