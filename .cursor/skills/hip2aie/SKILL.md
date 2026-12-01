@@ -55,3 +55,6 @@ Traps behind the design:
   arguments (`trace._bind_template`), else the harness declares buffers of type `T`.
 - `--level vector` is int8 only (refused for floats); `--mesh 1x1` is refused at every level (one core: the
   kernel analysis fits no mesh axis, so no GEMM tiling / output gather is derived; see skill gemmplanmesh).
+- The runtime, trace, recognizer, mapping and emitter are shared with **cuda2aie** (`kind` "cuda", skill
+  cuda2aie): a change here must keep both test suites green (`frontend/hip2aie/test`, `frontend/cuda2aie/test`).
+  The wave width is `g_warp` in `hipemu_rt.cpp` (64; CUDA's headers set 32); MFMA rendezvous stay 64-lane.
