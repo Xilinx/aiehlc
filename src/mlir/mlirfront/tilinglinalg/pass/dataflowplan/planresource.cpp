@@ -461,16 +461,27 @@ bool planCoreMemory(DataflowPlan &p, PlanResources &r, std::string &why) {
     const PlanTarget &T = planTarget();
     if (p.copyPlan() || p.streams.size() < 2 || p.streams[0].chunks < 2) // the GEMM's K accumulator only
         return true;
-    int64_t used = 0, replaced = 0;
+    int64_t used = 0, replaced = 0, outBuf = 0;
     try {
         for (const CoreMemSlot &m : ResourceMgr::instance()->coreMemAllocator().getAllocations()) {
             used += m.size;
             if (p.replaces(m.ownerId))
                 replaced += m.size;
+            else if (m.symbolName.rfind("buf_out", 0) == 0)
+                outBuf = std::max<int64_t>(outBuf, m.size);
         }
     } catch (...) {
     }
     r.accBytes = (int64_t)p.streams[0].chunkRows * p.streams[1].chunkRows * 4;
+    // A 4-byte output (fp32 C): one output buffer holds the whole A rows x B rows tile in 4-byte elements, so
+    // the kernel keeps the partial sums in it across the K chunks (it holds the store block for the tile) --
+    // no separate accumulator. (int8 / 16-bit outputs are smaller than the accumulator: unchanged.)
+    if (outBuf >= r.accBytes) {
+        llvm::outs() << "[DataflowPlan] core memory: the K accumulator (" << r.accBytes
+                     << " B) is the output block (a 4-byte output buffer of " << outBuf << " B)\n";
+        r.accBytes = 0;
+        return true;
+    }
     r.dmFree = T.coreDmBytes - used - T.coreMinStack - T.coreStaticReserve;
     std::ostringstream os;
     os << "[DataflowPlan] core memory: windows " << used << " B (" << replaced

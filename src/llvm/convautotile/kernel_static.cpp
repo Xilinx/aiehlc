@@ -107,9 +107,9 @@ bool isScalarType(const std::string &s) {
 // Bytes of a pointee / element type; 0 = unknown (a struct, a window type, a vector).
 int typeBytes(const std::string &s) {
     static const std::map<std::string, int> b = {
-        {"int8_t", 1},   {"uint8_t", 1}, {"char", 1},   {"signed", 4},  {"unsigned", 4}, {"bool", 1},  {"int16_t", 2},
-        {"uint16_t", 2}, {"short", 2},   {"int", 4},    {"int32_t", 4}, {"uint32_t", 4}, {"float", 4}, {"int64_t", 8},
-        {"uint64_t", 8}, {"long", 8},    {"double", 8}, {"size_t", 8},  {"bfloat16", 2}};
+        {"int8_t", 1},   {"uint8_t", 1}, {"char", 1},   {"signed", 4},  {"unsigned", 4}, {"bool", 1},   {"int16_t", 2},
+        {"uint16_t", 2}, {"short", 2},   {"int", 4},    {"int32_t", 4}, {"uint32_t", 4}, {"float", 4},  {"int64_t", 8},
+        {"uint64_t", 8}, {"long", 8},    {"double", 8}, {"size_t", 8},  {"bfloat16", 2}, {"float16", 2}};
     auto it = b.find(s);
     return it == b.end() ? 0 : it->second;
 }
