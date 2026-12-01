@@ -4,7 +4,7 @@
  *
  * matmul_uk -- the VEK280 int8 GEMM as an aiednn kernel (include/aie_user_kernel.h).
  *
- * The AIE side is vek280_mlir_aie/aiehlc_cmp/simplematmul_vek280.cc's `matmul`
+ * The AIE side is a VEK280 int8 GEMM `matmul`
  * (aie::mmul<8,8,8> core, 64x64 tiles, 4x4 cores, MMIO load/launch -- no
  * Gen5-only control-plane pragmas), unchanged. This file adds:
  *

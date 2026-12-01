@@ -454,8 +454,7 @@ static void engine_init(Engine *e) {
     for (int r = 0; r < EF_MESH_ROWS; r++)
         for (int c = 0; c < EF_MESH_COLS; c++)
             e->tiles[r * 4 + c] = XAie_TileLoc((uint8_t)(EF_FIRST_COL + c), (uint8_t)(EF_FIRST_ROW + r));
-    if (0)
-#endif
+#else
     {
         __Runtime_ctrl_high_throughput_enable(1);
         __Runtime_ctrl_pmap_enable(0);
@@ -477,6 +476,7 @@ static void engine_init(Engine *e) {
                    e->kpkt[kv] ? "" : "  -- FAIL: does not encode (program memory overflow?)");
         }
     }
+#endif
 
     e->blob = (int8_t *)__Runtime_Alloc(ENG_BLOB_BYTES);
     memcpy(e->blob, eng_blob_src, ENG_BLOB_BYTES);
@@ -1188,6 +1188,6 @@ int main() {
     }
     const int ok = !fails;
     printf("ENG %s\n", ok ? "PASS" : "FAIL");
-    printf("%s resnet engine\n", ok ? "PASS:" : "FAIL:"); /* run_vek280.py's end markers */
+    printf("%s resnet engine\n", ok ? "PASS:" : "FAIL:"); /* the board runner's end markers */
     return ok ? 0 : 1;
 }

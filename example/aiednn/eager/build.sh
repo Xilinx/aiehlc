@@ -6,7 +6,7 @@
 #   example/aiednn/eager/build.sh pool_eager.cc        -> worklocal/eager/pool_eager/aout/main.elf
 # aiehlc resolves a spliced .cc include against the entry's own directory (lint L020), so the app and the template
 # sources of src/aietensorop/eager/ are staged together under worklocal/ (never copied into this directory).
-# Run the ELF on the board with vek280_mlir_aie/run_vek280.py (stage it under /proj first: the board host sees /proj).
+# Run the ELF on a VEK280 as in tutorial/tutorial.md (tutorial/hw/vek280.pdi).
 set -euo pipefail
 app=${1:?usage: build.sh <app>_eager.cc}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

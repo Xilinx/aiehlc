@@ -11,12 +11,12 @@
  * result against the ref: implementation through the same API.
  *
  *   PYTHONPATH=src python -m aiegraph dnn-build example/aiednn/matmul_app.cc \
- *       --target vek280 --run --board galerina13 --vitis-settings <.../Vitis/settings64.sh>
+ *       --target vek280 --run --board <host> --vitis-settings <.../Vitis/settings64.sh>
  *   PYTHONPATH=src python -m aiegraph dnn-build example/aiednn/matmul_app.cc --target x86 --run
  *
  * doc/design/aiednn.md.
  *
- * Prints "PASS: ..." / "FAIL: ..." (what run_vek280.py waits for).
+ * Prints "PASS: ..." / "FAIL: ..." (what the board runner waits for).
  ******************************************************************************/
 #include "aiednn.h"
 

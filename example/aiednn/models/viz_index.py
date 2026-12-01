@@ -9,7 +9,7 @@ run (MODEL line of the run.log the page was built against) and its megakernel us
 VEK385 table lists the graph-path (torch.compile / PT2E -> partition graph API) board runs
 from worklocal/aiednn/torch_compile_board, which have no per-op page. A VEK280 eager-mode table lists the
 model board runs on the premade eager template library: eager_board/model_*.log next to the pages (each
-run_vek280.py console log, parsed for MODEL / PROF / aiednn_stats lines).
+board console log, parsed for MODEL / PROF / aiednn_stats lines).
 
     python3 example/aiednn/models/viz_index.py          # writes worklocal/aiednn/models/index.html
     AIEDNN_VIZ_DIR=<dir> ...                            # reads and writes <dir> instead

@@ -35,7 +35,7 @@ EXTRA_DEFS  -D flags for the host/runtime compile. For eng:
 KDEFS       space-separated macros #define'd at the top of kernel.cc
 PROFILING=1 build the runtime with AIEHLC_PROFILING (PMU phase counters)
 AIE_VERSION 5 (default: VEK385, AIE2PS, A78) or 2 (VEK280, AIE-ML, A72: fabric280/, eng's
-            aieml_v2.bcf, persistent mode only, shim BDs over MMIO; run with run_vek280.py)
+            aieml_v2.bcf, persistent mode only, shim BDs over MMIO; run as in tutorial/tutorial.md)
 
 Examples:
   bash src/aietensorop/resnetengine/build.sh eng /tmp/claude/re_eng                  # persistent
@@ -61,7 +61,10 @@ fi
 AIEV="${AIE_VERSION:-5}"
 FAB="$HERE/fabric"; [ "$AIEV" = 2 ] && FAB="$HERE/fabric280"
 cp "$FAB/routing.cc" "$FAB/aieml.prx" "$W"/
-[ "$AIEV" = 2 ] && [ -f "$SRC/aieml_v2.bcf" ] && cp "$SRC/aieml_v2.bcf" "$W/aieml.bcf"
+if [ "$AIEV" = 2 ]; then
+    [ -f "$SRC/aieml_v2.bcf" ] || { echo "build.sh: AIE_VERSION=2 needs $SRC/aieml_v2.bcf (not found)"; exit 1; }
+    cp "$SRC/aieml_v2.bcf" "$W/aieml.bcf"
+fi
 [ "$AIEV" = 2 ] && sed -i "1i #define ENG_VEK280 1" "$W/engine_fabric.h"
 # Experiment knobs: KDEFS="A B" prepends #define A / #define B to kernel.cc.
 for d in ${KDEFS:-}; do sed -i "1i #define $d" "$W/kernel.cc"; done

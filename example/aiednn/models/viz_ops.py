@@ -14,7 +14,7 @@ Nothing is hand-copied into this script, so the page follows the tree:
     AIEK_SPEC boards), and every ref: (host CPU) implementation name in src/aiednn;
   * eager mode: the fixed-vs-eager parity scoreboard worklocal/eager_parity.md (written by
     src/aiegraph/test/test_eager_parity.py) and the template board runs, eager_board/tpl_*.log next to the
-    page (each run_vek280.py console log, parsed for its "[instance] check:" lines and RESULT).
+    page (each board console log, parsed for its "[instance] check:" lines and RESULT).
 
     PYTHONPATH=src python3 example/aiednn/models/viz_ops.py    # writes worklocal/aiednn/models/ops.html
     AIEDNN_VIZ_DIR=<dir> ...                                    # writes <dir>/ops.html instead

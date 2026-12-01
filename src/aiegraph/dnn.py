@@ -24,8 +24,8 @@ kernel library and builds the app around it:
    source(s) FIRST (aiehlc wants the kernel above anything that reaches its
    launch), then the runtime, the list, the app;
 5. ``target="vek280"``: ``aiehlc.sh --aie-version 2 --warm-launch`` in the output dir (it
-   writes ``aout/`` relative to the cwd) -> ``aout/main.elf``; ``run()`` stages
-   it and drives ``vek280_mlir_aie/run_vek280.py``.
+   writes ``aout/`` relative to the cwd) -> ``aout/main.elf``; ``run()`` runs it on a
+   VEK385 with ``script/test/appvek385.py`` (VEK280: see ``run_app``).
    ``target="x86"``: the same app + runtime with each kernel's x86
    ``AIEK_REFERENCE`` as its entry, built with the host g++ and run -- the
    dispatch and the app logic, checked without Vitis or a board.
@@ -107,14 +107,13 @@ ENTRY_KIND = {"pool_blk_s8s32": "aiednn_pooling", "lut_blk_s8": "aiednn_eltwise"
 #: eager template instances (eager_<template>__<args>) whose primitive kind is not their spec's op family
 EAGER_KIND = {"pool": "aiednn_pooling", "rope": "aiednn_rope"}
 _DT = {"int8": "aiednn_s8", "uint8": "aiednn_u8", "int32": "aiednn_s32", "float32": "aiednn_f32"}
-TARGETS = {"vek280": {"aie_version": "2", "runner": "vek280_mlir_aie/run_vek280.py",
+TARGETS = {"vek280": {"aie_version": "2",
                       # one resident kernel: loaded + launched once, later launches only re-arm the
                       # shim BDs (--persistent; the GEMM ELF is a megakernel whose mode rides in a
                       # descriptor); --warm-launch covers any non-persistent relaunch
                       "aiehlc_args": ("--warm-launch", "--fast-shim-bd", "--kco-table", "--persistent"),
                       # the runtime's im2col / epilogue / packing loops run on the A72 in host.cc
-                      "host_opt": "-O3",
-                      "stage": "/proj/xsjsswstaff/{user}/vek280_mlir_aie"},
+                      "host_opt": "-O3"},
            # VEK385 / AIE2PS: an A78 host; script/test/appvek385.py copies the ELF itself (no stage dir)
            # and reads USERNAME / VEK385IP (+ VEK385_REV, VEK385_CONSOLE) from the environment.
            # --warm-launch matters more here: an ELF load is MMIO at ~372 ns / write (a megakernel switch
@@ -861,7 +860,7 @@ def _plan_library(rep: DnnBuild, picked: list, lib=()) -> None:
     rep.mk_need = library_need({e.contract.spec.entry: e.contract.spec.modes for e in picked}, sets)
     rep.modes = sets[0][1]
     rep.segments = [dict(name=n, modes=sorted(ms), cost=list(megakernel_cost(ms))) for n, ms in sets]
-    print(f"[aiegraph] dnn_build: library megakernels " +
+    print("[aiegraph] dnn_build: library megakernels " +
           "; ".join(f"mk{k} {n}: {' '.join(ms)} ({megakernel_cost(ms)[0]} B PM)"
                     for k, (n, ms) in enumerate(sets)))
 
@@ -935,8 +934,10 @@ def _plan_megakernels(rep: DnnBuild, app: Path, keep: list, udir: Path) -> None:
 
 
 def run_app(rep: DnnBuild, board: str = None, timeout: int = 120) -> DnnBuild:
-    """Run a built app: x86 locally, vek280 on *board* via ``run_vek280.py``."""
-    repo = _env.repo_root()
+    """Run a built app: x86 locally, vek385 on *board* via ``script/test/appvek385.py``.
+    The repo has no automated VEK280 runner: program ``tutorial/hw/vek280.pdi`` and download the ELF
+    as in ``tutorial/tutorial.md``, or set AIEDNN_VEK280_RUNNER (a script taking
+    ``--host <host> --timeout <s> <elf>``) and AIEDNN_VEK280_STAGE (a directory the board host sees)."""
     rep.run_log = rep.out / "run.log"
     if rep.target == "x86":
         res = subprocess.run([str(rep.elf)], capture_output=True, text=True, timeout=timeout)
@@ -944,7 +945,7 @@ def run_app(rep: DnnBuild, board: str = None, timeout: int = 120) -> DnnBuild:
         rep.run_ok = res.returncode == 0 and "PASS:" in text
     else:
         if not board:
-            raise AiegraphError("dnn_build", "run on vek280 needs board=", hint="board='galerina13'")
+            raise AiegraphError("dnn_build", "run on vek280 needs board=", hint="board='<board host>'")
         if rep.elf is None:   # the build archived a library: the entry has no main() aiehlc recognizes
             raise AiegraphError("dnn_build", f"no ELF to run ({rep.app.name} built as a library)",
                                 hint="aiehlc recognizes `int main()` -- `int main(void)` makes the app a library")
@@ -956,13 +957,18 @@ def run_app(rep: DnnBuild, board: str = None, timeout: int = 120) -> DnnBuild:
             keep = ("aiednn", "PASS", "FAIL", "MISMATCH", "ERROR", "Exception", "BENCH")
             rep.run_lines = [l for l in text.splitlines() if any(k in l for k in keep)]
             return rep
+        runner, stage = os.environ.get("AIEDNN_VEK280_RUNNER"), os.environ.get("AIEDNN_VEK280_STAGE")
+        if not runner or not stage:
+            raise AiegraphError("dnn_build", f"no VEK280 runner: {rep.elf} is built, run it by hand",
+                                hint="tutorial/tutorial.md (tutorial/hw/vek280.pdi), or set AIEDNN_VEK280_RUNNER "
+                                     "and AIEDNN_VEK280_STAGE")
         host = board if "@" in board else f"{user}@{board}"
-        stage = Path(TARGETS[rep.target]["stage"].format(user=user))
+        stage = Path(stage)
         stage.mkdir(parents=True, exist_ok=True)
         staged = stage / f"aiednn_{rep.app.stem}_{host.split('@')[-1]}.elf"   # per board: two boards run at once
         shutil.copy2(rep.elf, staged)
         print(f"[aiegraph] dnn_build: running {staged.name} on {host} (power cycle + JTAG, ~1-2 min)")
-        res = subprocess.run(["python3", "-u", str(repo / TARGETS[rep.target]["runner"]), "--host", host,
+        res = subprocess.run(["python3", "-u", runner, "--host", host,
                               "--timeout", str(timeout), str(staged)],
                              capture_output=True, text=True, errors="replace")
         text = (res.stdout + res.stderr).replace("\r", "")

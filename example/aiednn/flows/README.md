@@ -74,8 +74,7 @@ ResNet-18 (ImageNet weights, the Samoyed photo, class 258), workstation emulatio
 ## Run all five (workstation emulation)
 
 The AIE kernels' C references stand in for the array, so `aie:` in an implementation name means the
-AIE path ran in emulation. From the repo root, with a Python that has torch, onnx and onnxruntime >= 1.23
-(e.g. `/scratch/staff/$USER/aiednn_venv/bin/python`):
+AIE path ran in emulation. From the repo root, with a Python that has torch, onnx and onnxruntime >= 1.23:
 
 ```bash
 bash example/aiednn/flows/run_all.sh
@@ -94,7 +93,9 @@ PASS: flow 5 export session [tiny] (int8) -> x86 host-owned main
 ## On a board
 
 Each flow's README has the board command. Flows 1, 4 and 5 build a board ELF with
-`python -m aiegraph dnn-build` / `ag.dnn_build` (`--target vek280|vek385 --board <host>`). Flows 2 and 3 run
+`python -m aiegraph dnn-build` / `ag.dnn_build` (`--target vek280|vek385`). `--board <host>` runs the ELF on a
+VEK385 through `script/test/appvek385.py`; a VEK280 ELF is run as in `tutorial/tutorial.md`
+(`tutorial/hw/vek280.pdi`), or by an external runner named by `AIEDNN_VEK280_RUNNER` + `AIEDNN_VEK280_STAGE`. Flows 2 and 3 run
 their partitions in-process on the workstation. Their board form is
 [`../models/torch_compile_board.py`](../models/torch_compile_board.py): the same graph-API partitions, emitted
 as a C app and checked on the board against the workstation run (`aiegraph.dnn_graph_app`).
@@ -109,5 +110,3 @@ as a C app and checked on the board against the workstation run (`aiegraph.dnn_g
 | [`../prebuilt/`](../prebuilt/) | an app against the prebuilt static library (`python -m aiegraph dnn-lib`, `link.mk`) |
 | [`../models/`](../models/) | `run_models.py`: the zoo (ResNet, MobileNet, ViT, BERT, GPT-2, TinyLlama, YOLOv8n, …) through flow 4 |
 | [`../resnet18/`](../resnet18/) | TVM's int8 ResNet-18 as aiednn primitives, bit-identical to TVM |
-| [`../llmchat/`](../llmchat/) | GPT-2 small answering prompts on a VEK280 from a web page |
-| [`../model_api/`](../model_api/) | same session flow as [`5_export_session/`](5_export_session/) (standalone gen + host) |
