@@ -15,7 +15,6 @@ onnx's ReferenceEvaluator.
 from __future__ import annotations
 
 from collections import Counter
-from pathlib import Path
 
 import numpy as np
 

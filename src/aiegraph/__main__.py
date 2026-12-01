@@ -133,7 +133,7 @@ def main(argv=None) -> int:
     p.add_argument("--vitis-settings", default=None, help=".../Vitis/settings64.sh")
     p.add_argument("--headers", action="append", default=[], help="dir of generated headers the app includes")
     p.add_argument("--run", action="store_true")
-    p.add_argument("--board", default=None, help="e.g. galerina13 (vek280), portobello13 (vek385)")
+    p.add_argument("--board", default=None, help="board host name (vek280 / vek385)")
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--modes", default="auto", choices=["auto", "all", "library"],
                    help="megakernel modes: the app's (auto), every mode, or the library's fixed ELF set")

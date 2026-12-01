@@ -7,10 +7,10 @@ BERT-base encoder (12 x 768, 12 heads, FFN 3072) on [1, S, 768] embeddings + a p
 ```bash
 python example/aiednn/eager/models/run.py --model bert_base                # x86 emulation, 4x4
 python example/aiednn/eager/models/run.py --model bert_base --show         # + plan and instance code
-python example/aiednn/eager/models/run.py --model bert_base --mesh 8x4 --target vek280 --board galerina13 \
+python example/aiednn/eager/models/run.py --model bert_base --mesh 8x4 --target vek280 --board <host> \
     --vitis-settings <.../Vitis/settings64.sh>
 # the same through the model runner (builds worklocal/aiednn/models/bert_base_int8_mlir_8x4[_warm]_eager):
-python example/aiednn/models/run_models.py --models bert_base --modes int8 --app vek280 --board galerina13 \
+python example/aiednn/models/run_models.py --models bert_base --modes int8 --app vek280 --board <host> \
     --eager --eager-mesh 8x4 --mlir [--tag warm]
 ```
 

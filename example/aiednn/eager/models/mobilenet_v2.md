@@ -7,10 +7,10 @@ torchvision MobileNetV2 (ImageNet weights, `weights="DEFAULT"`), an image classi
 ```bash
 python example/aiednn/eager/models/run.py --model mobilenet_v2                # x86 emulation, 4x4
 python example/aiednn/eager/models/run.py --model mobilenet_v2 --show         # + plan and instance code
-python example/aiednn/eager/models/run.py --model mobilenet_v2 --mesh 8x4 --target vek280 --board galerina13 \
+python example/aiednn/eager/models/run.py --model mobilenet_v2 --mesh 8x4 --target vek280 --board <host> \
     --vitis-settings <.../Vitis/settings64.sh>
 # the same through the model runner (builds worklocal/aiednn/models/mobilenet_v2_int8_mlir_8x4[_warm]_eager):
-python example/aiednn/models/run_models.py --models mobilenet_v2 --modes int8 --app vek280 --board galerina13 \
+python example/aiednn/models/run_models.py --models mobilenet_v2 --modes int8 --app vek280 --board <host> \
     --eager --eager-mesh 8x4 --mlir [--tag warm]
 ```
 

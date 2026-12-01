@@ -19,7 +19,7 @@
  *   python3 example/aiednn/resnet18/gen_resnet18.py      # -> worklocal/aiednn/resnet18_data
  *   PYTHONPATH=src python -m aiegraph dnn-build example/aiednn/resnet18/resnet18_app.cc \
  *       --headers worklocal/aiednn/resnet18_data --target x86 --run
- *   ... --target vek280 --run --board galerina13 --vitis-settings <.../settings64.sh>
+ *   ... --target vek280 --run --board <host> --vitis-settings <.../settings64.sh>
  *
  * doc/design/aiednn.md.
  ******************************************************************************/

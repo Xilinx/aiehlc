@@ -1008,7 +1008,6 @@ def test_requant_binary_post_op_equals_the_unfused_chain(lib, kind, filt, ddt, p
     """aiednn_post_op_requant_binary (PT2E's conv -> quantize -> dequantize -> add -> [relu] -> quantize as one
     primitive): byte-identical to the GEMM with its int8 intermediate as dst followed by
     aiednn_binary_create_attr -- on the AIE path and on ref:"""
-    from aiegraph.dnn_ctypes import Attr
     q_sc, q_zp, r_sc, r_zp, d_sc, d_zp = 0.047, -3, 0.031, 4, 0.052, (2 if ddt == "s8" else 120 if ddt == "u8" else 0)
     if kind == "conv":
         x, w = i8((1, 16, 10, 10)), i8((24, 16, 3, 3))

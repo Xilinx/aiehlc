@@ -7,7 +7,7 @@
  * dnn_build. Placeholders @@NAME@@ / @@CNAME@@ / @@CNAME_UP@@ / @@TOL@@ are filled in.
  *
  *   python example/aiednn/flows/5_export_session/run.py
- *   ... --target vek280 --board galerina13 --vitis-settings <.../settings64.sh>
+ *   ... --target vek280 --board <host> --vitis-settings <.../settings64.sh>
  *
  * dnn_build picks kernels from create calls inside the included model .cc:
  * aiednn_convolution_forward_create( aiednn_matmul_forward_create(

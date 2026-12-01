@@ -12,7 +12,7 @@
  * compare_ops_logs). Deterministic inputs (LCG), no data files.
  *
  *   PYTHONPATH=src python -m aiegraph dnn-build example/aiednn/ops_app.cc --target x86 --run
- *   ... --target vek280 --run --board galerina13 --vitis-settings <.../settings64.sh>
+ *   ... --target vek280 --run --board <host> --vitis-settings <.../settings64.sh>
  *
  * doc/design/aiednn.md section 8.
  ******************************************************************************/

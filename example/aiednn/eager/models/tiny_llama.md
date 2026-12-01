@@ -7,10 +7,10 @@ LLaMA-style decoder (TinyLlama's shape, scaled down): RMSNorm, RoPE, GQA (8 quer
 ```bash
 python example/aiednn/eager/models/run.py --model tiny_llama                # x86 emulation, 4x4
 python example/aiednn/eager/models/run.py --model tiny_llama --show         # + plan and instance code
-python example/aiednn/eager/models/run.py --model tiny_llama --mesh 8x4 --target vek280 --board galerina13 \
+python example/aiednn/eager/models/run.py --model tiny_llama --mesh 8x4 --target vek280 --board <host> \
     --vitis-settings <.../Vitis/settings64.sh>
 # the same through the model runner (builds worklocal/aiednn/models/tiny_llama_int8_mlir_8x4[_warm]_eager):
-python example/aiednn/models/run_models.py --models tiny_llama --modes int8 --app vek280 --board galerina13 \
+python example/aiednn/models/run_models.py --models tiny_llama --modes int8 --app vek280 --board <host> \
     --eager --eager-mesh 8x4 --mlir [--tag warm]
 ```
 

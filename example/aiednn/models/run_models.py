@@ -11,7 +11,7 @@
     PYTHONPATH=src python3 example/aiednn/models/run_models.py --models mobilenet_v2 --modes int8 --html
     PYTHONPATH=src python3 example/aiednn/models/run_models.py --mlir ...        # through the aiednn MLIR pipeline
     PYTHONPATH=src python3 example/aiednn/models/run_models.py --models mobilenet_v2 --app vek280 \\
-        --board galerina13 --vitis-settings <.../Vitis/settings64.sh> [--run-only]
+        --board <host> --vitis-settings <.../Vitis/settings64.sh> [--run-only]
 
 x86 (default): ``dnn_torch.model_test`` through the ctypes runtime -- f32 vs the float
 model, int8 vs the same model with the same fake quantization, every integer GEMM

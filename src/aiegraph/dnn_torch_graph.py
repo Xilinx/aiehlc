@@ -334,7 +334,7 @@ class FxGraph:
         return "eltwise", {"alg": "eltwise_" + alg, "alpha": float(a), "beta": float(b)}
 
     def _map_module(self, node, m):
-        from .dnn_ctypes import conv_params, pool_params
+        from .dnn_ctypes import conv_params
         cls, x = type(m).__name__, node.args[0]
         rank = len(node.meta["tensor_meta"].shape)
         if cls in _IDENTITY_MOD:

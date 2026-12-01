@@ -312,11 +312,11 @@ def page(model, builds, zoo_src):
     w("```bash")
     w(f"python example/aiednn/eager/models/run.py --model {model}                # x86 emulation, 4x4")
     w(f"python example/aiednn/eager/models/run.py --model {model} --show         # + plan and instance code")
-    w(f"python example/aiednn/eager/models/run.py --model {model} --mesh 8x4 --target vek280 --board galerina13 \\")
+    w(f"python example/aiednn/eager/models/run.py --model {model} --mesh 8x4 --target vek280 --board <host> \\")
     w("    --vitis-settings <.../Vitis/settings64.sh>")
     w("# the same through the model runner (builds worklocal/aiednn/models/"
       f"{model}_int8_mlir_8x4[_warm]_eager):")
-    w(f"python example/aiednn/models/run_models.py --models {model} --modes int8 --app vek280 --board galerina13 \\")
+    w(f"python example/aiednn/models/run_models.py --models {model} --modes int8 --app vek280 --board <host> \\")
     w("    --eager --eager-mesh 8x4 --mlir [--tag warm]")
     w("```\n")
     w("`--tag warm` only names the build directory; the warm launch is in the current code.\n")

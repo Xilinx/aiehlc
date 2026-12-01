@@ -11,6 +11,7 @@ Needs gcc/g++ for the x86 build; no TVM, onnx, Vitis or board.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
@@ -114,8 +115,8 @@ def test_runtime_has_no_narrowing_in_braces():
     assert res.returncode == 0, res.stderr[-2000:]
 
 
-_A72_GXX = Path("/proj/custbuilds/SWIP/2026.2_1027_1626/installs/lin64/2026.2/Vitis/gnu/aarch64/lin/aarch64-none/bin/"
-                "aarch64-none-elf-g++")
+_A72_GXX = Path(shutil.which("aarch64-none-elf-g++") or
+                Path(os.environ.get("XILINX_VITIS", "/nonexistent")) / "gnu/aarch64/lin/aarch64-none/bin/aarch64-none-elf-g++")
 
 
 @pytest.mark.skipif(not _A72_GXX.is_file(), reason="needs the Vitis aarch64-none-elf-g++")
@@ -434,7 +435,7 @@ def test_usage_is_counted_per_op(tmp_path):
 def test_library_megakernels_fit_and_cover_every_entry():
     """modes="library": the fixed ELF set fits the core program, every entry with optional modes runs
     on at least one ELF, and the impl list routes those entries through aiednn_megakernel_need"""
-    from aiegraph.dnn import (LIBRARY_MEGAKERNELS, MK_PM_LIMIT, MK_STACK_LIMIT, _pick_kernels,
+    from aiegraph.dnn import (LIBRARY_MEGAKERNELS, MK_STACK_LIMIT, _pick_kernels,
                               library_need, megakernel_cost)
     from aiegraph.dnn import CORE_PM_BYTES
     for name, ms in LIBRARY_MEGAKERNELS:  # the fixed set is checked against kernel.map at build: the hard limit

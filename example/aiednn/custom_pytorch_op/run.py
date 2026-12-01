@@ -27,8 +27,8 @@ Usage:
 
     # board run (VEK280)
     PYTHONPATH=src python example/aiednn/custom_pytorch_op/run.py \\
-        --target vek280 --board galerina13 \\
-        --vitis-settings /proj/xbuilds/.../Vitis/settings64.sh
+        --target vek280 --board <host> \\
+        --vitis-settings <.../Vitis/settings64.sh>
 
     # single case
     PYTHONPATH=src python example/aiednn/custom_pytorch_op/run.py --case a
@@ -37,7 +37,7 @@ import argparse
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[4]
+REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "src"))
 
 import torch                                    # noqa: E402
@@ -150,7 +150,7 @@ def case_b(x, target, board, vitis_settings) -> int:
     ep = dnn_export.export_inlined(model, [x],
                                    bodies={"custom_op_demo_b::softclip_b":
                                            lambda t: torch.tanh(t) * 2.0})
-    print(f"\n--- Case B: CPU-only op, body passed to export_inlined() ---")
+    print("\n--- Case B: CPU-only op, body passed to export_inlined() ---")
     return _run_case("case_b_explicit_body", ep, x,
                      OUT / "case_b", target, board, vitis_settings)
 
@@ -173,7 +173,7 @@ def case_c(x, target, board, vitis_settings) -> int:
 
     # plain export -- the CPU-only op stays opaque (no CompositeImplicitAutograd)
     ep = torch.export.export(model, (x,))
-    print(f"\n--- Case C: opaque op, C function on the A72 (softclip_c.c) ---")
+    print("\n--- Case C: opaque op, C function on the A72 (softclip_c.c) ---")
     c_src = Path(__file__).parent / "softclip_c.c"
     return _run_case("case_c_opaque_c", ep, x,
                      OUT / "case_c", target, board, vitis_settings,

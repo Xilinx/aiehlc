@@ -7,10 +7,10 @@ GPT-2 small (12 x 768, 12 heads), pre-norm, causal attention, the prefill pass o
 ```bash
 python example/aiednn/eager/models/run.py --model gpt2_small                # x86 emulation, 4x4
 python example/aiednn/eager/models/run.py --model gpt2_small --show         # + plan and instance code
-python example/aiednn/eager/models/run.py --model gpt2_small --mesh 8x4 --target vek280 --board galerina13 \
+python example/aiednn/eager/models/run.py --model gpt2_small --mesh 8x4 --target vek280 --board <host> \
     --vitis-settings <.../Vitis/settings64.sh>
 # the same through the model runner (builds worklocal/aiednn/models/gpt2_small_int8_mlir_8x4[_warm]_eager):
-python example/aiednn/models/run_models.py --models gpt2_small --modes int8 --app vek280 --board galerina13 \
+python example/aiednn/models/run_models.py --models gpt2_small --modes int8 --app vek280 --board <host> \
     --eager --eager-mesh 8x4 --mlir [--tag warm]
 ```
 

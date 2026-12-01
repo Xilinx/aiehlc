@@ -8,7 +8,7 @@ loaded right before its layer runs (README.md here explains the layers of code).
 
     python example/aiednn/eager/models/run.py --model gpt2_small                      # workstation emulation
     python example/aiednn/eager/models/run.py --model gpt2_small --show               # + the plan and instance code
-    python example/aiednn/eager/models/run.py --model gpt2_small --mesh 8x4 --target vek280 --board galerina13 \\
+    python example/aiednn/eager/models/run.py --model gpt2_small --mesh 8x4 --target vek280 --board <host> \\
         --vitis-settings <.../Vitis/settings64.sh>                                    # build the ELF, run it on the board
 
 Models: the benchmark set of example/aiednn/models/zoo.py -- gpt2_small, tiny_llama, bert_base, resnet18, resnet50,

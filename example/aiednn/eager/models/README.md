@@ -65,9 +65,9 @@ The API is the same in both ways and in fixed-megakernel mode. `include/aiednn_g
 ```bash
 python example/aiednn/eager/models/run.py --model gpt2_small --show      # workstation emulation + the plan and code
 python example/aiednn/eager/models/run.py --model gpt2_small --mesh 8x4 --target vek280 \
-    --board galerina13 --vitis-settings <.../Vitis/settings64.sh>          # build the ELF and run it on the board
+    --board <host> --vitis-settings <.../Vitis/settings64.sh>          # build the ELF and run it on the board
 # the benchmark driver, same steps:
-python example/aiednn/models/run_models.py --models gpt2_small --modes int8 --app vek280 --board galerina13 \
+python example/aiednn/models/run_models.py --models gpt2_small --modes int8 --app vek280 --board <host> \
     --eager --eager-mesh 8x4 --mlir
 ```
 

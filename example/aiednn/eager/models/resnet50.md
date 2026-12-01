@@ -7,10 +7,10 @@ torchvision ResNet-50 (ImageNet weights, `weights="DEFAULT"`), an image classifi
 ```bash
 python example/aiednn/eager/models/run.py --model resnet50                # x86 emulation, 4x4
 python example/aiednn/eager/models/run.py --model resnet50 --show         # + plan and instance code
-python example/aiednn/eager/models/run.py --model resnet50 --mesh 8x4 --target vek280 --board galerina13 \
+python example/aiednn/eager/models/run.py --model resnet50 --mesh 8x4 --target vek280 --board <host> \
     --vitis-settings <.../Vitis/settings64.sh>
 # the same through the model runner (builds worklocal/aiednn/models/resnet50_int8_mlir_8x4[_warm]_eager):
-python example/aiednn/models/run_models.py --models resnet50 --modes int8 --app vek280 --board galerina13 \
+python example/aiednn/models/run_models.py --models resnet50 --modes int8 --app vek280 --board <host> \
     --eager --eager-mesh 8x4 --mlir [--tag warm]
 ```
 

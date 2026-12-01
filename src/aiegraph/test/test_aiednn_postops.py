@@ -13,7 +13,6 @@ quantization -- the GEMM family's epilogue semantics.
 from __future__ import annotations
 
 import ctypes as C
-import math
 import shutil
 import sys
 from pathlib import Path

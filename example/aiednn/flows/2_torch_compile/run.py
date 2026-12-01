@@ -19,7 +19,7 @@ ELF carrying the AIE megakernel. The exported program is saved (.pt2) and can be
     python example/aiednn/flows/2_torch_compile/run.py --export [--model resnet18]     # torch.export -> x86 app
     python example/aiednn/flows/2_torch_compile/run.py --export --emit model [--model tiny]  # session API + smoke host
     python example/aiednn/flows/2_torch_compile/run.py --export --model gpt2_small --target vek385 \\
-        --board portobello13 --vitis-settings <.../Vitis/settings64.sh>               # -> board ELF, run there
+        --board <host> --vitis-settings <.../Vitis/settings64.sh>               # -> board ELF, run there
     python example/aiednn/flows/2_torch_compile/run.py --pt2 model.pt2 --model resnet18 # a saved program
     python example/aiednn/flows/2_torch_compile/run.py --export --eager plan --eager-mesh 8x4 --model gpt2_small \\
         --target vek280 --board <host> --vitis-settings <.../Vitis/settings64.sh>    # eager template kernels, 8x4

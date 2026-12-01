@@ -45,7 +45,7 @@ dnn_export.run(rep, board="<host>")              # separately, on any VEK385 (x8
 python example/aiednn/flows/2_torch_compile/run.py --export [--model resnet18]          # x86 C app, run here
 python example/aiednn/flows/2_torch_compile/run.py --export --emit model [--model tiny]  # session API (host-owned main)
 python example/aiednn/flows/2_torch_compile/run.py --export --model gpt2_small --target vek385 \
-    --board portobello13 --vitis-settings <.../Vitis/settings64.sh>                     # board ELF, run there
+    --board <host> --vitis-settings <.../Vitis/settings64.sh>                     # board ELF, run there
 python example/aiednn/flows/2_torch_compile/run.py --pt2 model.pt2 --model resnet18      # a saved program
 python example/aiednn/flows/2_torch_compile/run.py --export --model gpt2_small --eager plan --eager-mesh 8x4 \
     --synth-weights --target vek280 --board <host> --vitis-settings <.../Vitis/settings64.sh>  # eager, small ELF
@@ -100,6 +100,6 @@ too. Workstation emulation, int8, MLIR, 2026-11-16 -- the same primitives as `ru
 | bert_base | 111 (110) | 73/73 | 0.11 | 27 |
 | yolov8n | 150 (104) | 64/64 | 2.1e-2 | 5 (bus) |
 
-**Graph-API board apps (PT2E):** `example/aiednn/models/torch_compile_board.py <model> pt2e` emits the same partitions as a C
+**Graph-API board apps (PT2E):** `example/aiednn/models/torch_compile_board.py --models <model> --mode pt2e` emits the same partitions as a C
 app (`aiegraph.dnn_graph_app`), builds it for VEK280 / VEK385 and checks it there against the workstation run
 of the same graph.

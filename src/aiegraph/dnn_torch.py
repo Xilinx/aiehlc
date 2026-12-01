@@ -266,7 +266,7 @@ class _Lowerer:
     def _mod_ConvTranspose2d(self, node, m, x):
         wt = m.weight.detach().numpy()              # [Cin, Cout/g, kh, kw]
         g = m.groups
-        Cin, Og = wt.shape[0], wt.shape[1]
+        Cin = wt.shape[0]
         Cg = Cin // g
         w = np.concatenate([wt[i * Cg:(i + 1) * Cg].transpose(1, 0, 2, 3) for i in range(g)], 0)  # [O, Cg, kh, kw]
         pr = tuple(p - op for p, op in zip(m.padding, m.output_padding))
@@ -907,9 +907,7 @@ def _decompose_mha(model):
     Linear. Returns *model* itself when it has none; else a copy with them swapped."""
     import copy
 
-    import torch
     import torch.nn as nn
-    import torch.nn.functional as F
     if not any(isinstance(m, nn.MultiheadAttention) for m in model.modules()):
         return model
 
@@ -1480,7 +1478,7 @@ def emit_model_smoke(g: AGraph, out: Path, golden: np.ndarray, tol: float, float
     lo, hi, grp = g.top1_range or (0, 1 << 30, 1)
     lines = [
         f"/* Smoke host for {g.name} session API — user replaces this with their own main. */",
-        f"/* dnn_build kernel pick (creates live in the model .cc): */",
+        "/* dnn_build kernel pick (creates live in the model .cc): */",
         *[f"/* {fn}( */" for fn in creates],
         f'#include "{g.name}_model.cc"',
         "#include <math.h>",
@@ -1727,7 +1725,7 @@ def _c_verify(g: AGraph, i: int, op: Op, cargs: list, ex: str) -> list:
             "            g_gemm_bad += bad;",
             "            if (bad) {",
             f"                const unsigned char *x = (const unsigned char *)P{op.out}, *y = (const unsigned char *)g_check;",
-            f"                long n = 0, first = -1;",
+            "                long n = 0, first = -1;",
             f"                for (long k = 0; k < {nbytes}; k++)",
             "                    if (x[k] != y[k]) { n++; if (first < 0) first = k; }",
             f'                printf("GEMMCHK MISMATCH op {i} ({op.name}) %s vs ref: %ld of {nbytes} bytes differ, '
@@ -1895,7 +1893,7 @@ def gemm_exact_check(g: AGraph, bufs: dict) -> tuple:
                 ref = F.conv2d(xp, w, stride=cp["strides"], dilation=dil, groups=cp["groups"])
             else:
                 G, O = cp["groups"], w.shape[0]
-                Og, Cg = O // G, w.shape[1]
+                Og = O // G
                 wt = torch.cat([w[i * Og:(i + 1) * Og].transpose(0, 1) for i in range(G)], 0)  # [C, Og, kh, kw]
                 full = F.conv_transpose2d(x, wt, stride=cp["strides"], dilation=dil, groups=G)
                 Ho, Wo = bufs[ex["DST"]].shape[2:]

@@ -8,7 +8,7 @@ library (dnn_torch_backend: Conv+BN fold, sink-permute, FxGraph -> the partition
 graph-API board app (aiegraph.dnn_graph_app) and run on the board.
 
     PYTHONPATH=src python3 example/aiednn/models/torch_compile_board.py --models resnet18,mobilenet_v2 \\
-        --mode pt2e --board galerina13 --vitis-settings <.../settings64.sh>
+        --mode pt2e --board <host> --vitis-settings <.../settings64.sh>
     ... --mode f32 --models tiny_vit ... ; --target x86 runs the same app in workstation emulation
 
 pt2e: XNNPACK quantizer (per-channel symmetric weights, affine int8 activations) -> convert_pt2e, the int8

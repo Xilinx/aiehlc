@@ -10,7 +10,7 @@
 hand-written main: it includes the generated session and drives one inference.
 
     python example/aiednn/flows/5_export_session/run.py [--model tiny]
-    python example/aiednn/flows/5_export_session/run.py --target vek280 --board galerina13 \\
+    python example/aiednn/flows/5_export_session/run.py --target vek280 --board <host> \\
         --vitis-settings <.../Vitis/settings64.sh>
 """
 from __future__ import annotations

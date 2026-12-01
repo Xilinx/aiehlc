@@ -653,7 +653,6 @@ def test_layout_propagation_nhwc_bit_identical(lib):
     def fmt_of(g, part, name):
         n = so.aiednn_partition_get_inputs(part.h, None, 0)
         from aiegraph.dnn_graph import LT
-        import ctypes as CT
         arr = (LT * n)()
         so.aiednn_partition_get_inputs(part.h, arr, n)
         return {g.tensor_name[arr[i].id]: arr[i].md.format for i in range(n)}.get(name)
