@@ -48,6 +48,7 @@
 #include "convautotile/kernel_trace.h"
 #include "convautotile/kernel_template.h"
 #include "convautotile/kernel_front.h"
+#include "convautotile/gemm_autotile.h"
 
 class AieFrontEnd;
 
@@ -211,6 +212,11 @@ static bool parsedKernelConfigOffload = false;
 // all rounds), no per-round host loop re-programming BDs mid-launch. The host
 // owns the layout conversion. Absent (default) => dense image, byte-identical.
 static bool parsedOutputTileMajor = false;
+// Set by #pragma persistent_kernel: the kernel ELF is loaded and the cores
+// started on the first launch only; later launches release a go lock the
+// kernel waits on (dataflow plan, doc/design/dmaphop_dataflow_plan.md).
+// Published as routing.persistent_kernel only when set.
+static bool parsedPersistentKernel = false;
 static bool parsedControlPlanDedicatedShim = false;
 static bool parsedControlPlanShimBdCtrl = false;
 static int parsedControlPacketMode = 0;
@@ -266,11 +272,20 @@ static KernelBlock kernelBlockFor(const std::string &kernel, const std::string &
     kb.shape.assign(f.shape.begin(), f.shape.end());
     kb.stepI.assign(f.step_i.begin(), f.step_i.end());
     kb.stepJ.assign(f.step_j.begin(), f.step_j.end());
+    kb.baseP0.assign(f.base_p0.begin(), f.base_p0.end());
+    kb.baseP1.assign(f.base_p1.begin(), f.base_p1.end());
     kb.roundsI = f.rounds_i;
     kb.roundsJ = f.rounds_j;
     kb.resident = p->second.opts.resident;
     kb.tileR = p->second.opts.tile[0];
     kb.tileC = p->second.opts.tile[1];
+    kb.share = p->second.opts.share;
+    kb.stage = p->second.opts.stage;
+    kb.ring = p->second.opts.ring;
+    kb.keep = p->second.opts.keep;
+    kb.align = p->second.opts.align;
+    kb.parts = p->second.opts.parts;
+    kb.axis = p->second.opts.axis;
     return kb;
 }
 // Trace-routed kernel-only kernels: kernel -> port var -> traced block bytes
@@ -1404,8 +1419,8 @@ public:
                                         bitWidth = 8;
                                     else if (innerTypeStr.find("int16") != std::string::npos ||
                                              innerTypeStr.find("short") != std::string::npos ||
-                                             innerTypeStr.find("bfloat16") != std::string::npos)
-                                        bitWidth = 16; // bfloat16: a 16-bit window (aie_block_io.h)
+                                             innerTypeStr.find("float16") != std::string::npos)
+                                        bitWidth = 16; // bfloat16 / float16: a 16-bit window (aie_block_io.h)
                                 } else if (ptype->isPointerType()) {
                                     // Plain pointer type (e.g. const int32_t*)
                                     clang::QualType pointee = ptype->getPointeeType();
@@ -3882,6 +3897,18 @@ class AieOutputTileMajorPragmaHandler : public clang::PragmaHandler {
     }
 };
 
+// Bare marker pragma: #pragma persistent_kernel. See parsedPersistentKernel.
+class AiePersistentKernelPragmaHandler : public clang::PragmaHandler {
+  public:
+    AiePersistentKernelPragmaHandler() : PragmaHandler("persistent_kernel") {}
+    void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer, clang::Token &Tok) override {
+        parsedPersistentKernel = true;
+        llvm::outs() << "[aiehlc] Detected #pragma persistent_kernel\n";
+        if (Tok.isNot(clang::tok::eod))
+            PP.DiscardUntilEndOfDirective();
+    }
+};
+
 // Bare marker pragma: #pragma KERNELCONFIGOFFLOAD (no arguments). Its presence
 // opts the pipeline into offloading core-tile DMA configuration (S2MM/MM2S BDs,
 // lock inits, channel start) from the HOST into the AIE CORE kernel, which
@@ -3991,6 +4018,7 @@ public:
             PP.AddPragmaHandler(new AieControlPlanGroupRegWritePragmaHandler());
             PP.AddPragmaHandler(new AieKernelConfigOffloadPragmaHandler());
             PP.AddPragmaHandler(new AieOutputTileMajorPragmaHandler());
+            PP.AddPragmaHandler(new AiePersistentKernelPragmaHandler());
             PP.AddPragmaHandler(new AieControlPlanDedicatedShimPragmaHandler());
             PP.AddPragmaHandler(new AieControlPlanShimBdCtrlPragmaHandler());
             PP.AddPragmaHandler(new AieControlPacketModePragmaHandler());
@@ -4012,6 +4040,33 @@ public:
         // A directive whose file cannot be read is left ALONE rather than
         // dropped -- Clang then reports the missing include against the real
         // line, which is a better error than a silent empty splice.
+        // AIEHLC_DEFINES="-DNAME=VALUE -DFLAG ..." (aiehlc.sh --define NAME=VALUE): the user's build-time
+        // macros, written as #define lines at the top of the source TEXT -- before the includes are spliced,
+        // the user #defines are collected and the kernel is traced -- so the front end, the x86 trace, the
+        // dataflow plan, the kernel TU (kc.sh) and host.cc all see the same values, and a `#ifndef NAME`
+        // default in an included body yields to them. (A -D on the host compile alone gave a kernel built
+        // for one shape and a host for another.) `#line 1` keeps the user's line numbers.
+        void injectUserDefines(std::string &src) {
+            const char *env = std::getenv("AIEHLC_DEFINES");
+            if (!env || !*env)
+                return;
+            std::istringstream is(env);
+            std::string tok, text;
+            while (is >> tok) {
+                if (tok.rfind("-D", 0) != 0 || tok.size() < 3) {
+                    llvm::errs() << "[aiehlc] ERROR: AIEHLC_DEFINES: '" << tok << "' is not -DNAME[=VALUE]\n";
+                    std::exit(1);
+                }
+                tok = tok.substr(2);
+                const size_t eq = tok.find('=');
+                const std::string name = tok.substr(0, eq), value = eq == std::string::npos ? "1" : tok.substr(eq + 1);
+                text += "#define " + name + " " + value + "\n";
+                llvm::outs() << "[aiehlc] define " << name << " = " << value << " (AIEHLC_DEFINES)\n";
+            }
+            if (!text.empty())
+                src = text + "#line 1\n" + src;
+        }
+
         void inlineSourceIncludes(std::string &src, int depth = 0) {
             if (depth > 8) // cycle backstop; `seen` already prevents the common case
                 return;
@@ -4167,6 +4222,18 @@ public:
         // aout/conv_autotile.json. AIEHLC_CONV_TUNE (JSON text or @file) overrides
         // the tunable knobs (time_oh, time_ow, pp_depth, c_align) -- the hook the
         // AutoTVM tuner (script/convtune) uses. A rejected configuration aborts.
+        // #pragma gemm_autotile (convautotile/gemm_autotile.h): the mesh and A ring of a 2 x 8 shared-operand
+        // GEMM chosen by the cost model from GP_M / GP_N / GP_K / GP_DTYPE, written as #defines before the
+        // kernel is traced. Board: #pragma gemm_autotile(VEK385_2) or AIEHLC_GEMM_BOARD (default vek385).
+        void applyGemmAutoTiling(std::string &src) {
+            std::string log, err;
+            if (!gemmtile::applyGemmAutoTile(src, log, err)) {
+                llvm::errs() << "[GemmAutoTile] ERROR: " << err << "\n";
+                std::exit(1);
+            }
+            llvm::outs() << log;
+        }
+
         void applyConvAutoTiling(std::string &src) {
             convautotile::Overrides ov;
             if (const char *env = std::getenv("AIEHLC_CONV_TUNE")) {
@@ -4412,8 +4479,10 @@ public:
                 //
                 // Headers (`.h`) are left to Clang, as before.
                 checkSourceIncludes(SourceCodeString);
+                injectUserDefines(SourceCodeString);
                 inlineSourceIncludes(SourceCodeString);
                 applyKernelTemplates(SourceCodeString);
+                applyGemmAutoTiling(SourceCodeString);
                 applyConvAutoTiling(SourceCodeString);
 
                 // Collect user #define macros before any rewriting.
@@ -4453,12 +4522,22 @@ public:
                     std::string currentDefine;
                     bool inMultiLine = false;
                     int ifDepth = 0; // nesting depth of #if/#ifdef/#ifndef
+                    // A top-level conditional block is buffered; if it holds a #define (e.g. `#ifndef X` /
+                    // `#define X default` / `#endif`, so an including file can set X first) the kernel TU gets
+                    // the block with its directives, else nothing (as before).
+                    std::vector<std::string> condBlock;
+                    bool condHasDefine = false;
+                    auto emit = [&](const std::string &l) {
+                        if (ifDepth > 0)
+                            condBlock.push_back(l);
+                        else
+                            userMacroDefines.push_back(l);
+                    };
                     while (std::getline(iss, line)) {
                         if (inMultiLine) {
                             currentDefine += "\n" + line;
                             if (line.empty() || line.back() != '\\') {
-                                if (ifDepth == 0)
-                                    userMacroDefines.push_back(currentDefine);
+                                emit(currentDefine);
                                 inMultiLine = false;
                             }
                             continue;
@@ -4470,14 +4549,25 @@ public:
                         // Track preprocessor conditional nesting
                         if (trimmed.substr(0, 3) == "#if") {
                             ifDepth++;
+                            condBlock.push_back(line);
                             continue;
                         }
                         if (trimmed.substr(0, 5) == "#else" || trimmed.substr(0, 5) == "#elif") {
+                            if (ifDepth > 0)
+                                condBlock.push_back(line);
                             continue;
                         }
                         if (trimmed.substr(0, 6) == "#endif") {
-                            if (ifDepth > 0)
-                                ifDepth--;
+                            if (ifDepth > 0) {
+                                condBlock.push_back(line);
+                                if (--ifDepth == 0) {
+                                    if (condHasDefine)
+                                        userMacroDefines.insert(userMacroDefines.end(), condBlock.begin(),
+                                                                condBlock.end());
+                                    condBlock.clear();
+                                    condHasDefine = false;
+                                }
+                            }
                             continue;
                         }
                         if (trimmed.substr(0, 7) == "#define") {
@@ -4486,14 +4576,12 @@ public:
                                 line.find("AIEHLC_TILING_STUBS_DEFINED") != std::string::npos) {
                                 continue;
                             }
-                            // Skip macros inside #if/#else blocks
-                            if (ifDepth > 0)
-                                continue;
+                            condHasDefine |= ifDepth > 0;
                             currentDefine = line;
                             if (!line.empty() && line.back() == '\\') {
                                 inMultiLine = true;
                             } else {
-                                userMacroDefines.push_back(currentDefine);
+                                emit(currentDefine);
                             }
                         }
                     }
@@ -4672,6 +4760,16 @@ public:
                 if (SourceCodeString.find("_window_bfloat16") != std::string::npos) {
                     ret += "typedef input_window<int16> input_window_bfloat16;\n";
                     ret += "typedef output_window<int16> output_window_bfloat16;\n";
+                }
+                // float16 likewise; float (fp32) windows are ADF's 32-bit input_window_float. Both only for
+                // sources that name them, so every other host.cc stays byte-identical.
+                if (SourceCodeString.find("_window_float16") != std::string::npos) {
+                    ret += "typedef input_window<int16> input_window_float16;\n";
+                    ret += "typedef output_window<int16> output_window_float16;\n";
+                }
+                if (std::regex_search(SourceCodeString, std::regex("_window_float\\b"))) {
+                    ret += "typedef input_window<float> input_window_float;\n";
+                    ret += "typedef output_window<float> output_window_float;\n";
                 }
                 // Kernel intrinsic stubs (body is #ifdef KERNEL_COMPILE guarded)
                 ret += "typedef unsigned char uint8_t;\n";
@@ -5415,6 +5513,8 @@ public:
                         // Opt-in tile-major conv output (see #pragma output_tile_major).
                         module->setAttr("routing.output_tile_major",
                                         fcAttrBuilder.getI64IntegerAttr(parsedOutputTileMajor ? 1 : 0));
+                        if (parsedPersistentKernel) // #pragma persistent_kernel (dataflow plan)
+                            module->setAttr("routing.persistent_kernel", fcAttrBuilder.getI64IntegerAttr(1));
                         module->setAttr("routing.control_plan_dedicated_shim",
                                         fcAttrBuilder.getI64IntegerAttr(parsedControlPlanDedicatedShim ? 1 : 0));
                         module->setAttr("routing.control_plan_shim_bd_ctrl",
@@ -6172,6 +6272,8 @@ public:
                     // Opt-in tile-major conv output (see #pragma output_tile_major).
                     module->setAttr("routing.output_tile_major",
                                     fcAttrBuilder.getI64IntegerAttr(parsedOutputTileMajor ? 1 : 0));
+                    if (parsedPersistentKernel) // #pragma persistent_kernel (dataflow plan)
+                        module->setAttr("routing.persistent_kernel", fcAttrBuilder.getI64IntegerAttr(1));
                     module->setAttr("routing.control_plan_dedicated_shim",
                                     fcAttrBuilder.getI64IntegerAttr(parsedControlPlanDedicatedShim ? 1 : 0));
                     module->setAttr("routing.control_plan_shim_bd_ctrl",

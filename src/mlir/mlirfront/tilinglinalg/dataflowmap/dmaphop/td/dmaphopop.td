@@ -384,5 +384,26 @@ def dmaphop_dealloc_buffer : dmaphopop<"dealloc_buffer"> {
   let arguments = (ins AnyTensor:$buffer);
   let assemblyFormat = "$buffer `:` type($buffer) attr-dict";
 }
- 
+
+// --- 9. Dataflow plan (doc/design/dmaphop_dataflow_plan.md) ---
+// The dataflow-level decisions of a plan that replaces the generated data movement of some kernel
+// arguments: which arguments, the stream routes, and per shared operand its stream (staging, ring,
+// residency, chunk geometry, the cores that host it). The DMA program that realizes it (MemTile /
+// core / shim BDs, locks, channels) is NOT here: DataflowPlanToDfschedule derives it and writes it as
+// dfschedule ops (config.tile_bd / lock_set / channel_enable / channel_start, config.dma_bd ...).
+// Attribute-only ops (attr-dict), read and validated by pass/dataflowplan with errors at the op's
+// location, then erased before the blueprint.
+class dmaphop_PlanOp<string mnemonic, string sum> : dmaphopop<mnemonic> {
+  let summary = sum;
+  let assemblyFormat = "attr-dict";
+}
+def dmaphop_plan : dmaphop_PlanOp<"plan",
+  "Plan header: replaced / shared kernel args, persistent launch, BD write-once">;
+def dmaphop_plan_route : dmaphop_PlanOp<"plan_route",
+  "Circuit-switched stream route from a shim / MemTile / core DMA MM2S channel to S2MM channels">;
+def dmaphop_plan_stream : dmaphop_PlanOp<"plan_stream",
+  "One shared operand's stream: staging, ring, residency, chunk geometry, host mesh rows">;
+def dmaphop_plan_resources : dmaphop_PlanOp<"plan_resources",
+  "Pinned DMA-program resources (BD / lock ids, buffer addresses), as read back from the dfschedule program">;
+
 #endif // DMAPHOP_OPS

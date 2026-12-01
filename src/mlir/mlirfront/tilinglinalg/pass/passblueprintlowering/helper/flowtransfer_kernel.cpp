@@ -11,6 +11,7 @@
 // per-core-tile locals in CoreTileCtx (`t`).
 
 #include "flowtransfer_internal.h"
+#include "dataflowplan/dataflowplan.h"
 
 namespace blueprint_sched {
 
@@ -254,6 +255,13 @@ LogicalResult emitCoreTileParams(FlowLoweringCtx &c, CoreTileCtx &t, const CoreT
         }
     }
 
+    // c.kb is resolved by applyKernelBlockShim, which only the host's shim side
+    // runs. Under KERNELCONFIGOFFLOAD the core DMA is emitted on the kernel
+    // clone, where it was never resolved: follow read false and a {.resident}
+    // input got the flow's default two buffers (a 43 KB B became 2 x 43 KB).
+    if (c.isInput && !c.kb.check && d.passState && t.elementSizeBytes > 0)
+        c.kb = resolveKernelBlock(d.passState->tensorInfo, c.funcArgIdx, true,
+                                  isFullConnectAuto(c.op->getParentOfType<ModuleOp>()), t.elementSizeBytes);
     // Kernel-only input that follows its traced blocks: one window per kernel
     // block, one DMA round per block (the shim side does the same, see
     // applyKernelBlockShim). Must run after computeCoreIterations so the GEMM
@@ -641,6 +649,7 @@ LogicalResult emitCoreBufferDma(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTi
                     cfg.bdLenBytes = (int)t.coreBdLen;
                     cfg.ppDepth = (int)t.ppDepth;
                     cfg.flowIndex = c.flowIndex;
+                    cfg.funcArgIdx = c.funcArgIdx;
                     cfg.pingBdId = t.offloadPingBdId;
                     cfg.pongBdId = (t.ppDepth == 1) ? -1 : t.offloadPongBdId;
                     cfg.pingL1Offset = (int)t.pingL1Offset;
@@ -744,11 +753,41 @@ void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitD
         }
         if (kernelBufElements < t.pingPongBufferSize)
             kernelBufElements = t.pingPongBufferSize;
+        // A port the dataflow plan feeds keeps the plan's copy (`slots` traced blocks) in these buffers
+        // (planresource.cpp assignCopyCores). The generated stand-in flow may slice it far finer (a whole-row
+        // x cut into 68 B windows by the GEMM tiling): when its windows cannot hold the copy, size them from
+        // the plan instead -- one traced block per buffer, as many buffers as slots (one: no pong, as with
+        // depth 1). Windows that already hold it keep their layout.
+        int bufCount = t.ppDepth == 1 ? 1 : 2;
+        if (c.isInput && t.elementSizeBytes > 0 && d.passState && dfplan::activePlan().present &&
+            dfplan::activePlan().replaces(c.funcArgIdx)) {
+            const int64_t block = routing::lookupWindowBytes(d.passState->tensorInfo, c.funcArgIdx);
+            int slots = 0;
+            for (const dfplan::PlanStream &ps : dfplan::activePlan().streams)
+                if (ps.arg == c.funcArgIdx)
+                    slots = std::max(slots, ps.slots);
+            // the buffers as the allocator places them: each 4-byte rounded, 32-byte aligned -- the last one
+            // ends at its size, not at the next 32-byte boundary (a 3-way split gave 2 x 8188 B = a 16380 B
+            // span, counted as 16384, so a 2 x 8192 B copy was refused later in assignCopyCores)
+            const int64_t sz = (kernelBufElements * t.elementSizeBytes + 3) & ~(int64_t)3;
+            const int64_t have = (int64_t)(bufCount - 1) * ((sz + 31) / 32 * 32) + sz;
+            const int64_t need = slots > 0 ? (int64_t)(slots - 1) * ((block + 31) / 32 * 32) + block : 0;
+            if (block > 0 && have < need) {
+                kernelBufElements = std::max<int64_t>(kernelBufElements, block / t.elementSizeBytes);
+                bufCount = slots == 1 ? 1 : bufCount;
+            } else if (block > 0 && slots == 1 && kernelBufElements * t.elementSizeBytes >= block) {
+                bufCount = 1; // one slot that one buffer already holds: a pong would only waste core memory
+            }
+        }
         uint32_t bufSizeBytes = ((kernelBufElements * t.elementSizeBytes) + 3) & ~3;
         try {
             auto &allocator = ResourceMgr::instance()->coreMemAllocator();
-            auto pingAddr = allocator.allocate(pingName, bufSizeBytes, /*alignment=*/32);
-            if (t.ppDepth == 1) {
+            // {.align = N} on the port (64 for 64-byte vector loads / stores on the window); default 32.
+            const int64_t blockAlign =
+                d.passState ? routing::lookupBlockAlign(d.passState->tensorInfo, c.funcArgIdx) : 0;
+            const uint32_t align = blockAlign > 32 ? (uint32_t)blockAlign : 32u;
+            auto pingAddr = allocator.allocate(pingName, bufSizeBytes, align, c.funcArgIdx);
+            if (bufCount == 1) {
                 // Single buffer mode: only allocate ping buffer, no pong
                 if (pingAddr) {
                     c.flowPingL1Offset = static_cast<int64_t>(*pingAddr) - 0x70000;
@@ -756,7 +795,7 @@ void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitD
                     c.flowAddrsValid = true;
                 }
             } else {
-                auto pongAddr = allocator.allocate(pongName, bufSizeBytes, /*alignment=*/32);
+                auto pongAddr = allocator.allocate(pongName, bufSizeBytes, align, c.funcArgIdx);
                 if (pingAddr && pongAddr) {
                     // Convert core processor view (0x78000+) to DMA view (0x08000+)
                     // Core DMA engine sees memory starting at 0x00000, not 0x70000

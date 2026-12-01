@@ -49,6 +49,8 @@ AieRC rt_seq_start_queue(XAie_DevInst *dev, XAie_LocType tile, uint8_t channel, 
 #define RT_SEQ_SHIM_BD_ADDR_W1 2U
 #define RT_SEQ_SHIM_BD_ADDR_W2 8U
 AieRC rt_seq_shim_bd_addr_fields(XAie_DevInst *dev, XAie_LocType tile, uint64_t addr, uint32_t f[3]);
+AieRC rt_seq_shim_bd_len_update(XAie_DevInst *dev, XAie_LocType tile, uint8_t bd, uint32_t len_bytes);
+AieRC rt_seq_shim_bd_addr_update(XAie_DevInst *dev, XAie_LocType tile, uint8_t bd, uint64_t addr, uint64_t old);
 
 StrmSwPortType rt_seq_acr_port(acr_port p);
 uint8_t rt_seq_acr_chan(acr_port p, int is_master, uint8_t idx);

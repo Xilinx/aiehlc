@@ -1,3 +1,5 @@
+#include <set>
+#include <map>
 /******************************************************************************
  * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
@@ -229,7 +231,8 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     SmallVector<dmaphop::tile, 4> coreTiles;
     SmallVector<Value, 4> corePortsInValues;
     SmallVector<dmaphop::port, 4> corePortsOutOps;
-    
+
+    std::optional<int> pktRunBase; // a Pull flow: the first of its cores' consecutive packet ids
     for (int i = 0; i < coreGroup.getCoreCount(); ++i) {
         // Use core_start_row as the base for core tile row calculation,
         // and partColOffset to convert mesh-relative col to absolute col
@@ -258,8 +261,37 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
         // hop chaining and don't need pkt_ids (saves scarce 5-bit pkt_id pool).
         mlir::IntegerAttr pktIdAttr = nullptr;
         if (direction == DataflowDirection::Pull) {
-            auto pktId = router.getRM()->allocatePktId(-1);
-            assert(pktId.has_value() && "pkt_id pool exhausted (max 31)");
+            // the gather's cores are addressed base + index by the host BDs and the kernel (basePacketId + t), so
+            // the group takes a run of consecutive ids: one id at a time could step over a reserved id (16 with
+            // the control plane on) and leave the later cores' packets unmatched -- a hang (2 x 8 mesh)
+            if (i == 0) {
+                pktRunBase = router.getRM()->allocatePktIdRun(coreGroup.getCoreCount(), -1);
+                // out of ids (more than 27 gathered cores, e.g. a 4 x 8 mesh): a packet id only has to be unique
+                // on its own gather's route -- every gather has its own switch ports and shim channel -- so this
+                // gather reuses the ids of an earlier one of at least its size
+                static const void *runRm = nullptr;
+                static std::vector<std::pair<int, int>> runs; // (base, count) of this build's gathers
+                if (runRm != router.getRM().get())
+                    runRm = router.getRM().get(), runs.clear();
+                if (pktRunBase)
+                    runs.push_back({*pktRunBase, coreGroup.getCoreCount()});
+                else
+                    for (auto &r : runs)
+                        if (r.second >= coreGroup.getCoreCount()) {
+                            pktRunBase = r.first;
+                            llvm::outs() << "[DmapToDmaphop] packet ids " << r.first << ".." << r.first + r.second - 1
+                                         << " reused by another gather (the pool is exhausted)\n";
+                            break;
+                        }
+            }
+            std::optional<int> pktId = pktRunBase ? std::optional<int>(*pktRunBase + i) : std::nullopt;
+            if (!pktId) { // a release build has no assert: this used to throw bad_optional_access
+                llvm::errs() << "[DmapToDmaphop] ERROR: out of packet ids (5-bit field, ids 1..31 less the control "
+                                "plane's): every core of a packet-switched output takes one -- this output's core "
+                             << i + 1 << " of " << coreGroup.getCoreCount()
+                             << " found none. Use fewer output cores (a smaller mesh).\n";
+                std::exit(1);
+            }
             pktIdAttr = rewriter.getI32IntegerAttr(static_cast<int32_t>(pktId.value()));
         }
         corePortsOutOps.push_back(rewriter.create<dmaphop::port>(loc, coreTile, rewriter.getStringAttr("Out"),
@@ -329,14 +361,40 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     Point targetCoreTile = (direction == DataflowDirection::Push) 
                            ? coreTilePoints[0]                      // first tile for push
                            : coreTilePoints[coreTilePoints.size() - 1];  // last tile for pull
+    // A gather of more than 4 cores takes one shim BD per core (out-of-order receive). Two such gathers on one
+    // shim exceed its 16 BDs (a 2 x 8 mesh: both rows' gathers ended in the last column), so a wide gather goes to
+    // a column of its own cores that holds no gather yet. Groups of <= 4 keep the rule above.
+    static const void *pullRm = nullptr;
+    static std::set<int> pullCols; // shim columns already holding a gather (this build's ResourceMgr)
+    if (pullRm != rm.get())
+        pullRm = rm.get(), pullCols.clear();
+    if (direction == DataflowDirection::Pull && coreTilePoints.size() > 4)
+        for (size_t k = coreTilePoints.size(); k-- > 0;)
+            if (!pullCols.count(coreTilePoints[k].c)) {
+                targetCoreTile = coreTilePoints[k];
+                break;
+            }
     std::optional<TypeBasedTileLoc> dstcoreloc(TypeBasedTileLoc{TileType::Core, targetCoreTile});
     
     // Determine DMA direction based on dataflow direction
     DMADIRECTION dmaDirection = (direction == DataflowDirection::Push) ? DMADIRECTION::MM2S : DMADIRECTION::S2MM;
-    
-    // Create DataIO - this allocates the optimal shim column and channel
-    auto dio = router.createDataIO(dioNameStream.str(), dstcoreloc, dmaDirection);
+
+    // Create DataIO - this allocates the optimal shim column and channel. A flow a dataflow plan replaces
+    // (its tensor carries `dataflow`, doc/design/dmaphop_dataflow_plan.md) books no shim DMA channel: the
+    // plan programs its own shim transfers on the channels its routes name, so the generated placement of
+    // such a flow is only a stand-in in the target core's column (a narrow mesh would otherwise run out of
+    // shim channels before the plan replaces anything).
+    bool planned = false;
+    if (auto fn = op->getParentOfType<func::FuncOp>())
+        fn.walk([&](routing::createscheduletensor t) {
+            if (t.getDataflowAttr() && funcArgIdx >= 0 && traceToFuncArgIndex(t->getOperand(0)) == funcArgIdx)
+                planned = true;
+        });
+    auto dio = planned ? router.createDataIOAtPoint(dioNameStream.str(), Point{0, targetCoreTile.c}, dmaDirection, 0)
+                       : router.createDataIO(dioNameStream.str(), dstcoreloc, dmaDirection);
     int shimcol = dio->colpos();
+    if (direction == DataflowDirection::Pull)
+        pullCols.insert(shimcol);
     int dioid = dio->id();
     int channel = dio->channel();
     
@@ -363,18 +421,28 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     dmaphop::tile memTile;
     dmaphop::port memPortIn, memPortOut;
     if (memEngine) {
-        // Mem tile uses the same column as shim (shimcol), not memEngine.getIoId()
-        memTile = rewriter.create<dmaphop::tile>(loc, rewriter.getStringAttr("mem"), 
-                                                  rewriter.getI64IntegerAttr(shimcol),  // Same col as shim (Rule #3)
-                                                  rewriter.getI64IntegerAttr(0));
+        // Mem tile: SAME column as the shim (Rule #3), the first memtile row
+        // (row 1 on AIE-ML / AIE2PS: rows 1..2 are memtiles), and one memtile DMA
+        // channel per staged flow in that column (a column can stage an A row and
+        // a B column; an AIE2PS memtile has 6 S2MM / 6 MM2S channels).
+        static std::map<int64_t, int64_t> memChanNext; // column -> next free channel
+        constexpr int64_t kMemTileRow = 1, kMemTileChannels = 6;
+        const int64_t memChan = memChanNext[shimcol]++;
+        if (memChan >= kMemTileChannels)
+            llvm::errs() << "[dmaphop] ERROR: memtile col " << shimcol << " has no free DMA channel\n";
+        memTile = rewriter.create<dmaphop::tile>(loc, rewriter.getStringAttr("mem"),
+                                                 rewriter.getI64IntegerAttr(shimcol), // Same col as shim (Rule #3)
+                                                 rewriter.getI64IntegerAttr(kMemTileRow));
         memPortIn = rewriter.create<dmaphop::port>(loc, memTile, rewriter.getStringAttr("In"),
                                                    rewriter.getStringAttr(flowPrefix + "memPortIn"),
-                                                   rewriter.getI64IntegerAttr(0),
+                                                   rewriter.getI64IntegerAttr(memChan),
                                                    nullptr); // dmapktid
         memPortOut = rewriter.create<dmaphop::port>(loc, memTile, rewriter.getStringAttr("Out"),
                                                     rewriter.getStringAttr(flowPrefix + "memPortOut"),
-                                                    rewriter.getI64IntegerAttr(0),
+                                                    rewriter.getI64IntegerAttr(memChan),
                                                     nullptr); // dmapktid
+        llvm::errs() << "[dmaphop] memtile stage: col " << shimcol << " row " << kMemTileRow << " ch " << memChan
+                     << " (flow " << flowPrefix << ")\n";
     }
     
 

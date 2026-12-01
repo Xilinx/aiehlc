@@ -80,7 +80,27 @@ struct PortFit {
     int rank = 0;
     std::vector<int> shape, base_p0, base_p1, step_i, step_j;
     int rounds_i = 1, rounds_j = 1;
+    // Shared-operand logical grid ({.share = aie::share::neighbor}, doc/design/dmaphop_dataflow_plan.md):
+    // the R x C mesh computes an (R/2) x (2C) grid, logical (q0, q1) = (p0 / 2, p1 + C (p0 % 2)). When
+    // the blocks are affine in (q0, q1) but not in (p0, p1), `remap_cols` = C and the TRUE fit is
+    // offset = q_base0 q0 + q_base1 q1 + q_step_i i + q_step_j j over q_rounds_i x q_rounds_j blocks; the
+    // fields above then hold the equivalent physical tiling the routing derivation consumes (the
+    // shared inputs are realized by the dataflow plan; a tile-major output keeps its per-core order).
+    int remap_cols = 0;
+    std::vector<int> q_base0, q_base1, q_step_i, q_step_j;
+    int q_rounds_i = 1, q_rounds_j = 1;
+    // Linear core split (viewLinearSplit): the kernel splits dim 0 over the core index c = p0 C + p1 (it
+    // moves with both program ids, p0's step = C x p1's). The fields above then describe the same memory
+    // as a 2-D view (R, C s0) -- p0 on dim 0, p1 on dim 1 -- the routing derivation consumes; the q_*
+    // fields keep the kernel's own blocks (its load_buffer coordinates), `logical_tensor` its aie::shape.
+    bool linear_view = false;
+    std::vector<int> logical_tensor, q_shape;
 };
+
+// A port whose dim 0 is split over the linear core index gets the 2-D view described at
+// PortFit::linear_view: `shape` (the tensor) and `f` are rewritten in place, `note` says what was
+// done. False (nothing changed) when the blocks do not have that form.
+bool viewLinearSplit(std::vector<int> &shape, PortFit &f, int rows, int cols, std::string &note);
 
 // Dataflow options of one port, from its load_buffer / store_buffer calls
 // (every block of a port must pass the same). All optional; 0 / false = the
@@ -95,9 +115,22 @@ struct BlockOpts {
     int depth = 0;
     bool resident = false;
     int tile[2] = {0, 0};
-    bool any() const { return depth || resident || tile[0] || tile[1]; }
+    // dataflow intent (dataflow plan): .share = aie::share::neighbor (1) / broadcast (2), .stage =
+    // aie::stage::memtile (1) /
+    // memtile_ring (2), .ring = MemTile ring buffers, .keep = kept across launches
+    int share = 0, stage = 0, ring = 0;
+    bool keep = false;
+    int parts = 0; // .parts = n: the kernel addresses the block as n row parts (block.part(i))
+    int align = 0; // .align = N: the port's core buffers are N-byte aligned (64 for 64-byte vector access)
+    int axis = 0;  // .share = broadcast: 1 the blocks follow the mesh row only (cores of a row read the same),
+                   // 2 the mesh column only -- set by the kernel analysis from the fit, not an option
+    bool any() const {
+        return depth || resident || tile[0] || tile[1] || share || stage || ring || keep || parts || align;
+    }
     bool operator==(const BlockOpts &o) const {
-        return depth == o.depth && resident == o.resident && tile[0] == o.tile[0] && tile[1] == o.tile[1];
+        return depth == o.depth && resident == o.resident && tile[0] == o.tile[0] && tile[1] == o.tile[1] &&
+               share == o.share && stage == o.stage && ring == o.ring && keep == o.keep && parts == o.parts &&
+               align == o.align;
     }
 };
 
