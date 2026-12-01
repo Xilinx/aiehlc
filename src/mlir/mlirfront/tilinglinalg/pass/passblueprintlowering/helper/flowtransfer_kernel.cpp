@@ -775,6 +775,8 @@ void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitD
             if (block > 0 && have < need) {
                 kernelBufElements = std::max<int64_t>(kernelBufElements, block / t.elementSizeBytes);
                 bufCount = slots == 1 ? 1 : bufCount;
+            } else if (block > 0 && slots == 1 && kernelBufElements * t.elementSizeBytes >= block) {
+                bufCount = 1; // one slot that one buffer already holds: a pong would only waste core memory
             }
         }
         uint32_t bufSizeBytes = ((kernelBufElements * t.elementSizeBytes) + 3) & ~3;

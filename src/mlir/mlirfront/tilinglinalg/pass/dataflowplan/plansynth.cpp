@@ -32,6 +32,7 @@
 // and inserted at the top of @main, so the dmaphop dump shows exactly what the
 // compiler decided.
 
+#include <cstdlib>
 #include "dataflowplan.h"
 #include "plantarget.h"
 
@@ -112,6 +113,28 @@ struct Geometry {
     int64_t M = 0, N = 0, K = 0, TM = 0, TN = 0, KC = 0;
     int64_t tiles = 0; // output tiles per core
 };
+
+// AIEHLC_PLAN_SHIM_COLS="c0,c1,...": the (partition-relative) shim column a per-core stream reads mesh column i's
+// part from; default the mesh column's own. For boards where a column set other than the mesh's reads DDR
+// fastest (palmyra 2MC: the measured 8-column set is not contiguous); the plan router brings the stream over.
+int planShimCol(int meshCol, int ownCol) {
+    static std::vector<int> cols;
+    static bool read = false;
+    if (!read) {
+        read = true;
+        if (const char *e = std::getenv("AIEHLC_PLAN_SHIM_COLS"); e && *e) {
+            char *end = nullptr;
+            for (const char *q = e; *q;) {
+                const long v = std::strtol(q, &end, 0);
+                if (end == q)
+                    break;
+                cols.push_back((int)v);
+                q = *end == ',' ? end + 1 : end;
+            }
+        }
+    }
+    return meshCol < (int)cols.size() ? cols[meshCol] : ownCol;
+}
 
 bool fail(const std::string &m) {
     llvm::errs() << "[DataflowPlan] synthesis ERROR: " << m << "\n";
@@ -417,7 +440,7 @@ bool synthPerCore(const Geometry &g, const Operand &op, int o, ArrayRef<int64_t>
         if (s2mm < 0)
             return fail("MemTile (" + std::to_string(col(c)) + ", " + std::to_string(mt) + "): no S2MM channel with " +
                         std::to_string(ring * R) + " BDs free in its bank");
-        os << "dmaphop.plan_route {arg = " << op.arg << ", src = [" << col(c) << ", 0, " << shim
+        os << "dmaphop.plan_route {arg = " << op.arg << ", src = [" << planShimCol(c, col(c)) << ", 0, " << shim
            << "], src_kind = \"shim\", dsts = [[" << col(c) << ", " << mt << ", " << s2mm << "]]}\n";
         for (int r = 0; r < R; r++) {
             const int mm2s = mc.pick(false, ring);

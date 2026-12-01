@@ -62,7 +62,10 @@ _cli = board_cli_overrides(sys.argv[1:])
 
 # Read username, IP, and board name from environment variables; -board / -host win.
 username = os.environ.get("USERNAME") or (os.environ.get("USER") if _cli.board and _cli.host else None)
-boardname = _cli.board or os.environ.get("BOARDNAME")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from board_alias import canonical_board  # noqa: E402  vek385_2 = palmyra (resolved before any flow decision)
+
+boardname = canonical_board(_cli.board or os.environ.get("BOARDNAME"), os.environ.get("BOARDNAME"))
 palip = _cli.host or (os.environ.get("VEK385IP") if (boardname or "").lower().startswith("vek385") else None) \
     or os.environ.get("PALIP")
 
@@ -91,7 +94,7 @@ if not username or not palip or not boardname:
                 # Recheck the environment variables (the command line still wins)
                 username = username or os.environ.get("USERNAME")
                 palip = palip or os.environ.get("PALIP")
-                boardname = boardname or os.environ.get("BOARDNAME")
+                boardname = boardname or canonical_board(os.environ.get("BOARDNAME"), os.environ.get("BOARDNAME"))
             else:
                 print(f"Warning: Failed to source envlocal.sh: {result.stderr}")
         except Exception as e:
@@ -1310,7 +1313,8 @@ Examples:
     parser.add_argument(
         "-board", "--board",
         default=None,
-        help="Board: palmyra (from BOARDNAME) or vek385 / vek385-N (a VEK385 farm board: systest-client "
+        help="Board: palmyra (from BOARDNAME; also named vek385_2) or vek385 / vek385-N "
+             "(a VEK385 farm board: systest-client "
              "on -host, its running hw_server, PDI boot, console com3, VEK385 netboot supervisor). "
              "Overrides BOARDNAME"
     )
