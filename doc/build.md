@@ -38,7 +38,7 @@ aiehlc needs LLVM 24 or newer (its TableGen files use LLVM 24 options; an older 
 stops with `Value 'useStrictPropertiesInAssemblyFormat' unknown!`). `LLVM_INSTALL_DIR` is taken
 from `-DLLVM_INSTALL_DIR`, then the environment, then the first LLVM 24+ of:
 `thirdparty/llvm-project-24/build` of the main checkout (shared by every git worktree),
-`$AIEHLC_LLVM_BUILD`, `/scratch/staff/$USER/llvm-project/build`, the tree's own
+`$AIEHLC_LLVM_BUILD`, the tree's own
 `thirdparty/llvm-project-24/build`, `thirdparty/llvm-project/build`, `../llvm-project/build`,
 `/usr/local`. An older LLVM there (or a cached / exported LLVM 19) is skipped. If none fits,
 `cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into

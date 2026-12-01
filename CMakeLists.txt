@@ -99,7 +99,7 @@ if(_llvm_explicit AND EXISTS "${_llvm_dir}/bin/llvm-config")
 endif()
 if(NOT _llvm_explicit)
   set(_llvm_dir "")
-  foreach(_cand "${AIEHLC_LLVM_SRC_DIR}/build" "$ENV{AIEHLC_LLVM_BUILD}" "/scratch/staff/$ENV{USER}/llvm-project/build"
+  foreach(_cand "${AIEHLC_LLVM_SRC_DIR}/build" "$ENV{AIEHLC_LLVM_BUILD}"
                 "${_llvm_src_own}/build" "${_llvm_src_main19}/build" "${_llvm_src_sibling}/build" "/usr/local")
     if("${_cand}" STREQUAL "")
       continue()

@@ -967,14 +967,14 @@ design §22, skill **aiednnbatching**): resnet18 64.4 / mobilenet_v2 98.0 ms per
 **LLVM 24 is required** (the `.td` files use LLVM 24 TableGen options). A plain `cmake ..` finds it
 or builds it (CMakeLists.txt, main's auto-build made version-aware): `-DLLVM_INSTALL_DIR` / env first,
 an LLVM older than 24 there is skipped, then the first LLVM 24+ of
-`<main checkout>/thirdparty/llvm-project-24/build` (shared by every worktree), `$AIEHLC_LLVM_BUILD`,
-`/scratch/staff/$USER/llvm-project/build`, the tree's own `thirdparty/llvm-project-24/build`,
+`$AIEHLC_LLVM_SRC_DIR/build`, `<main checkout>/thirdparty/llvm-project-24/build` (shared by every
+worktree), `$AIEHLC_LLVM_BUILD`, the tree's own `thirdparty/llvm-project-24/build`,
 `thirdparty/llvm-project/build` (main's LLVM 19 location, left alone), `../llvm-project/build`,
 `/usr/local`; else `script/llvm/build.sh` builds the pinned commit `fb6414db` (`LLVM_REF`) into
 `thirdparty/llvm-project-24` (`-DAIEHLC_AUTO_BUILD_LLVM=OFF` only looks). `script/setup.sh` exports
-the same first LLVM 24+. Our own clone `/scratch/staff/$USER/llvm-project`
-(`source script/llvm_env.sh` / `llvm_env.csh`); `build/` is configured on
-it (the LLVM-19 tree is kept in `build_llvm19/`, `AIEHLC_BIN=` picks any binary for `aiehlc.sh`).
+the same first LLVM 24+. No site path is searched: point `AIEHLC_LLVM_SRC_DIR` (or
+`AIEHLC_LLVM_BUILD`) at a clone elsewhere (`source script/llvm_env.sh` / `llvm_env.csh`); `build/` is configured on
+one (the LLVM-19 tree is kept in `build_llvm19/`, `AIEHLC_BIN=` picks any binary for `aiehlc.sh`).
 Generated host/kernel/routing code was checked equivalent to LLVM 19's
 (`worklocal/llvm24cmp/run.sh`). Port traps (symbols with results, strict prop-dict, subview
 bounds, ...): skill **llvmupgrade**. Per-library routing (`__Runtime_init_mesh_partition_with`,
