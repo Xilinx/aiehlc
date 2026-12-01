@@ -61,7 +61,8 @@ std::vector<std::string> splitTop(const std::string &s) {
 }
 
 int elemBytesOf(const std::string &windowType) {
-    if (windowType.find("int16") != std::string::npos || windowType.find("bfloat16") != std::string::npos)
+    // "float16" before "float": a float16 / bfloat16 window is 16-bit, a float window 32-bit
+    if (windowType.find("int16") != std::string::npos || windowType.find("float16") != std::string::npos)
         return 2;
     if (windowType.find("int32") != std::string::npos || windowType.find("float") != std::string::npos ||
         windowType.find("cint16") != std::string::npos)

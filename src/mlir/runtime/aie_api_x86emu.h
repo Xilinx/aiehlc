@@ -25,6 +25,9 @@
 //   aie::exp2<T> (fp32 exp2, result converted to T), aie::inv (fp32 1/x) -- enough for an fp32-score
 //   online-softmax (flash) attention kernel.
 //   bfloat16 (global scalar type: fp32 upper half, round-to-nearest-even from float)
+//   float16 (IEEE half, round-to-nearest-even) and float: aie::mmul<M, K, N, float16, float16, accfloat>,
+//   aie::mmul<4, 8, 4, float, float, accfloat> (fp32 sums of fp32 products; the AIE2PS fp32 mmul is emulated
+//   through bf16 passes, so the core's result may differ in the last bits -- compare with a tolerance)
 // Anything else is a compile error in the harness -- extend this file.
 //
 // Alignment: load_v / store_v need the pointer aligned to the vector size
@@ -82,6 +85,56 @@ struct bfloat16 {
     }
 };
 static_assert(sizeof(bfloat16) == 2, "bfloat16 is a 16-bit type");
+
+// float16 (IEEE binary16, chess's native `float16` on AIE2p / AIE2PS): converted from float with round to
+// nearest even, overflow to inf, subnormals kept; to float exactly.
+struct float16 {
+    uint16_t bits = 0;
+    float16() = default;
+    float16(float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        const uint32_t sign = (u >> 16) & 0x8000u, ab = u & 0x7fffffffu;
+        if (ab >= 0x7f800000u) { // inf / NaN
+            bits = (uint16_t)(sign | 0x7c00u | (ab > 0x7f800000u ? 0x200u : 0u));
+            return;
+        }
+        if (ab >= 0x477ff000u) { // rounds to >= 65520: inf
+            bits = (uint16_t)(sign | 0x7c00u);
+            return;
+        }
+        if (ab < 0x38800000u) { // subnormal half (or zero): value / 2^-24, rounded to nearest even
+            float a;
+            std::memcpy(&a, &ab, 4);
+            const float q = a * 16777216.0f; // exact: a power-of-two scale
+            uint32_t m = (uint32_t)q;
+            const float rem = q - (float)m;
+            if (rem > 0.5f || (rem == 0.5f && (m & 1u)))
+                m++;
+            bits = (uint16_t)(sign | m);
+            return;
+        }
+        const uint32_t r = ab + 0xfffu + ((ab >> 13) & 1u); // RNE on the 13 dropped bits
+        bits = (uint16_t)(sign | ((r - 0x38000000u) >> 13));
+    }
+    operator float() const {
+        const uint32_t sign = (uint32_t)(bits & 0x8000u) << 16, e = (bits >> 10) & 0x1fu, m = bits & 0x3ffu;
+        uint32_t u;
+        if (e == 0x1f)
+            u = sign | 0x7f800000u | (m << 13);
+        else if (e)
+            u = sign | ((e + 112u) << 23) | (m << 13);
+        else {
+            const float f = (float)m / 16777216.0f;
+            std::memcpy(&u, &f, 4);
+            u |= sign;
+        }
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+};
+static_assert(sizeof(float16) == 2, "float16 is a 16-bit type");
 
 namespace aie {
 
@@ -227,7 +280,9 @@ template <class T> struct is_acc : std::false_type {};
 template <> struct is_acc<acc32> : std::true_type {};
 template <> struct is_acc<acc64> : std::true_type {};
 template <> struct is_acc<accfloat> : std::true_type {};
-template <class T> struct is_fp : std::bool_constant<std::is_floating_point<T>::value || std::is_same<T, bfloat16>::value> {};
+template <class T>
+struct is_fp : std::bool_constant<std::is_floating_point<T>::value || std::is_same<T, bfloat16>::value ||
+                                  std::is_same<T, float16>::value> {};
 } // namespace emu
 
 template <class T, unsigned N> auto zeros() {

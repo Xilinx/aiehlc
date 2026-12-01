@@ -4,7 +4,9 @@
 // The body of the 2 x 8 shared-operand GEMM (gemm_plan.cc, tutorial/perfoptmize steps 3-7): kernel,
 // launch and host driver. The entry file sets the pragmas and, optionally, the knobs (all have defaults):
 //   GP_M / GP_N / GP_K  C[M x N] = A[M x K] . B[N x K]^T                                  default 7680 x 512 x 2560
-//   GP_DTYPE  1 = int8 (int32 accumulate, low byte out), 2 = bf16 (fp32 accumulate, bf16 out)    default 1
+//   GP_DTYPE  1 = int8 (int32 accumulate, low byte out), 2 = bf16 (fp32 accumulate, bf16 out),
+//             3 = fp16 (fp32 accumulate, fp16 out), 4 = bf32 (bf16 in, fp32 accumulate and out),
+//             5 = fp32 (fp32 in / out, the core's fp32 mmul)                                      default 1
 //   GP_LAUNCHES  persistent launches; the steady figure is the median of launches 2 .. N           default 8
 //   GP_RING   A's MemTile FIFO ring depth (buffers of 2 chunks)   default: deepest <= 10 dividing the stream
 //   GP_KEEP   B held in the MemTiles across launches (weight-resident)   default: when B's slice fits a MemTile
@@ -26,9 +28,6 @@
 #ifndef GP_LAUNCHES
 #define GP_LAUNCHES 8
 #endif
-#ifndef GP_PARTS
-#define GP_PARTS 2
-#endif
 #ifndef GP_DEPTH
 #define GP_DEPTH 2 /* A / B {.depth}: chunk slots per core S2MM channel */
 #endif
@@ -45,14 +44,45 @@
 #ifndef GP_PART_START
 #define GP_PART_START 2 /* the partition's first column: the control-packet column, the mesh right of it */
 #endif
+// The layout over the mesh (any GP_HW_ROWS x GP_HW_COLS):
+//   1 = shared operands, 2 x 8 logical grid (A strips = row pairs, B strips = row parities; the two cores of a
+//       pair read one hosted chunk from each other's memory): exactly 4 mesh rows, >= 2 columns,
+//       N = 2 x columns x 64. Each stream feeds two cores, which is what reaches ~85 %.
+//   2 = row / column broadcast: core (pm, pn) computes rows pm * M / R .. of the columns pn * 64 .. + 64; A is one
+//       multicast stream per mesh row, B one per mesh column (held in a MemTile when its strip fits). Any
+//       R x C with R <= C (every square N x N), N = columns x 64. Each core takes both operands on its own two
+//       S2MM channels, so a 64 x 64 tile is stream-bound near 50 %.
+#ifndef GP_LAYOUT /* plain arithmetic (aiehlc reads macros from the text): 1 when rows == 4 and columns >= 2 */
+#define GP_LAYOUT (2 - (GP_HW_ROWS / 4) * (1 - 1 / GP_HW_COLS))
+#endif
+#ifndef GP_PARTS
+#if GP_LAYOUT == 1
+#define GP_PARTS 2
+#else
+#define GP_PARTS 1 /* one reader per copy: nobody to split the banks against */
+#endif
+#endif
 #include "simplegemm_peak.h"
 
-// Element bytes (int8 1, bf16 2). Ports and chunks are in BYTES: a chunk is KA_TM rows x KA_KC bytes for
-// both dtypes (int8: 128 elements of K, bf16: 64), so the dataflow plan moves the same blocks.
-#define GP_ES (GP_DTYPE)
-#define KA_TM 64
+// Element bytes of the inputs (GP_ES) and of C (GP_OES). Ports and chunks are in BYTES: a chunk is KA_TM rows
+// x KA_KC bytes for every dtype (int8: 128 elements of K, bf16 / fp16: 64, fp32: 32), so the dataflow plan
+// moves the same blocks; only the microkernel and the host see element types.
+// Plain arithmetic, not #if chains: aiehlc reads the port shapes from the source text (D = GP_DTYPE, 1 .. 5;
+// (D + 3) / 5 = [D >= 2], (D + 1) / 5 = [D >= 4], D / 5 = [D == 5]).
+#define GP_ES (1 + (GP_DTYPE + 3) / 5 + 2 * (GP_DTYPE / 5))        /* 1 2 2 2 4 */
+#define GP_OES (1 + (GP_DTYPE + 3) / 5 + 2 * ((GP_DTYPE + 1) / 5)) /* 1 2 2 4 4 */
+#ifndef GP_TM
+#define GP_TM 64 /* A and B chunks have the same rows (one chunk size in the dataflow plan) */
+#endif
+#define KA_TM GP_TM
 #define KA_TN 64
-#define KA_KC 128
+// K chunk in bytes: 128, or 64 when C is 4-byte (the 64 x 64 fp32 output tile is 16 KB, ping-pong 32 KB: the A / B
+// chunks halve so that the port buffers fit the core's buffer region)
+// (and the broadcast layout's float dtypes: its 3 ping-pong windows + the fp32 accumulator must fit a core)
+#define GP_KC_HALF                                                                                                     \
+    (((GP_DTYPE + 1) / 5) + ((GP_LAYOUT - 1) * ((GP_DTYPE + 3) / 5)) -                                                 \
+     ((GP_DTYPE + 1) / 5) * ((GP_LAYOUT - 1) * ((GP_DTYPE + 3) / 5)))
+#define KA_KC (128 - 64 * GP_KC_HALF)
 #define K4_KC 128
 #define GP_KCE (KA_KC / GP_ES)
 #define KA_K (GP_K * GP_ES)
@@ -63,7 +93,11 @@
 #define SH_R2 (KA_M / 2 / KA_TM)
 #define SH_NT2 (KA_N / (2 * GP_HW_COLS * KA_TN))
 #define SH_NK (KA_K / KA_KC)
+#if GP_LAYOUT == 1
 #define SH_TILES (SH_R2 * SH_NT2)
+#else
+#define SH_TILES (KA_M / GP_HW_ROWS / KA_TM) /* a core's row tiles (one 64-column tile per core) */
+#endif
 // A's ring: the deepest ring of up to 10 buffers (2 chunks each) that divides the chunk stream of a
 // column, tiles x K chunks (the dataflow plan's rule, plandma.cpp: (rounds x chunks) % (2 x ring) == 0).
 #define GP_RING_CHUNKS (SH_TILES * SH_NK)
@@ -94,7 +128,11 @@
 // re-read from DDR for every output tile ("[DataflowPlan] stream 1: ... streamed as memtile_ring").
 #define GP_MT_BYTES (512 * 1024)
 #define GP_A_RING_BYTES (GP_RING * 2 * KA_TM * KA_KC)
+#if GP_LAYOUT == 1
 #define GP_B_SLICE_BYTES (KA_N / GP_HW_COLS * KA_K)
+#else
+#define GP_B_SLICE_BYTES (KA_TN * KA_K) /* a mesh column's B strip */
+#endif
 #ifndef GP_KEEP
 #if GP_B_SLICE_BYTES <= GP_MT_BYTES
 #define GP_KEEP true
@@ -103,12 +141,24 @@
 #endif
 #endif
 
-#if GP_DTYPE != 1 && GP_DTYPE != 2
-#error "GP_DTYPE: 1 = int8, 2 = bf16"
+#if GP_DTYPE < 1 || GP_DTYPE > 5
+#error "GP_DTYPE: 1 = int8, 2 = bf16, 3 = fp16, 4 = bf32, 5 = fp32"
+#endif
+#if GP_DTYPE == 1
+static_assert(KA_TM == 64, "the int8 microkernel (gemm_plan_tile.h) is written for 64-row tiles");
 #endif
 static_assert(GP_M % (GP_HW_ROWS * KA_TM) == 0, "GP_M: whole 64-row tiles on every mesh row");
-static_assert(KA_M == GP_M && KA_N == GP_N, "shape must split into the 2 x 8 strips exactly");
+static_assert(KA_M == GP_M && KA_N == GP_N, "shape must split into the mesh's tiles exactly");
+static_assert(GP_HW_ROWS * GP_HW_COLS >= 2, "a 1 x 1 mesh is not supported: with one core the kernel analysis fits no "
+                                            "mesh axis, so no GEMM tiling / output gather is derived (hangs)");
+#if GP_LAYOUT == 1
+static_assert(GP_HW_ROWS == 4 && GP_HW_COLS >= 2, "layout 1 (shared 2 x 8) needs 4 mesh rows and >= 2 columns");
 static_assert(SH_NT2 == 1, "2 x 8 layout: N = 2 x mesh columns x 64 (one B tile per core)");
+#else
+static_assert(GP_LAYOUT == 2, "GP_LAYOUT: 1 = shared 2 x 8, 2 = row / column broadcast");
+static_assert(GP_HW_ROWS <= GP_HW_COLS, "layout 2: A's row streams are staged in column r -- rows <= columns");
+static_assert(KA_NT == 1, "layout 2: N = mesh columns x 64 (one B tile per core)");
+#endif
 static_assert(GP_K % GP_KCE == 0 && KA_K % KA_KC == 0, "K % KC == 0 (whole chunks)");
 static_assert(GP_RING_CHUNKS % (2 * GP_RING) == 0, "A ring must divide the chunk stream (tiles x K chunks)");
 static_assert(SH_NK >= 2, "the chunk pipeline needs at least 2 K chunks");
@@ -118,6 +168,7 @@ static_assert(GP_LAUNCHES >= 2, "GP_LAUNCHES >= 2 (launch 1 loads the kernel)");
 
 // AIEHLC_KERNEL_PROLOGUE_BEGIN
 #include "gemm_plan_tile.h"
+#include "gemm_plan_fp.h"
 // AIEHLC_KERNEL_PROLOGUE_END
 
 // One body for the core and for the compiler's x86 trace: every operand block comes from
@@ -125,8 +176,28 @@ static_assert(GP_LAUNCHES >= 2, "GP_LAUNCHES >= 2 (launch 1 loads the kernel)");
 // shared ports from the dataflow plan's hosted slots (locks, slot rotation, bank-split parts).
 __global__ void gemm_ka(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M, KA_K>> a,
                         aie::port<input_window_int8 *, aie::WEIGHTS, aie::shape<KA_N, KA_K>> b,
-                        aie::port<output_window_int8 *, aie::OFM, aie::shape<KA_M, KA_N * GP_ES>> c) {
+                        aie::port<output_window_int8 *, aie::OFM, aie::shape<KA_M, KA_N * GP_OES>> c) {
 // How A and B travel (the dataflow the compiler builds; see the file header).
+#if GP_LAYOUT == 2 /* one multicast stream per mesh row (A) / column (B); the axis follows the blocks */
+#define OPTS_A                                                                                                         \
+    {                                                                                                                  \
+        .depth = GP_DEPTH, .share = aie::share::broadcast, .stage = aie::stage::memtile_ring, .ring = GP_RING,         \
+        .parts = GP_PARTS, .align = 64                                                                                 \
+    }
+#if GP_B_RING > 0 || !GP_KEEP
+#define OPTS_B                                                                                                         \
+    {                                                                                                                  \
+        .depth = GP_DEPTH, .share = aie::share::broadcast, .stage = aie::stage::memtile_ring, .ring = 2,               \
+        .parts = GP_PARTS, .align = 64                                                                                 \
+    }
+#else
+#define OPTS_B                                                                                                         \
+    {                                                                                                                  \
+        .depth = GP_DEPTH, .share = aie::share::broadcast, .stage = aie::stage::memtile, .keep = true,                 \
+        .parts = GP_PARTS, .align = 64                                                                                 \
+    }
+#endif
+#else
 #define OPTS_A                                                                                                         \
     {                                                                                                                  \
         .depth = GP_DEPTH, .share = aie::share::neighbor, .stage = aie::stage::memtile_ring, .ring = GP_RING,          \
@@ -145,6 +216,15 @@ __global__ void gemm_ka(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M
         .parts = GP_PARTS, .align = 64                                                                                 \
     }
 #endif
+#endif /* GP_LAYOUT */
+// A core's output tiles: (row of A, row of B) of tile t
+#if GP_LAYOUT == 1 /* 2 x 8 logical grid on the 4-row mesh: core (pm, pn) computes A strip sa x B strip sb */
+#define GP_AROW(t) ((pm >> 1) * (KA_M / 2) + (t) * KA_TM)
+#define GP_BROW (pn + GP_HW_COLS * (pm & 1)) * KA_TN
+#else /* core (pm, pn): rows pm * M / R .., columns pn * 64 .. */
+#define GP_AROW(t) (pm * (KA_M / GP_HW_ROWS) + (t) * KA_TM)
+#define GP_BROW (pn * KA_TN)
+#endif
 // boundary into chunk k: chunk k is taken before chunk k - 1 is given back (blocks 14 / 15 of chunk
 // k - 1 run with chunk k's first operands prefetched)
 #define GEMM_NEXT_CHUNK(k)                                                                                             \
@@ -160,11 +240,14 @@ __global__ void gemm_ka(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M
     }
 #if GP_DTYPE == 1
     typedef aie::mmul<8, 8, 8, int8_t, int8_t> KaMM4; // one mac_8x8_8x8: 512 int8 MAC / cycle
-    // 2 x 8 logical grid on the 4 x 4 mesh: core (pm, pn) computes A strip sa x B strip sb.
     const int pm = aie::program_id(0), pn = aie::program_id(1);
-    const int sa = pm >> 1, sb = pn + GP_HW_COLS * (pm & 1), brow = sb * KA_TN;
+    const int brow = GP_BROW;
+#if GP_LAYOUT == 1
     // The two cores reading one block walk its two parts in opposite order (different memory banks).
     const int pa = pm & 1, pb = pm >> 1, swz = (pa << 3) ^ (pb << 1);
+#else
+    const int pa = 0, pb = 0, swz = 0; // each core has its own copy
+#endif
     alignas(8192) static int32_t acc[KA_TM * KA_TN];
     int32_t *__restrict ae = acc, *__restrict ao = acc + 2048;
     int arow = 0;
@@ -175,7 +258,7 @@ __global__ void gemm_ka(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M
     const int8_t *aY, *aX, *bY, *bYo, *bX, *bXo;
     int dA;
     for (int t = 0; t < SH_TILES; t++) {
-        arow = sa * (KA_M / 2) + t * KA_TM;
+        arow = GP_AROW(t);
         int8_t *__restrict y = aie::store_buffer(c, {arow, brow}, {KA_TM, KA_TN}, {.align = 64});
         const int8_t *Al, *Ah, *Bl, *Bh;
         {
@@ -206,84 +289,42 @@ __global__ void gemm_ka(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M
         aie::commit(c);
     }
 #else
-    // bf16 (correctness first, as peak_bf16.cc): plain aie::mmul<8, 8, 8, bfloat16, bfloat16, accfloat>
-    // 2 x 2 blocks over the 64 x 64 tile, fp32 partial sums in core memory between chunks, bf16 out at
-    // the last chunk. Same ports, chunks and dataflow as int8 (KA_KC bytes = GP_KCE elements of K).
-    typedef aie::mmul<8, 8, 8, bfloat16, bfloat16, accfloat> BfMM;
-    // fp32 -> bf16 rounds by the core's rounding mode, which starts as floor: round to nearest even, as the
-    // reference does (gplan_ref.h "bf16cmp"; floor is one bf16 ulp off on half the outputs)
+    // Floating point (gemm_plan_fp.h): same ports, chunks and dataflow as int8 (KA_KC bytes = GP_KCE elements)
+    // fp32 -> bf16 / fp16 rounds by the core's rounding mode, which starts as floor: round to nearest even, as
+    // the reference does (gplan_ref.h; floor is one ulp off on half the outputs)
     aie::set_rounding(aie::rounding_mode::conv_even);
     const int pm = aie::program_id(0), pn = aie::program_id(1);
-    const int sa = pm >> 1, sb = pn + GP_HW_COLS * (pm & 1), brow = sb * KA_TN;
-    // The fp32 partial sums across the K chunks. When they do not fit next to the core's windows the
-    // dataflow plan holds them in the memory it owns (AIEHLC_PLAN_ACC, one chunk slot per channel instead
-    // of two; build log "[DataflowPlan] core memory: ..."); otherwise -- and in the x86 trace -- a static.
-#if defined(AIEHLC_PLAN_ACC)
+    const int brow = GP_BROW;
+#if GP_OES == 4
+    // C is fp32: the partial sums live in the output tile itself (held for the whole tile)
+#elif defined(AIEHLC_PLAN_ACC)
+    // The fp32 partial sums across the K chunks. When they do not fit next to the core's windows the dataflow
+    // plan holds them in the memory it owns (AIEHLC_PLAN_ACC, one chunk slot per channel instead of two; build
+    // log "[DataflowPlan] core memory: ..."); otherwise -- and in the x86 trace -- a static.
     float *const facc = (float *)AIEHLC_PLAN_ACC;
 #else
     alignas(8192) static float facc[KA_TM * KA_TN];
 #endif
 #if GP_PARTS == 2
-#define BF_PART(x, i) ((const bfloat16 *)(x).part(i))
+#define BF_PART(x, i) ((const GpIn *)(x).part(i))
 #else
-#define BF_PART(x, i) ((const bfloat16 *)(x) + (i) * (KA_TM / 2 * GP_KCE))
+#define BF_PART(x, i) ((const GpIn *)(x) + (i) * (KA_TM / 2 * GP_KCE))
 #endif
-// 8 x 8 operand block (row block r of the chunk, k block kb): row blocks 0 .. 3 in part 0, 4 .. 7 in part 1
-#define BF_OP(p0, p1, r, kb) (((r) / (KA_TM / 16) ? (p1) : (p0)) + (((r) % (KA_TM / 16)) * (GP_KCE / 8) + (kb)) * 64)
     for (int t = 0; t < SH_TILES; t++) {
-        const int arow = sa * (KA_M / 2) + t * KA_TM;
-        bfloat16 *__restrict y =
-            (bfloat16 *)aie::store_buffer(c, {arow, brow * GP_ES}, {KA_TM, KA_TN * GP_ES}, {.align = 64});
+        const int arow = GP_AROW(t);
+        int8_t *__restrict yb =
+            (int8_t *)aie::store_buffer(c, {arow, brow * GP_OES}, {KA_TM, KA_TN * GP_OES}, {.align = 64});
+#if GP_OES == 4
+        float *const F = (float *)yb;
+#else
+        float *const F = facc;
+#endif
         for (int k = 0; k < SH_NK; k++) {
             auto xa = aie::load_buffer(a, {arow, k * KA_KC}, {KA_TM, KA_KC}, OPTS_A);
             auto xb = aie::load_buffer(b, {brow, k * KA_KC}, {KA_TN, KA_KC}, OPTS_B);
-            const bfloat16 *a0p = BF_PART(xa, 0), *a1p = BF_PART(xa, 1);
-            const bfloat16 *b0p = BF_PART(xb, 0), *b1p = BF_PART(xb, 1);
-            for (int mi = 0; mi < KA_TM / 8; mi += 2)
-                for (int ni = 0; ni < KA_TN / 8; ni += 2) {
-                    float *f00 = facc + (mi * (KA_TN / 8) + ni) * 64, *f01 = f00 + 64;
-                    float *f10 = f00 + (KA_TN / 8) * 64, *f11 = f10 + 64;
-                    BfMM c00, c01, c10, c11;
-                    if (k == 0) {
-                        const aie::accum<accfloat, 64> z = aie::zeros<accfloat, 64>();
-                        c00 = BfMM(z);
-                        c01 = BfMM(z);
-                        c10 = BfMM(z);
-                        c11 = BfMM(z);
-                    } else {
-                        aie::accum<accfloat, 64> q0, q1, q2, q3;
-                        q0.from_vector(aie::load_v<64>(f00));
-                        q1.from_vector(aie::load_v<64>(f01));
-                        q2.from_vector(aie::load_v<64>(f10));
-                        q3.from_vector(aie::load_v<64>(f11));
-                        c00 = BfMM(q0);
-                        c01 = BfMM(q1);
-                        c10 = BfMM(q2);
-                        c11 = BfMM(q3);
-                    }
-                    for (int kb = 0; kb < GP_KCE / 8; kb++) {
-                        const aie::vector<bfloat16, 64> va0 = aie::load_v<64>(BF_OP(a0p, a1p, mi, kb));
-                        const aie::vector<bfloat16, 64> va1 = aie::load_v<64>(BF_OP(a0p, a1p, mi + 1, kb));
-                        const aie::vector<bfloat16, 64> vb0 = aie::load_v<64>(BF_OP(b0p, b1p, ni, kb));
-                        const aie::vector<bfloat16, 64> vb1 = aie::load_v<64>(BF_OP(b0p, b1p, ni + 1, kb));
-                        c00.mac(va0, vb0);
-                        c01.mac(va0, vb1);
-                        c10.mac(va1, vb0);
-                        c11.mac(va1, vb1);
-                    }
-                    if (k == SH_NK - 1) { // C tile [mi][ni][8 m][8 n], bf16 (RNE)
-                        bfloat16 *o = y + (mi * (KA_TN / 8) + ni) * 64;
-                        aie::store_v(o, c00.to_vector<bfloat16>());
-                        aie::store_v(o + 64, c01.to_vector<bfloat16>());
-                        aie::store_v(o + (KA_TN / 8) * 64, c10.to_vector<bfloat16>());
-                        aie::store_v(o + (KA_TN / 8) * 64 + 64, c11.to_vector<bfloat16>());
-                    } else {
-                        aie::store_v(f00, c00.to_vector<float>());
-                        aie::store_v(f01, c01.to_vector<float>());
-                        aie::store_v(f10, c10.to_vector<float>());
-                        aie::store_v(f11, c11.to_vector<float>());
-                    }
-                }
+            const GpIn *a0p = BF_PART(xa, 0), *a1p = BF_PART(xa, 1);
+            const GpIn *b0p = BF_PART(xb, 0), *b1p = BF_PART(xb, 1);
+            gp_fp_chunk(F, yb, a0p, a1p, b0p, b1p, k); // gemm_plan_fp.h
             aie::release(a);
             aie::release(b);
         }
@@ -307,31 +348,43 @@ static void gemm_ka_run(int8_t *A, int8_t *B, int8_t *C) {
     gemm_ka<<<mesh>>>(A, B, C);
 }
 
-// Host element type: int8, or the bf16 bit pattern (gplan_ref.h: data, sampling, reference, crc32).
+// Host element types: int8, the bf16 / fp16 bit pattern, or float (gplan_ref.h: data, sampling, reference,
+// crc32). Peak MAC / cycle / core: int8 one mac_8x8_8x8 (512), bf16 / fp16 two mac_4x8_8x8 (256), fp32 one
+// mac_4x8_8x4_fp32 per cycle (128; the instruction's MACs -- the core's emulated fp32 path, see README).
 #include "gplan_ref.h"
-#if GP_DTYPE == 2
-typedef uint16_t gp_elem_t;
-#define GP_REF_DTYPE GPREF_BF16
-#define GP_MAC_PER_CYC 256
-#else
+#if GP_DTYPE == 1
 typedef int8_t gp_elem_t;
 #define GP_REF_DTYPE GPREF_INT8
 #define GP_MAC_PER_CYC 512
+#elif GP_DTYPE == 5
+typedef float gp_elem_t;
+#define GP_REF_DTYPE GPREF_FP32
+#define GP_MAC_PER_CYC 128
+#else
+typedef uint16_t gp_elem_t;
+#define GP_REF_DTYPE (GP_DTYPE == 2 ? GPREF_BF16 : GP_DTYPE == 3 ? GPREF_FP16 : GPREF_BF32)
+#define GP_MAC_PER_CYC 256
+#endif
+#if GP_DTYPE == 5
+#define GP_PACK_BR 4 /* the microkernel's mmul block rows (A) / columns (B) */
+#else
+#define GP_PACK_BR 8
 #endif
 
 // [rows][K] row-major -> every (br x GP_KCE) chunk's elements in mmul operand order, placed where the
-// chunk's DMA reads them (row r0 + p / GP_KCE, column k0 + p % GP_KCE for chunk element p).
-// kn = 0: [mi][kb][8 row][8 k] (A); kn = 1: [ni][kb][8 k][8 row] (B).
+// chunk's DMA reads them (row r0 + p / GP_KCE, column k0 + p % GP_KCE for chunk element p). Blocks of
+// BR rows x 8 k (BR = GP_PACK_BR: 8, or 4 for fp32's mmul<4, 8, 4>):
+// kn = 0: [mi][kb][BR row][8 k] (A); kn = 1: [ni][kb][8 k][BR row] (B, its rows are C's columns).
 static void ka_pack(const gp_elem_t *src, gp_elem_t *dst, long rows, long K, int br, int kn) {
-    const int kb = GP_KCE / 8;
+    const int kb = GP_KCE / 8, BR = GP_PACK_BR;
     for (long r0 = 0; r0 < rows; r0 += br)
         for (long k0 = 0; k0 < K; k0 += GP_KCE)
-            for (int ti = 0; ti < br / 8; ti++)
+            for (int ti = 0; ti < br / BR; ti++)
                 for (int ki = 0; ki < kb; ki++)
-                    for (int u = 0; u < 8; u++)
-                        for (int v = 0; v < 8; v++) {
-                            const long r = r0 + ti * 8 + (kn ? v : u), k = k0 + ki * 8 + (kn ? u : v);
-                            const long p = (long)(ti * kb + ki) * 64 + u * 8 + v;
+                    for (int u = 0; u < (kn ? 8 : BR); u++)
+                        for (int v = 0; v < (kn ? BR : 8); v++) {
+                            const long r = r0 + ti * BR + (kn ? v : u), k = k0 + ki * 8 + (kn ? u : v);
+                            const long p = (long)(ti * kb + ki) * (BR * 8) + u * (kn ? BR : 8) + v;
                             dst[(r0 + p / GP_KCE) * K + k0 + p % GP_KCE] = src[r * K + k];
                         }
 }
@@ -402,23 +455,40 @@ static int gp_uncached(const void *p, size_t bytes) {
 }
 
 // golden: C as the cores wrote it (tile-major, output_tile_major) -> element (i, j); out_crc over the
-// board's values in the sample order (int8: 1 byte, bf16: 2 bytes little-endian)
+// board's values in the sample order (int8: 1 byte, bf16 / fp16: 2 bytes, bf32 / fp32: 4 bytes little-endian)
 typedef struct {
-    const gp_elem_t *Ct;
+    const void *Ct;
     uint32_t crc;
 } gp_got_ctx;
 static int32_t gp_got(void *vctx, long i, long jj) {
     gp_got_ctx *x = (gp_got_ctx *)vctx;
-    const long R = SH_R2 * SH_NT2, blk = KA_TM * KA_TN, nti = KA_TN / 8;
-    const long h = i / (KA_M / 2), s = (i % (KA_M / 2)) / KA_TM, rr = i % KA_TM;
+    const long R = SH_TILES, blk = KA_TM * KA_TN, nti = KA_TN / 8, rr = i % KA_TM;
+#if GP_LAYOUT == 1
+    const long h = i / (KA_M / 2), s = (i % (KA_M / 2)) / KA_TM;
     const long nt2 = SH_NT2, sj = jj / (KA_TN * nt2), nt = (jj % (KA_TN * nt2)) / KA_TN, cj = jj % KA_TN;
     const long pn = sj % GP_HW_COLS, pm = 2 * h + sj / GP_HW_COLS;
+#else
+    const long pm = i / (KA_M / GP_HW_ROWS), s = (i % (KA_M / GP_HW_ROWS)) / KA_TM, nt2 = 1, nt = 0;
+    const long pn = jj / KA_TN, cj = jj % KA_TN;
+#endif
+#if GP_DTYPE == 1
     const long q = ((rr / 8) * nti + cj / 8) * 64 + (rr % 8) * 8 + cj % 8;
-    const gp_elem_t g = x->Ct[((pm * GP_HW_COLS + pn) * R + s * nt2 + nt) * blk + q];
-#if GP_DTYPE == 2
+#else /* float tiles: [mi][ni][BR m][BR n] blocks */
+    (void)nti;
+    const long BR = GP_PACK_BR;
+    const long q = ((rr / BR) * (KA_TN / BR) + cj / BR) * (BR * BR) + (rr % BR) * BR + cj % BR;
+#endif
+    const long e = ((pm * GP_HW_COLS + pn) * R + s * nt2 + nt) * blk + q;
+#if GP_OES == 4
+    const uint32_t g = ((const uint32_t *)x->Ct)[e];
+    x->crc = gpref_crc32_u32le(x->crc, g);
+    return (int32_t)g;
+#elif GP_OES == 2
+    const uint16_t g = ((const uint16_t *)x->Ct)[e];
     x->crc = gpref_crc32_u16le(x->crc, g);
     return (int32_t)g;
 #else
+    const int8_t g = ((const int8_t *)x->Ct)[e];
     const uint8_t gb = (uint8_t)g;
     x->crc = gpref_crc32_upd(x->crc, &gb, 1);
     return (int32_t)g;
@@ -430,9 +500,10 @@ int main() {
     const int launches = GP_LAUNCHES;
     const char *dts = gpref_dtype(GP_REF_DTYPE);
     printf("=== gemm_plan: C[%ld x %ld] = A[%ld x %ld] . B^T, %s, 2 x 8 shared operands from the dmaphop "
-           "dataflow plan, %.3f GMAC, %d tiles / core, %d K chunks, B keep %d ===\n",
-           M, N, M, K, dts, (double)M * N * K / 1e9, (int)SH_TILES, (int)SH_NK, (int)(GP_KEEP));
-    const size_t abytes = (size_t)M * K * GP_ES, bbytes = (size_t)N * K * GP_ES, cbytes = (size_t)M * N * GP_ES;
+           "dataflow plan, %.3f GMAC, %d tiles / core, %d K chunks, B keep %d, mesh %d x %d, layout %d ===\n",
+           M, N, M, K, dts, (double)M * N * K / 1e9, (int)SH_TILES, (int)SH_NK, (int)(GP_KEEP), GP_HW_ROWS, GP_HW_COLS,
+           GP_LAYOUT);
+    const size_t abytes = (size_t)M * K * GP_ES, bbytes = (size_t)N * K * GP_ES, cbytes = (size_t)M * N * GP_OES;
     gp_elem_t *A = (gp_elem_t *)malloc(abytes), *B = (gp_elem_t *)malloc(bbytes);
     gp_elem_t *Ap = (gp_elem_t *)malloc(abytes), *Bp = (gp_elem_t *)malloc(bbytes);
     int8_t *A2 = (int8_t *)__Runtime_alloc_uncached(abytes), *B2 = (int8_t *)__Runtime_alloc_uncached(bbytes);
@@ -448,10 +519,30 @@ int main() {
     const int unc = gp_uncached(A2, abytes) && gp_uncached(B2, bbytes) && gp_uncached(Ct, cbytes);
     printf("UNCACHED ok=%d A=%d B=%d C=%d (A %zu B %zu C %zu bytes)\n", unc, gp_uncached(A2, abytes),
            gp_uncached(B2, bbytes), gp_uncached(Ct, cbytes), abytes, bbytes, cbytes);
-#if GP_DTYPE == 2
-    gpref_init_bf16(A, B, M, N, K);
-#else
-    gpref_init_i8(A, B, M, N, K);
+    gpref_init(GP_REF_DTYPE, A, B, M, N, K);
+#if defined(GP_A_SRC_KM) || defined(GP_B_SRC_KN)
+    // The source (hip2aie) kept A as K x M / B as K x N: the host transposes it into the ports' [M][K] / [N][K]
+    // once, outside the timed launches -- an element transpose is not a DMA operation.
+    {
+        gp_elem_t *T = (gp_elem_t *)malloc((M > N ? M : N) * K * sizeof(gp_elem_t));
+#ifdef GP_A_SRC_KM
+        for (long r = 0; r < M; r++) /* the source's K x M A ... */
+            for (long q = 0; q < K; q++)
+                T[q * M + r] = A[r * K + q];
+        for (long q = 0; q < K; q++) /* ... transposed by the host */
+            for (long r = 0; r < M; r++)
+                A[r * K + q] = T[q * M + r];
+#endif
+#ifdef GP_B_SRC_KN
+        for (long r = 0; r < N; r++)
+            for (long q = 0; q < K; q++)
+                T[q * N + r] = B[r * K + q];
+        for (long q = 0; q < K; q++)
+            for (long r = 0; r < N; r++)
+                B[r * K + q] = T[q * N + r];
+#endif
+        free(T);
+    }
 #endif
     const uint32_t in_crc = gpref_in_crc(GP_REF_DTYPE, A, B, M, N, K);
     // A / B pre-pack on the host, outside the timed launches (a GAP: .1.3 moves it to BDs or counts it)
@@ -512,7 +603,7 @@ int main() {
            theory_ms > 0 ? 100.0 * theory_ms / med : 0.0, aie_clk, st[0],
            theory_ms > 0 ? 100.0 * theory_ms / st[0] : 0.0);
     Xil_DCacheInvalidateRange((UINTPTR)Ct, cbytes);
-    gp_got_ctx gx = {(const gp_elem_t *)Ct, 0xFFFFFFFFu};
+    gp_got_ctx gx = {(const void *)Ct, 0xFFFFFFFFu};
     const gpref_res_t r = gpref_check(GP_REF_DTYPE, A, B, M, N, K, gp_got, &gx);
     const uint32_t out_crc = gx.crc ^ 0xFFFFFFFFu;
 #if GP_DTYPE == 2 && defined(GP_DEBUG_MAP) /* debug: which outputs are right, per row 0 / 7 / 64 / 2048 */
@@ -560,6 +651,8 @@ int main() {
     if (r.bad)
         printf("MISMATCH first C[%ld][%ld]: got %d want %d (rule %s)\n", r.first_bad_i, r.first_bad_j, (int)r.first_got,
                (int)r.first_want, gpref_rule(GP_REF_DTYPE));
+    if (GP_REF_DTYPE == GPREF_BF32 || GP_REF_DTYPE == GPREF_FP32)
+        printf("GPLAN err_ratio=%.4f (max |got - ref| / tolerance, rule %s)\n", r.err_ratio, gpref_rule(GP_REF_DTYPE));
     printf("GOLDEN %s shape=%ldx%ldx%ld dtype=%s launch=%d checked=%ld bad=%ld in_crc=%08x ref_crc=%08x out_crc=%08x\n",
            r.pass ? "PASS" : "FAIL", M, N, K, dts, launches, r.checked, r.bad, (unsigned)in_crc, (unsigned)r.ref_crc,
            (unsigned)out_crc);

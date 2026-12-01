@@ -173,7 +173,16 @@ files unchanged). Does not fit (bf16: the output windows are twice the int8 ones
 the memory it owns -- one chunk slot per channel instead of `slots` -- and places the accumulator after
 the slots, `AIEHLC_PLAN_ACC` (core address) / `AIEHLC_PLAN_ACC_BYTES` / `AIEHLC_PLAN_DM_FREE` in
 `aiehlc_plan.h`; the kernel uses it when defined (`gemm_plan_body.cc` bf16: `facc`). Still short: a build
-error naming the accumulator and the bytes missing.
+error naming the accumulator and the bytes missing. A 4-byte output (fp32 C: gemm_plan bf32 / fp32) needs no
+accumulator at all: when an output buffer (`buf_out*`) is at least the accumulator's size the kernel keeps the
+partial sums in the output tile it holds for the whole tile (`... the K accumulator (16384 B) is the output
+block`); int8 / 16-bit outputs are smaller, so their builds are unchanged.
+
+**Plan-fed core windows** (`flowtransfer_kernel.cpp`): a port the plan feeds keeps its copy (`slots` traced
+blocks) in the stand-in windows; when they cannot hold it they are sized from the plan. The capacity is
+`(buffers - 1) x round32(size) + size` -- each buffer 4-byte rounded and 32-byte aligned, the last one ending
+at its size. (Counting `buffers x round32(size)` accepted a 3 x 3 mesh's 2 x 8188 B windows as 16384 B and the
+copy of 2 x 8192 B failed later in `assignCopyCores`.)
 
 Limits (errors name them): two shared operands (A ring, B resident or ring), every stream the same reader
 count (4 mesh rows), columns >= A strips, N = 2C block rows (one n tile per core), output tiles per
