@@ -6,7 +6,6 @@
 // pack A / B as the host does, slice each round's windows as the DMA delivers them, run the core rounds,
 // compare C with the f32 reference.
 #include "aie_api_x86emu.h"
-using aie::accfloat;
 using aie::bfloat16;
 #include <cmath>
 #include <vector>
