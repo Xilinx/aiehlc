@@ -515,9 +515,17 @@ if [ "$COMPILE_AIELIB_ONLY" -eq 0 ] && [ -z "$runtime_source_file" ]; then
     return 0
 fi
 
-# Convert runtime_source_file to absolute path (resolve relative to AIEHLC_DIR)
+# Convert runtime_source_file to an absolute path: relative to AIEHLC_DIR, else to the cwd
 if [ -n "$runtime_source_file" ] && [[ "$runtime_source_file" != /* ]]; then
-    runtime_source_file="$(cd "${AIEHLC_DIR}" && cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
+    if [ -f "${AIEHLC_DIR}/${runtime_source_file}" ]; then
+        runtime_source_file="$(cd "${AIEHLC_DIR}" && cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
+    elif [ -f "$runtime_source_file" ]; then
+        runtime_source_file="$(cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
+    fi
+fi
+if [ -n "$runtime_source_file" ] && [ ! -f "$runtime_source_file" ]; then
+    echo "Error: --runtime-source-file $runtime_source_file not found (relative paths resolve against ${AIEHLC_DIR}, then the current directory)."
+    return 1
 fi
 
 if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
