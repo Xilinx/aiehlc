@@ -162,3 +162,6 @@ src/aietensorop/conv2dstem/test_conv2d_vec.cc
 # per-user Claude Code settings (permissions, local paths)
 .claude/settings.local.json
 download/
+# setup.sh toolchain choice and AIE license check (script/vitis_select.sh)
+/.aiehlc_toolchain
+/.aiehlc_aie_license_ok
