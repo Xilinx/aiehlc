@@ -1,75 +1,22 @@
 /******************************************************************************
 * Copyright (c) 2014 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (C) 2022 - 2023 Advanced Micro Devices, Inc.  All rights reserved.
+* Copyright (C) 2022 - 2026 Advanced Micro Devices, Inc.  All rights reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
+
+#ifndef XCSUDMA_H_
+/** @brief Include guard for the CSU DMA driver header. */
+#define XCSUDMA_H_
 
 /*****************************************************************************/
 /**
 * @file xcsudma.h
-* @addtogroup Overview
+* @addtogroup csuma_api CSUDMA APIs
 * @{
-* @details
 *
-* The CSU_DMA is present inside CSU (Configuration Security Unit) module which
-* is located within the Low-Power Subsystem (LPS) internal to the PS.
-* CSU_DMA allows the CSU to move data efficiently between the memory (32 bit
-* AXI interface) and the CSU stream peripherals (SHA, AES and PCAP) via Secure
-* Stream Switch (SSS).
+* @brief Defines the CSU DMA, PMC DMA, and ASU DMA driver interface.
 *
-* The CSU_DMA is a 2 channel simple DMA, allowing separate control of the SRC
-* (read) channel and DST (write) channel. The DMA is effectively able to
-* transfer data:
-*	- From PS-side to the SSS-side (SRC DMA only).
-*	- From SSS-side to the PS-side (DST DMA only).
-*	- Simultaneous PS-side to SSS_side and SSS-side to the PS-side.
-*
-* <b>Initialization & Configuration</b>
-*
-* The device driver enables higher layer software (e.g., an application) to
-* communicate to the CSU_DMA core.
-*
-* XCsuDma_CfgInitialize() API is used to initialize the CSU_DMA core.
-* The user needs to first call the XCsuDma_LookupConfig() API which returns
-* the Configuration structure pointer which is passed as a parameter to the
-* XCsuDma_CfgInitialize() API.
-*
-* <b> Reset </b>
-* This driver will not support handling of CRP PDMA Reset in case of PMCDMA
-* inorder to support multiple level of handoff's. User needs to call
-* the XCsuDma_PmcReset() API before performing any driver operation to make
-* sure PMCDMA is in proper state.
-*
-* <b> Interrupts </b>
-* This driver will not support handling of interrupts user should write handler
-* to handle the interrupts.
-*
-* <b> Virtual Memory </b>
-*
-* This driver supports Virtual Memory. The RTOS is responsible for calculating
-* the correct device base address in Virtual Memory space.
-*
-* <b> Threads </b>
-*
-* This driver is not thread safe. Any needs for threads or thread mutual
-* exclusion must be satisfied by the layer above this driver.
-*
-* <b> Asserts </b>
-*
-* Asserts are used within all Xilinx drivers to enforce constraints on argument
-* values. Asserts can be turned off on a system-wide basis by defining, at
-* compile time, the NDEBUG identifier. By default, asserts are turned on and it
-* is recommended that users leave asserts on during development.
-*
-* <b> Building the driver </b>
-*
-* The XCsuDma driver is composed of several source files. This allows the user
-* to build and link only those parts of the driver that are necessary.
-*
-* This section contains identifiers and register-level driver functions (or
-* macros), range macros, structure typedefs that can be used to access the
-* Xilinx CSU_DMA core instance.
-*
+* Driver for CSU DMA, PMC DMA, and ASU DMA cores.
 *
 * <pre>
 * MODIFICATION HISTORY:
@@ -109,13 +56,11 @@
 * 1.14	ab	01/16/23 Added Xil_PlmStubHandler() to XCsuDma_WaitForDone.
 * 1.14	ab	01/18/23 Added byte-aligned transfer API for VERSAL_NET devices.
 * 1.14  adk     04/14/23 Added support for system device-tree flow.
+* 2.0   sd      11/10/25 Added support for VERSAL_2VP_P devices.
 * </pre>
 *
 ******************************************************************************/
 
-#ifndef XCSUDMA_H_
-#define XCSUDMA_H_	/**< Prevent circular inclusions
-			  *  by using protection macros */
 
 #ifdef __cplusplus
 extern "C" {
@@ -134,31 +79,27 @@ extern "C" {
 /************************** Constant Definitions *****************************/
 
 /**
- * This typedef contains CSU_DMA Channel Types.
+ * @brief Defines CSU DMA channel types.
  */
 typedef enum {
 	XCSUDMA_SRC_CHANNEL = 0U,	/**< Source Channel of CSU_DMA */
 	XCSUDMA_DST_CHANNEL		/**< Destination Channel of CSU_DMA */
 }XCsuDma_Channel;
-/*@}*/
 
 /**
- * This typedef contains CSU_DMA Pause Types.
+ * @brief Defines CSU DMA pause types.
  */
 typedef enum {
-	XCSUDMA_PAUSE_MEMORY,		/**< Pauses memory data transfer
-					  *  to/from CSU_DMA */
-	XCSUDMA_PAUSE_STREAM,		/**< Pauses stream data transfer
-					  *  to/from CSU_DMA */
+	XCSUDMA_PAUSE_MEMORY,  /**< Pauses memory data transfer. */
+	XCSUDMA_PAUSE_STREAM   /**< Pauses stream data transfer. */
 }XCsuDma_PauseType;
 
-/*@}*/
 
 
 /** @name Ranges of Size
  * @{
  */
-#ifdef VERSAL_NET
+#if (defined(VERSAL_NET) || defined(VERSAL_2VP_P))
 #define XCSUDMA_SIZE_MAX 0x1FFFFFFFU	/**< Maximum allowed no of bytes */
 #else
 #define XCSUDMA_SIZE_MAX 0x07FFFFFFU	/**< Maximum allowed no of words */
@@ -167,19 +108,17 @@ typedef enum {
 #define XCSUDMA_DMATYPEIS_CSUDMA 	0U	/**< DMA is CSUDMA  */
 #define XCSUDMA_DMATYPEIS_PMCDMA0	1U	/**< DMA is PMCDMA0 */
 #define XCSUDMA_DMATYPEIS_PMCDMA1	2U	/**< DMA is PMCDMA1 */
+#define XCSUDMA_DMATYPEIS_ASUDMA0	3U	/**< DMA is ASUDMA0 */
+#define XCSUDMA_DMATYPEIS_ASUDMA1	4U	/**< DMA is ASUDMA1 */
 
-/*@}*/
+/** @} */
 
 /***************** Macros (Inline Functions) Definitions *********************/
 
 /*****************************************************************************/
 /**
-*
-* This function resets the CSU_DMA core.
-*
-* @return	None.
-*
-* @note		None.
+ * @brief Resets the CSU_DMA core.
+ *
 *		C-style signature:
 *		void XCsuDma_Reset()
 *
@@ -193,40 +132,33 @@ typedef enum {
 #if defined (versal)
 /*****************************************************************************/
 /**
+ * @brief Resets the PMC_DMA core.
 *
-* This function resets the PMC_DMA core.
+* @param[in] DmaType is the type of DMA (PMCDMA0 or PMCDMA1).
 *
-* @param	DmaType is the type of DMA (PMCDMA0 or PMCDMA1).
-*
-* @return	None.
-*
-* @note		None.
-*		C-style signature:
-*		void XCsuDma_PmcReset(u8 DmaType)
+* @note	 C-style signature:
+*		 void XCsuDma_PmcReset(u8 DmaType)
 *
 ******************************************************************************/
 #define XCsuDma_PmcReset(DmaType)  \
 	Xil_Out32(((u32)(XPS_CRP_BASEADDRESS) + (u32)(XCRP_PMCDMA_RESET_OFFSET)), \
-			(u32)(XCSUDMA_RESET_SET_MASK << (DmaType - 1))); \
+			((u32)XCSUDMA_RESET_SET_MASK << ((u32)DmaType - 1U))); \
 	Xil_Out32(((u32)(XPS_CRP_BASEADDRESS) + (u32)(XCRP_PMCDMA_RESET_OFFSET)), \
-			(u32)(XCSUDMA_RESET_UNSET_MASK << (DmaType - 1)));
+			((u32)XCSUDMA_RESET_UNSET_MASK << ((u32)DmaType - 1U)));
 #endif
 
 /*****************************************************************************/
 /**
-* This function will be in busy while loop until the data transfer is
-* completed.
+* @brief Polls until the data transfer completes.
 *
-* @param	InstancePtr is a pointer to XCsuDma instance to be worked on.
-* @param	Channel represents the type of channel either it is Source or
+* @param[in] InstancePtr is a pointer to XCsuDma instance to be worked on.
+* @param[in] Channel Represents the type of channel either it is Source or
 *		Destination.
 *		Source channel      - XCSUDMA_SRC_CHANNEL
 *		Destination Channel - XCSUDMA_DST_CHANNEL
 *
-* @return	None.
-*
-* @note		This function should be called after XCsuDma_Transfer in polled
-*		mode  to wait until the data gets transfered completely.
+* @note		Call after XCsuDma_Transfer in polled
+*		mode  to wait until the data gets transferred completely.
 *		C-style signature:
 *		void XCsuDma_WaitForDone(XCsuDma *InstancePtr,
 *						XCsuDma_Channel Channel)
@@ -250,13 +182,10 @@ typedef enum {
 
 /*****************************************************************************/
 /**
+ * @brief Reads the completed transfer count for SRC/DST DMA transfers that have not been acknowledged by software based on the channel selection.
 *
-* This function returns the number of completed SRC/DST DMA transfers that
-* have not been acknowledged by software based on the channel selection.
-*
-* @param	InstancePtr is a pointer to XCsuDma instance to be worked on.
-* @param	Channel represents the type of channel either it is Source or
-* 		Destination.
+* @param[in] InstancePtr is a pointer to XCsuDma instance to be worked on.
+* @param[in] Channel Type of channel.
 *		Source channel      - XCSUDMA_SRC_CHANNEL
 *		Destination Channel - XCSUDMA_DST_CHANNEL
 *
@@ -266,9 +195,8 @@ typedef enum {
 *		- Count - Count number of finished transfers are still
 *		outstanding.
 *
-* @note		None.
-*		C-style signature:
-*		u8 XCsuDma_GetDoneCount(XCsuDma *InstancePtr,
+* @note	 C-style signature:
+*		 u8 XCsuDma_GetDoneCount(XCsuDma *InstancePtr,
 *						XCsuDma_Channel Channel)
 *
 ******************************************************************************/
@@ -281,22 +209,17 @@ typedef enum {
 
 /*****************************************************************************/
 /**
+ * @brief Reads the channel FIFO level in 32-bit words of the selected channel.
 *
-* This function returns the current SRC/DST FIFO level in 32 bit words of the
-* selected channel
-* @param	InstancePtr is a pointer to XCsuDma instance to be worked on.
-* @param	Channel represents the type of channel either it is Source or
-* 		Destination.
-*		Source channel      - XCSUDMA_SRC_CHANNEL
-*		Destination Channel - XCSUDMA_DST_CHANNEL
+* @param[in] InstancePtr is a pointer to XCsuDma instance to be worked on.
+* @param[in] Channel Channel to operate on (XCSUDMA_SRC_CHANNEL or XCSUDMA_DST_CHANNEL).
 *
 * @return	FIFO level. (Range is 0 to 128)
 *		- 0 Indicates empty
 *		- Any number 1 to 128 indicates the number of entries in FIFO.
 *
-* @note		None.
-*		C-style signature:
-*		u8 XCsuDma_GetFIFOLevel(XCsuDma *InstancePtr,
+* @note	 C-style signature:
+*		 u8 XCsuDma_GetFIFOLevel(XCsuDma *InstancePtr,
 *					XCsuDma_Channel Channel)
 *
 ******************************************************************************/
@@ -310,20 +233,16 @@ typedef enum {
 /*****************************************************************************/
 /**
 *
-* This function returns the current number of read(src)/write(dst) outstanding
+* @brief Reads the outstanding command count(src)/write(dst) outstanding.
 * commands based on the type of channel selected.
 *
-* @param	InstancePtr is a pointer to XCsuDma instance to be worked on.
-* @param	Channel represents the type of channel either it is Source or
-* 		Destination.
-*		Source channel      - XCSUDMA_SRC_CHANNEL
-*		Destination Channel - XCSUDMA_DST_CHANNEL
+* @param[in] InstancePtr is a pointer to XCsuDma instance to be worked on.
+* @param[in] Channel Channel to operate on (XCSUDMA_SRC_CHANNEL or XCSUDMA_DST_CHANNEL).
 *
 * @return	Count of outstanding commands. (Range is 0 to 9).
 *
-* @note		None.
-*		C-style signature:
-*		u8 XCsuDma_GetWROutstandCount(XCsuDma *InstancePtr,
+* @note	 C-style signature:
+*		 u8 XCsuDma_GetWROutstandCount(XCsuDma *InstancePtr,
 *						XCsuDma_Channel Channel)
 *
 ******************************************************************************/
@@ -337,21 +256,17 @@ typedef enum {
 /*****************************************************************************/
 /**
 *
-* This function returns the status of Channel either it is busy or not.
+* @brief Reads the channel busy status either it is busy or not.
 *
-* @param	InstancePtr is a pointer to XCsuDma instance to be worked on.
-* @param	Channel represents the type of channel either it is Source or
-* 		Destination.
-*		Source channel      - XCSUDMA_SRC_CHANNEL
-*		Destination Channel - XCSUDMA_DST_CHANNEL
+* @param[in] InstancePtr is a pointer to XCsuDma instance to be worked on.
+* @param[in] Channel Channel to operate on (XCSUDMA_SRC_CHANNEL or XCSUDMA_DST_CHANNEL).
 *
 * @return	Returns the current status of the core.
 *		- TRUE represents core is currently busy.
 *		- FALSE represents core is not involved in any transfers.
 *
-* @note		None.
-*		C-style signature:
-*		s32 XCsuDma_IsBusy(XCsuDma *InstancePtr, XCsuDma_Channel Channel)
+* @note  C-style signature:
+*		 s32 XCsuDma_IsBusy(XCsuDma *InstancePtr, XCsuDma_Channel Channel)
 *
 ******************************************************************************/
 
@@ -366,26 +281,24 @@ typedef enum {
 /**************************** Type Definitions *******************************/
 
 /**
-* This typedef contains configuration information for a CSU_DMA core.
-* Each CSU_DMA core should have a configuration structure associated.
+ * @brief Holds configuration information for a CSU_DMA core.
+* Each CSU_DMA core should have an associated configuration structure.
 */
 typedef struct {
 #ifndef SDT
-	u16 DeviceId;		/**< DeviceId is the unique ID of the
-				  *  device */
+	u16 DeviceId;         /**< Unique device identifier. */
 #else
 	char *Name;		/**< Unique name of the device */
 #endif
-	UINTPTR BaseAddress;	/**< BaseAddress is the physical base address
-				  *  of the device's registers */
+	UINTPTR BaseAddress;   /**< Physical base address of device registers. */
 	u8 DmaType;		/**< DMA type
 				 * 0 -- CSUDMA
 				 * 1 -- PMC DMA 0
 				 * 2 -- PMC DMA 1 */
 #ifdef SDT
-	u32 IntrId;		/** Bits[11:0] Interrupt-id Bits[15:12]
+	u32 IntrId;		/**< Bits[11:0] Interrupt-id Bits[15:12]
 				 * trigger type and level flags */
-	UINTPTR IntrParent; 	/** Bit[0] Interrupt parent type Bit[64/32:1]
+	UINTPTR IntrParent; 	/**< Bit[0] Interrupt parent type Bit[64/32:1]
 				 * Parent base address */
 #endif
 } XCsuDma_Config;
@@ -393,28 +306,22 @@ typedef struct {
 
 /******************************************************************************/
 /**
-*
-* The XCsuDma driver instance data structure. A pointer to an instance data
-* structure is passed around by functions to refer to a specific driver
-* instance.
+ * @brief Holds the XCsuDma driver instance data. A pointer to an instance data structure is passed to functions to refer to a specific driver instance.
 */
 typedef struct {
 	XCsuDma_Config Config;		/**< Hardware configuration */
-	u32 IsReady;			/**< Device and the driver instance
-					  *  are initialized */
+	u32 IsReady;           /**< Indicates driver initialization state. */
 }XCsuDma;
 
 
 /******************************************************************************/
 /**
-* This typedef contains all the configuration feilds which needs to be set
-* before the start of the data transfer. All these feilds of CSU_DMA can be
-* configured by using XCsuDma_SetConfig API.
+ * @brief Holds channel configuration values that must be set before the start of the data transfer. Configure these CSU_DMA fields by using the XCsuDma_SetConfig API.
 */
 typedef struct {
 	u8 SssFifoThesh;	/**< SSS FIFO threshold value */
 	u8 ApbErr;		/**< ABP invalid access error */
-	u8 EndianType;		/**< Type of endianess */
+	u8 EndianType;		/**< Type of endianness */
 	u8 AxiBurstType;	/**< Type of AXI bus */
 	u32 TimeoutValue;	/**< Time out value */
 	u8 FifoThresh;		/**< FIFO threshold value */
@@ -422,8 +329,7 @@ typedef struct {
 	u8 RouteBit;		/**< Selection of Route */
 	u8 TimeoutEn;		/**< Enable of time out counters */
 	u16 TimeoutPre;		/**< Pre scaler value */
-	u8 MaxOutCmds;		/**< Maximum number of outstanding
-				  *  commands */
+	u8 MaxOutCmds;         /**< Maximum number of outstanding commands. */
 }XCsuDma_Configure;
 
 /*****************************************************************************/
@@ -440,8 +346,28 @@ extern XCsuDma_Config XCsuDma_ConfigTable[];
 /************************** Function Prototypes ******************************/
 
 #ifndef SDT
+/*****************************************************************************/
+/**
+ * @brief Looks up device configuration by device ID.
+ *
+ * @param[in] DeviceId contains the unique ID of the device.
+ *
+ * @return A pointer to the configuration table entry corresponding to the given
+ *         device ID, or NULL if no match is found.
+ *
+ *****************************************************************************/
 XCsuDma_Config *XCsuDma_LookupConfig(u16 DeviceId);
 #else
+/*****************************************************************************/
+/**
+ * @brief Looks up device configuration by base address.
+ *
+ * @param[in] BaseAddress contains the base address of the device.
+ *
+ * @return A pointer to the configuration table entry corresponding to the given
+ *         base address, or NULL if no match is found.
+ *
+ *****************************************************************************/
 XCsuDma_Config *XCsuDma_LookupConfig(UINTPTR BaseAddress);
 #endif
 
@@ -451,7 +377,7 @@ void XCsuDma_Transfer(XCsuDma *InstancePtr, XCsuDma_Channel Channel,
 					u64 Addr, u32 Size, u8 EnDataLast);
 void XCsuDma_64BitTransfer(XCsuDma *InstancePtr, XCsuDma_Channel Channel,
 			   u32 AddrLow, u32 AddrHigh, u32 Size, u8 EnDataLast);
-#ifdef VERSAL_NET
+#if (defined(VERSAL_NET) || defined(VERSAL_2VP_P))
 void XCsuDma_ByteAlignedTransfer(XCsuDma *InstancePtr, XCsuDma_Channel Channel,
 					u64 Addr, u32 Size, u8 EnDataLast);
 #endif
@@ -494,5 +420,5 @@ s32 XCsuDma_SelfTest(XCsuDma *InstancePtr);
 
 #endif
 
-#endif /* End of protection macro */
 /** @} */
+#endif /* End of protection macro */

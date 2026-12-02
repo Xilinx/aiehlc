@@ -1,6 +1,6 @@
 /******************************************************************************
 * Copyright (c) 2010 - 2021 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
+* Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
 
@@ -28,8 +28,12 @@
 * 7.1   aru  08/19/19 Shift the value in UPPER_32_BITS only if it
 *                     is 64-bit processor
 * 8.1   dp   12/23/22 Updated UINTPTR and INTPTR to point to 64bit data types
-*                     incase of microblaze 32-bit with extended address enabled
-* 9.0   ml   14/04/23 Add parenthesis on sub-expression to fix misra-c violation.
+*                     in case of microblaze 32-bit with extended address enabled
+* 9.0   ml   04/14/23 Add parenthesis on sub-expression to fix misra-c violation.
+* 9.2   ml   09/26/24 Removed checks to fix below compilation warning
+*                     XPAR_MICROBLAZE_ADDR_SIZE is not defined, evaluates to 0
+* 9.3   ml   12/20/24 Fixed GCC warnings
+* 9.4   vmt  24/09/25 Added extended address support for RISC-V
 * </pre>
 *
 ******************************************************************************/
@@ -47,9 +51,7 @@ extern "C" {
 #include <stdint.h>
 #include <stddef.h>
 #include "bspconfig.h"
-#ifndef SDT
 #include "xparameters.h"
-#endif
 
 /************************** Constant Definitions *****************************/
 
@@ -66,10 +68,10 @@ extern "C" {
 #endif
 
 #define XIL_COMPONENT_IS_READY     0x11111111U  /**< In device drivers, This macro will be
-                                                 assigend to "IsReady" member of driver
+                                                 assigned to "IsReady" member of driver
 												 instance to indicate that driver
 												 instance is initialized and ready to use. */
-#define XIL_COMPONENT_IS_STARTED   0x22222222U  /**< In device drivers, This macro will be assigend to
+#define XIL_COMPONENT_IS_STARTED   0x22222222U  /**< In device drivers, This macro will be assigned to
                                                  "IsStarted" member of driver instance
 												 to indicate that driver instance is
 												 started and it can be enabled. */
@@ -99,7 +101,7 @@ typedef struct
 /**
 * @brief    Return the most significant half of the 64 bit data type.
 *
-* @param    x is the 64 bit word.
+* @param[in]    x is the 64 bit word.
 *
 * @return   The upper 32 bits of the 64 bit word.
 *
@@ -110,7 +112,7 @@ typedef struct
 /**
 * @brief    Return the least significant half of the 64 bit data type.
 *
-* @param    x is the 64 bit word.
+* @param[in]    x is the 64 bit word.
 *
 * @return   The lower 32 bits of the 64 bit word.
 *
@@ -131,8 +133,9 @@ typedef int64_t s64;
 typedef uint64_t u64;
 typedef int sint32;
 
-#if defined(__MICROBLAZE__) && !defined(__arch64__) && \
-    (XPAR_MICROBLAZE_ADDR_SIZE > 32)
+#if (defined(__MICROBLAZE__) && !defined(__arch64__) && \
+    (defined(XPAR_MICROBLAZE_ADDR_SIZE) && (XPAR_MICROBLAZE_ADDR_SIZE > 32))) || \
+    (defined(__riscv) && (__riscv_xlen == 32) && (XPAR_MICROBLAZE_RISCV_ADDR_SIZE > 32))
 typedef uint64_t UINTPTR;
 typedef int64_t INTPTR;
 #else
@@ -173,7 +176,7 @@ typedef void (*XExceptionHandler) (void *InstancePtr);
 
 /**
  * @brief  Returns 32-63 bits of a number.
- * @param  n : Number being accessed.
+ * @param[in]  n : Number being accessed.
  * @return Bits 32-63 of number.
  *
  * @note    A basic shift-right of a 64- or 32-bit quantity.
@@ -187,14 +190,14 @@ typedef void (*XExceptionHandler) (void *InstancePtr);
 #endif
 /**
  * @brief  Returns 0-31 bits of a number
- * @param  n : Number being accessed.
+ * @param[in]  n : Number being accessed.
  * @return Bits 0-31 of number
  */
 #define LOWER_32_BITS(n) ((u32)(n))
 
 /**
  * @brief   Returns 0-31 bits of a number .
- * @param   n : Number being accessed.
+ * @param[in]   n : Number being accessed.
  * @return  Bits 0-31 of number.
  */
 #if defined (__aarch64__) || defined (__arch64__)
@@ -221,6 +224,7 @@ typedef void (*XExceptionHandler) (void *InstancePtr);
 }
 #endif
 
+/** @} */
 #endif	/* end of protection macro */
 /**
  *@endcond

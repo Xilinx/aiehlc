@@ -1,18 +1,19 @@
 /******************************************************************************
 * Copyright (C) 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
+* Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
+
+#ifndef XOSPIPSV_LOWLEVEL_H_
+#define XOSPIPSV_LOWLEVEL_H_
 
 /*****************************************************************************/
 /**
 *
 * @file xospipsv_control.h
-* @addtogroup ospipsv Overview
-* @{
+* @brief Declares the low-level functions of the OSPIPSV driver.
 *
-* This is the header file for the low-level functions of OSPIPSV driver.
-* These functions will be used internally by the user API's.
+* These functions are used internally by the user API's.
 *
 * <pre>
 * MODIFICATION HISTORY:
@@ -24,12 +25,18 @@
 * 1.8   sk   11/29/22 Added support for Indirect Non-Dma write.
 * 1.8   akm  01/03/23 Use Xil_WaitForEvent() API for register bit polling.
 * 1.9   sb   26/04/23 Updated address calculation logic in DAC read and write API's
+* 1.11  ng  08/20/24 Add spartanup device support
+* 1.15  zm  08/07/26 Added XOspiPsv_CheckStigWriteMsg prototype and STIG_MAX_DATA_BYTES macro.
+* 1.15  tb  09/30/26 Align Doxygen comments with AMD documentation standards
 *
 * </pre>
 *
 ******************************************************************************/
-#ifndef XOSPIPSV_LOWLEVEL_H_		/**< prevent circular inclusions */
-#define XOSPIPSV_LOWLEVEL_H_		/**< by using protection macros */
+
+/**
+* @addtogroup ospipsv_api OSPIPSV APIs
+* @{
+*/
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,12 +51,9 @@ extern "C" {
 
 /*****************************************************************************/
 /**
-* @brief
-* Disable the OSPIPSV device.
+* @brief Disables the OSPIPSV device.
 *
-* @param	InstancePtr is a pointer to the XOspiPsv instance.
-*
-* @return	None.
+* @param[in]	InstancePtr Pointer to the XOspiPsv instance.
 *
 ******************************************************************************/
 static inline void XOspiPsv_Disable(const XOspiPsv *InstancePtr)
@@ -66,12 +70,9 @@ static inline void XOspiPsv_Disable(const XOspiPsv *InstancePtr)
 
 /*****************************************************************************/
 /**
-* @brief
-* Enable the OSPIPSV device.
+* @brief Enables the OSPIPSV device.
 *
-* @param	InstancePtr is a pointer to the XOspiPsv instance.
-*
-* @return	None.
+* @param[in]	InstancePtr Pointer to the XOspiPsv instance.
 *
 ******************************************************************************/
 static inline void XOspiPsv_Enable(const XOspiPsv *InstancePtr)
@@ -86,12 +87,9 @@ static inline void XOspiPsv_Enable(const XOspiPsv *InstancePtr)
 
 /*****************************************************************************/
 /**
-* @brief
-* Configures the OSPI MUX to Linear mode
+* @brief Configures the OSPI MUX to Linear mode.
 *
-* @param	InstancePtr is a pointer to the XOspiPsv instance.
-*
-* @return	None.
+* @param[in]	InstancePtr Pointer to the XOspiPsv instance.
 *
 ******************************************************************************/
 static inline void XOspiPsv_ConfigureMux_Linear(const XOspiPsv *InstancePtr)
@@ -110,6 +108,9 @@ static inline void XOspiPsv_ConfigureMux_Linear(const XOspiPsv *InstancePtr)
 	Xil_Smc(PM_IOCTL_SMC_FID, (((u64)PM_IOCTL_OSPI_MUX_SELECT << 32) | OSPI_NODE_ID) , PM_OSPI_MUX_SEL_LINEAR, 0,0,0,0,0);
 	/* Release OSPI node */
 	Xil_Smc(PM_RELEASE_DEVICE_SMC_FID,OSPI_NODE_ID,0, 0,0,0,0,0);
+#elif defined(SPARTANUP)
+	XOspiPsv_WriteReg(InstancePtr->Config.BaseAddress, OSPI_AXI_MODE_SEL,
+		OSPI_AXI_MODE_SEL_AXIS_MODE_SEL_MASK);
 #else
 	XOspiPsv_WriteReg(XPMC_IOU_SLCR_BASEADDR, XPMC_IOU_SLCR_OSPI_MUX_SEL,
 		XOspiPsv_ReadReg(XPMC_IOU_SLCR_BASEADDR, XPMC_IOU_SLCR_OSPI_MUX_SEL) |
@@ -121,12 +122,9 @@ static inline void XOspiPsv_ConfigureMux_Linear(const XOspiPsv *InstancePtr)
 
 /*****************************************************************************/
 /**
-* @brief
-* Configures the OSPI MUX to DMA mode
+* @brief Configures the OSPI MUX to DMA mode.
 *
-* @param	InstancePtr is a pointer to the XOspiPsv instance.
-*
-* @return	None.
+* @param[in]	InstancePtr Pointer to the XOspiPsv instance.
 *
 ******************************************************************************/
 static inline void XOspiPsv_ConfigureMux_Dma(const XOspiPsv *InstancePtr)
@@ -140,6 +138,9 @@ static inline void XOspiPsv_ConfigureMux_Dma(const XOspiPsv *InstancePtr)
 	Xil_Smc(PM_IOCTL_SMC_FID, (((u64)PM_IOCTL_OSPI_MUX_SELECT << 32) | OSPI_NODE_ID), PM_OSPI_MUX_SEL_DMA, 0, 0, 0, 0, 0);
 	/* Release OSPI node */
 	Xil_Smc(PM_RELEASE_DEVICE_SMC_FID,OSPI_NODE_ID, 0, 0, 0, 0, 0, 0);
+#elif defined(SPARTANUP)
+	XOspiPsv_WriteReg(InstancePtr->Config.BaseAddress, OSPI_AXI_MODE_SEL,
+		OSPI_AXI_MODE_SEL_AXIS_MODE_SEL_MASK);
 #else
 	XOspiPsv_WriteReg(XPMC_IOU_SLCR_BASEADDR, XPMC_IOU_SLCR_OSPI_MUX_SEL,
 			XOspiPsv_ReadReg(XPMC_IOU_SLCR_BASEADDR, XPMC_IOU_SLCR_OSPI_MUX_SEL) &
@@ -149,10 +150,15 @@ static inline void XOspiPsv_ConfigureMux_Dma(const XOspiPsv *InstancePtr)
 	XOspiPsv_Enable(InstancePtr);
 }
 
+/************************** Constant Definitions *****************************/
+
+#define XOSPIPSV_STIG_MAX_DATA_BYTES	8U	/**< STIG data register size in bytes */
+
 /************************** Function Prototypes ******************************/
 
 u32 XOspiPsv_Stig_Read(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
 u32 XOspiPsv_Stig_Write(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
+u32 XOspiPsv_CheckStigWriteMsg(const XOspiPsv_Msg *Msg);
 u32 XOspiPsv_Dac_Read(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
 u32 XOspiPsv_Dac_Write(XOspiPsv *InstancePtr, const XOspiPsv_Msg *Msg);
 u32 XOspiPsv_Dma_Read(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
@@ -183,6 +189,10 @@ u32 XOspiPsv_CalculateRxTap(XOspiPsv *InstancePtr, XOspiPsv_Msg *FlashMsg,
 		u8 *AvgRXTap, u8 *MaxWindowSize, u8 DummyIncr, u32 TXTap);
 u32 XOspiPsv_ConfigureTaps(const XOspiPsv *InstancePtr, u32 RxTap, u32 TxTap);
 u32 XOspiPsv_IDac_Write(const XOspiPsv *InstancePtr, const XOspiPsv_Msg *Msg);
+u32 XOspiPsv_PollRecvData(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
+u32 XOspiPsv_PollSendData(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
+void XOspiPsv_IntrRecvData(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
+void XOspiPsv_IntrSendData(XOspiPsv *InstancePtr, XOspiPsv_Msg *Msg);
 
 #ifdef __cplusplus
 }
