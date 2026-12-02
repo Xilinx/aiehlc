@@ -9,7 +9,7 @@ Both need Vitis (`/proj` on AMD machines; `setup.sh` finds or installs it otherw
 
 ```bash
 bash script/docker.sh                 # optional: Ubuntu 22.04 image with every host package
-source script/setup.sh                # Vitis env, BSPs, upstream aie-rt (branch xlnx_rel_v2026.2)
+source script/setup.sh                # Vitis env + upstream aie-rt (branch xlnx_rel_v2026.2)
 source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
 python3 script/test/apppaltest.py -y --netload ./aout/main.elf
@@ -28,6 +28,11 @@ source script/aiehlc.sh --aie-version 5 \
 `build/aiehlc` takes precedence over the prebuilt once it exists. Refresh the prebuilt with
 `bash script/release_prebuild.sh` inside `script/docker.sh` (its glibc floor is the build
 machine's) and commit `release/prebuild/aiehlc` + `aiehlc.version`.
+
+The board support packages are prebuilt too (`thirdparty/arch/<cpu>/bsp`); aie-rt is built from
+the clone in `thirdparty/alib/aie-rt` on top of them. `source script/setup.sh --gen-bsp` generates
+them with Vitis instead (`thirdparty/arch/<cpu>/workspace`, used when present);
+`bash script/release_prebuild.sh --bsp` copies those into `thirdparty/arch/<cpu>/bsp`.
 
 `LLVM_INSTALL_DIR` is taken from `-DLLVM_INSTALL_DIR`, then the environment,
 then `thirdparty/llvm-project/build` of the main checkout (shared by every git worktree), then the tree's own `thirdparty/llvm-project/build`, then `../llvm-project/build`, then `/usr/local`. If none has LLVM+Clang+MLIR,

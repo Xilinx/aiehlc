@@ -106,7 +106,7 @@ check_bsp_environment() {
     [ -z "$proc" ] && return 0
 
     local bsp_ws="${AIEHLC_DIR}/thirdparty/arch/${proc}/workspace"
-    if [ ! -d "$bsp_ws" ]; then
+    if [ ! -d "$bsp_ws" ] && [ ! -f "${AIEHLC_DIR}/thirdparty/arch/${proc}/bsp/lib/libxil.a" ]; then
         echo ""
         echo "==========================================================="
         echo "Error: AIE BSP not found -- environment is not set up."
@@ -575,6 +575,8 @@ ARCH_DIR=$AIEHLC_DIR/thirdparty/arch/
 ARCH_72_DIR=$ARCH_DIR/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp/
 ARCH_53_DIR=$ARCH_DIR/psv_cortexr5_0/workspace/platform_baremetal/psv_cortexr5_0/standalone_psv_cortexr5_0/bsp/
 ARCH_78_DIR=$ARCH_DIR/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp/
+[ -f "${ARCH_72_DIR}lib/libxil.a" ] || ARCH_72_DIR=$ARCH_DIR/psv_cortexa72_0/bsp/
+[ -f "${ARCH_78_DIR}lib/libxil.a" ] || ARCH_78_DIR=$ARCH_DIR/cortexa78_0/bsp/
 
 # A72 
 ARCH_APU_A72_INC=${ARCH_72_DIR}/include/

@@ -609,12 +609,12 @@ fi
 
 ARCH_DIR="${AIEHLC_ROOT}/thirdparty/arch"
 # Support both nested workspace layout and flat bsp layout
-if [ -d "${ARCH_DIR}/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp" ]; then
+if [ -f "${ARCH_DIR}/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp/lib/libxil.a" ]; then
     ARCH_72_DIR="${ARCH_DIR}/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp"
 else
     ARCH_72_DIR="${ARCH_DIR}/psv_cortexa72_0/bsp"
 fi
-if [ -d "${ARCH_DIR}/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp" ]; then
+if [ -f "${ARCH_DIR}/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp/lib/libxil.a" ]; then
     ARCH_78_DIR="${ARCH_DIR}/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp"
 else
     ARCH_78_DIR="${ARCH_DIR}/cortexa78_0/bsp"
