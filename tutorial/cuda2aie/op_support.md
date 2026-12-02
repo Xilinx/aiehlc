@@ -62,7 +62,7 @@ need M a multiple of R x 64 and N of C x 64 (N > C x 64 is split into launches).
 | `atomicAdd` | yes | a plain add (fibers never preempt) | split-K sums are not recognized as GEMMs today |
 | other atomics | no | -- | -- |
 | `__ldg`, `__restrict__`, `const` | yes | a plain load | -- |
-| vector types `char2/4`, `uchar2/4`, `short2/4`, `int2/4`, `uint2/4`, `float2/4` + `make_*` | yes | aligned structs: a 16-byte `int4` load is one 16-byte access | contiguous block rows (the DMA moves whole rows) |
+| vector types `char2/4`, `uchar2/4`, `short2/4`, `int2/4`, `uint2/4`, `float2/4` + `make_*` | yes | aligned structs with CUDA's alignment; the x86 compiler may split a copy into per-field loads (`gemm_dp`'s `int4` loads appear as 4-byte accesses in the trace), so the access width is reported, never used as a fact | contiguous block rows (the DMA moves whole rows) |
 | `__half` (`cuda_fp16.h`): `__float2half(_rn)`, `__half2float`, `__hadd`, `__hsub`, `__hmul`, `__hfma`, `__half2` basics | yes | `_Float16`, round to nearest even | `float16`; conversions become casts |
 | `__nv_bfloat16` (`cuda_bf16.h`): `__float2bfloat16(_rn)`, `__bfloat162float` | yes | 16-bit storage, round to nearest even | `bfloat16`; conversions become casts |
 | `__nv_bfloat16` operators (`a * b` on bf16 values) | no | -- | write `__bfloat162float(a) * __bfloat162float(b)` |

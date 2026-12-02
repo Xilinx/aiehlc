@@ -12,6 +12,15 @@
 //        LDS (__shared__) accesses come as buf "__lds": offsets from the start of the LDS section
 //   {"ev":"stats","mfma_32x32x8i8":n,"mfma_16x16x16i8":n,"sdot4":n,"mfma_32x32x8bf16":n,"mfma_32x32x8f16":n,
 //    "mfma_32x32x2f32":n,"barriers":n,"blocks":n,"threads":n,"lds_span":n}
+//   {"ev":"site","pc":a,"base":b,"what":"A","rw":"r","bytes":16,"n":count}
+//        where in the user's code each kind of event happened: `pc` is the call instruction (return address
+//        - 1) in the harness executable, `base` its load base (provenance.py subtracts it for a PIE and
+//        turns the address into file:line with llvm-symbolizer),
+//        `what` a watched buffer, "__lds", or an operation ("barrier", "mfma_32x32x8i8", "dp4a", "shfl", ...),
+//        `bytes` the access width (0 for an operation), `n` how many times, `phases` the first and last
+//        barrier phase it ran in (an LDS access only in the last phase is an epilogue). Provenance only: the facts come
+//        from the "acc" events, the sites say which source lines produced them.
+#include <dlfcn.h>
 #include <ucontext.h>
 
 #include <algorithm>
@@ -102,13 +111,47 @@ struct Rt {
     long n_mfma_bf16 = 0, n_mfma_f16 = 0, n_mfma_f32 = 0;
     long n_dp4a = 0, n_shfl = 0;
     long n_wmma[4] = {0, 0, 0, 0}; // per lane: s8 -> s32, f16 -> f32, bf16 -> f32, tf32 -> f32 (16 x 16 x 16 / 8)
+    // provenance: (return address, what, rw, bytes) -> count and the barrier phases it ran in; what = watch
+    // index, -1 LDS, or an op name below
+    struct SiteStat {
+        long n = 0;
+        int p0 = 1 << 30, p1 = -1;
+    };
+    std::map<std::tuple<uintptr_t, int, int, int>, SiteStat> sites;
 } rt;
 
-void record(const void *p, size_t n, int rw) {
+// operations noted as sites (what = -10 - index)
+const char *const kOps[] = {"barrier",
+                            "mfma_32x32x8i8",
+                            "mfma_16x16x16i8",
+                            "sdot4",
+                            "mfma_32x32x8bf16",
+                            "mfma_32x32x8f16",
+                            "mfma_32x32x2f32",
+                            "dp4a",
+                            "shfl",
+                            "wmma_16x16x16s8",
+                            "wmma_16x16x16f16",
+                            "wmma_16x16x16bf16",
+                            "wmma_16x16x8tf32"};
+enum { OP_BARRIER, OP_MFMA32, OP_MFMA16, OP_SDOT4, OP_MFMA_BF16, OP_MFMA_F16, OP_MFMA_F32, OP_DP4A, OP_SHFL, OP_WMMA };
+
+inline void site(const void *pc, int what, int rw, int bytes) {
+    if (!rt.tracing)
+        return;
+    Rt::SiteStat &st = rt.sites[std::make_tuple((uintptr_t)pc, what, rw, bytes)];
+    st.n++;
+    st.p0 = std::min(st.p0, rt.phase);
+    st.p1 = std::max(st.p1, rt.phase);
+}
+inline void op_site(const void *pc, int op) { site(pc, -10 - op, 0, 0); }
+
+void record(const void *p, size_t n, int rw, const void *pc) {
     if (!rt.tracing)
         return;
     const uintptr_t a = (uintptr_t)p;
     if (__start_hipemu_lds && a >= (uintptr_t)__start_hipemu_lds && a < (uintptr_t)__stop_hipemu_lds) {
+        site(pc, -1, rw, (int)n);
         const long off = (long)(a - (uintptr_t)__start_hipemu_lds), end = off + (long)n - 1;
         rt.lds_lo = rt.lds_lo < 0 ? off : std::min(rt.lds_lo, off);
         rt.lds_hi = std::max(rt.lds_hi, end);
@@ -120,6 +163,7 @@ void record(const void *p, size_t n, int rw) {
     for (size_t w = 0; w < rt.watches.size(); w++) {
         const Watch &W = rt.watches[w];
         if (a >= W.base && a < W.base + W.bytes) {
+            site(pc, (int)w, rw, (int)n);
             auto &v = rt.acc[std::make_tuple(rt.phase, (int)w, rw, rw ? rt.cur_wave : -1)];
             for (size_t i = 0; i < n && a + i < W.base + W.bytes; i++)
                 v.push_back(a + i - W.base);
@@ -225,6 +269,7 @@ void run_block(dim3 block) {
 void hipemu_syncthreads() {
     if (!rt.cur) // a CPU function
         return;
+    op_site(__builtin_return_address(0), OP_BARRIER);
     rt.cur->state = AT_BARRIER;
     rt.at_barrier++;
     if (rt.at_barrier == rt.alive) {
@@ -264,6 +309,7 @@ static inline int8_t byte_of(int v, int j) { return (int8_t)((unsigned)v >> (8 *
 // D lane l register v = row 8 (v / 4) + 4 (l / 32) + v % 4, column l % 32.
 hipemu_i32x16 hipemu_mfma_i32_32x32x8i8(int a, int b, hipemu_i32x16 c, int, int, int) {
     rt.n_mfma32++;
+    op_site(__builtin_return_address(0), OP_MFMA32);
     int cin[16], dout[16];
     for (int v = 0; v < 16; v++)
         cin[v] = c[v];
@@ -293,6 +339,7 @@ hipemu_i32x16 hipemu_mfma_i32_32x32x8i8(int a, int b, hipemu_i32x16 c, int, int,
 // D lane l register v = row 4 (l / 16) + v, column l % 16.
 hipemu_i32x4 hipemu_mfma_i32_16x16x16i8(int a, int b, hipemu_i32x4 c, int, int, int) {
     rt.n_mfma16++;
+    op_site(__builtin_return_address(0), OP_MFMA16);
     int cin[4], dout[4];
     for (int v = 0; v < 4; v++)
         cin[v] = c[v];
@@ -370,6 +417,7 @@ static float bf16_bits_to_float(short h) {
 
 hipemu_f32x16 hipemu_mfma_f32_32x32x8bf16_1k(hipemu_s16x4 a, hipemu_s16x4 b, hipemu_f32x16 c, int, int, int) {
     rt.n_mfma_bf16++;
+    op_site(__builtin_return_address(0), OP_MFMA_BF16);
     float fa[4], fb[4];
     for (int j = 0; j < 4; j++) {
         fa[j] = bf16_bits_to_float(a[j]);
@@ -380,6 +428,7 @@ hipemu_f32x16 hipemu_mfma_f32_32x32x8bf16_1k(hipemu_s16x4 a, hipemu_s16x4 b, hip
 
 hipemu_f32x16 hipemu_mfma_f32_32x32x8f16(hipemu_f16x4 a, hipemu_f16x4 b, hipemu_f32x16 c, int, int, int) {
     rt.n_mfma_f16++;
+    op_site(__builtin_return_address(0), OP_MFMA_F16);
     float fa[4], fb[4];
     for (int j = 0; j < 4; j++) {
         fa[j] = (float)a[j];
@@ -390,11 +439,13 @@ hipemu_f32x16 hipemu_mfma_f32_32x32x8f16(hipemu_f16x4 a, hipemu_f16x4 b, hipemu_
 
 hipemu_f32x16 hipemu_mfma_f32_32x32x2f32(float a, float b, hipemu_f32x16 c, int, int, int) {
     rt.n_mfma_f32++;
+    op_site(__builtin_return_address(0), OP_MFMA_F32);
     return fp_mfma(&a, &b, 1, c);
 }
 
 int hipemu_sdot4(int a, int b, int c, bool clamp) {
     rt.n_sdot4++;
+    op_site(__builtin_return_address(0), OP_SDOT4);
     long long s = c;
     for (int j = 0; j < 4; j++)
         s += (long long)byte_of(a, j) * byte_of(b, j);
@@ -408,6 +459,7 @@ void hipemu_set_warp(int lanes) { g_warp = lanes < 1 ? 1 : (lanes > 64 ? 64 : la
 
 int hipemu_dp4a(int a, int b, int c) { // __dp4a: 4 signed int8 products + c, wrapping int32 (no clamp)
     rt.n_dp4a++;
+    op_site(__builtin_return_address(0), OP_DP4A);
     unsigned s = (unsigned)c;
     for (int j = 0; j < 4; j++)
         s += (unsigned)((int)byte_of(a, j) * (int)byte_of(b, j));
@@ -415,8 +467,10 @@ int hipemu_dp4a(int a, int b, int c) { // __dp4a: 4 signed int8 products + c, wr
 }
 
 void hipemu_count_wmma(int kind) {
-    if (kind >= 0 && kind < 4)
+    if (kind >= 0 && kind < 4) {
         rt.n_wmma[kind]++;
+        op_site(__builtin_return_address(0), OP_WMMA + kind);
+    }
 }
 
 namespace {
@@ -461,6 +515,7 @@ uint32_t hipemu_warp_exchange(uint32_t v, int src) {
     if (!rt.cur) // a CPU function: one lane
         return src == -2 ? (v ? 1u : 0u) : v;
     rt.n_shfl++;
+    op_site(__builtin_return_address(0), OP_SHFL);
     const int w = rt.cur->lin / g_warp, lane = rt.cur->lin % g_warp;
     WarpSlot &s = rt.warps[w];
     s.val[lane] = v;
@@ -507,9 +562,27 @@ static void emit_stats() {
             rt.n_wmma[0], rt.n_wmma[1], rt.n_wmma[2], rt.n_wmma[3]);
 }
 
+static void emit_sites() {
+    Dl_info info;
+    for (auto &kv : rt.sites) {
+        const uintptr_t pc = std::get<0>(kv.first);
+        const int what = std::get<1>(kv.first);
+        uintptr_t base = 0;
+        if (dladdr((void *)pc, &info) && info.dli_fbase)
+            base = (uintptr_t)info.dli_fbase;
+        const char *name = what >= 0 ? rt.watches[what].name.c_str() : what == -1 ? "__lds" : kOps[-10 - what];
+        fprintf(rt.out,
+                "{\"ev\":\"site\",\"pc\":%llu,\"base\":%llu,\"what\":\"%s\",\"rw\":\"%s\",\"bytes\":%d,\"n\":%ld,"
+                "\"phases\":[%d,%d]}\n",
+                (unsigned long long)(pc - 1), (unsigned long long)base, name, std::get<2>(kv.first) ? "w" : "r",
+                std::get<3>(kv.first), kv.second.n, kv.second.p0, kv.second.p1);
+    }
+}
+
 void hipemu_trace_close() {
     if (rt.out) {
         emit_stats();
+        emit_sites();
         fprintf(rt.out, "{\"ev\":\"end\"}\n");
         fclose(rt.out);
     }
@@ -554,36 +627,38 @@ void hipemu_run_cpu(const std::function<void()> &f) {
 }
 
 // ---- -fsanitize=thread hooks: the access recorder --------------------------------------------------------
+// RA: the hook's return address = the instrumented access in the user's code
+#define RA __builtin_return_address(0)
 extern "C" {
 #define HIPEMU_HOOK(n)                                                                                                 \
-    void __tsan_read##n(void *p) { record(p, n, 0); }                                                                  \
-    void __tsan_write##n(void *p) { record(p, n, 1); }                                                                 \
-    void __tsan_unaligned_read##n(void *p) { record(p, n, 0); }                                                        \
-    void __tsan_unaligned_write##n(void *p) { record(p, n, 1); }
+    void __tsan_read##n(void *p) { record(p, n, 0, RA); }                                                              \
+    void __tsan_write##n(void *p) { record(p, n, 1, RA); }                                                             \
+    void __tsan_unaligned_read##n(void *p) { record(p, n, 0, RA); }                                                    \
+    void __tsan_unaligned_write##n(void *p) { record(p, n, 1, RA); }
 HIPEMU_HOOK(1)
 HIPEMU_HOOK(2)
 HIPEMU_HOOK(4)
 HIPEMU_HOOK(8)
 HIPEMU_HOOK(16)
-void __tsan_read_range(void *p, size_t n) { record(p, n, 0); }
-void __tsan_write_range(void *p, size_t n) { record(p, n, 1); }
+void __tsan_read_range(void *p, size_t n) { record(p, n, 0, RA); }
+void __tsan_write_range(void *p, size_t n) { record(p, n, 1, RA); }
 void __tsan_func_entry(void *) {}
 void __tsan_func_exit() {}
 void __tsan_init() {}
 void __tsan_ignore_thread_begin() {}
 void __tsan_ignore_thread_end() {}
 void *__tsan_memcpy(void *d, const void *s, size_t n) {
-    record(s, n, 0);
-    record(d, n, 1);
+    record(s, n, 0, RA);
+    record(d, n, 1, RA);
     return memcpy(d, s, n);
 }
 void *__tsan_memmove(void *d, const void *s, size_t n) {
-    record(s, n, 0);
-    record(d, n, 1);
+    record(s, n, 0, RA);
+    record(d, n, 1, RA);
     return memmove(d, s, n);
 }
 void *__tsan_memset(void *d, int c, size_t n) {
-    record(d, n, 1);
+    record(d, n, 1, RA);
     return memset(d, c, n);
 }
 void __tsan_vptr_update(void **, void *) {}

@@ -15,7 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[3]))  # src/
 
-from frontend.hip2aie import emit_aie, mapping, recognize, scalarbody, trace  # noqa: E402
+from frontend.hip2aie import emit_aie, mapping, provenance, recognize, scalarbody, trace  # noqa: E402
 from frontend.hip2aie import source as S  # noqa: E402
 
 REPO = HERE.parents[4]
@@ -190,6 +190,43 @@ class CudaFloat(unittest.TestCase):
     def test_spelling(self):
         self.assertEqual(emit_aie.aie_spelling("C_BLK(i, j) = __float2bfloat16_rn(acc);"), "C_BLK(i, j) = (bfloat16)(acc);")
         self.assertEqual(emit_aie.aie_spelling("const __nv_bfloat16 x;"), "const bfloat16 x;")
+
+
+def line_of(path: Path, text: str, after: int = 0) -> int:
+    for i, l in enumerate(path.read_text().splitlines()[after:], start=after + 1):
+        if text in l:
+            return i
+    raise AssertionError(f"`{text}` not in {path}")
+
+
+class ProvenanceTests(unittest.TestCase):
+    """Source lines of CUDA primitives: lambdas, __dp4a and wmma through the force-inlined device model."""
+
+    def smap(self, what, path=CU, kernel=""):
+        t, tr, sem, _ = traced(what, path)
+        return provenance.SourceMap(tr.sites, path, sem.a, sem.b, sem.c, kernel, t.launch.line, "cuda")
+
+    def test_dp4a_kernel(self):
+        sm = self.smap("gemm_dp<128, 2>", kernel="gemm_dp")
+        k = line_of(CU, "gemm_dp(const int8_t *A")
+        self.assertEqual(sm.roles["matrix"].lines, [line_of(CU, "acc[p][q] = __dp4a(", k)])
+        self.assertEqual(sm.roles["matrix"].note, "dp4a")
+        self.assertEqual(sm.roles["load_A"].lines, [line_of(CU, "ra[s] = *(const int4 *)(A + (size_t)(i0 + lr + 128", k)])
+        # the lambdas' call sites: prologue + the prefetch / the store into the other buffer
+        self.assertEqual(sm.roles["load_call"].lines, [line_of(CU, "fetch(0);", k), line_of(CU, "fetch((kc + 1)", k)])
+        self.assertEqual(sm.roles["lds_store_call"].lines, [line_of(CU, "stash(0);", k), line_of(CU, "stash(cur ^ 1);", k)])
+        self.assertEqual(sm.roles["store_C"].lines, [line_of(CU, "*(char4 *)(C + (size_t)row * N + col) = v;", k)])
+        self.assertEqual(sm.roles["launch"].lines, [line_of(CU, "gemm_dp<128, 2><<<")])
+        self.assertIn("__shared__", sm.short("shared_decl"))
+
+    def test_wmma_epilogue_through_shared(self):
+        sm = self.smap("gemm_wm<__half, __half>", CU_FP, "gemm_wm")
+        self.assertEqual(sm.roles["matrix"].lines, [line_of(CU_FP, "wmma::mma_sync(acc[p][q]")])
+        # store_matrix_sync into Cs and the lanes' reads of Cs come after the K loop: epilogue, not staging
+        epi = sm.roles["lds_epilogue"].lines
+        self.assertIn(line_of(CU_FP, "wmma::store_matrix_sync(Cs[w]"), epi)
+        self.assertNotIn(line_of(CU_FP, "wmma::store_matrix_sync(Cs[w]"), sm.roles["lds_store"].lines)
+        self.assertEqual(len(sm.roles["shuffle"].lines), 2)  # the two __syncwarp of the epilogue
 
 
 if __name__ == "__main__":

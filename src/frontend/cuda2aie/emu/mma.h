@@ -62,14 +62,15 @@ static inline int wmma_i(unsigned char v) { return v; }
 template <class D, class S> static inline D wmma_cvt(S v) { return (D)v; }
 template <> inline __hip_bfloat16 wmma_cvt<__hip_bfloat16, float>(float v) { return __float2bfloat16(v); }
 
-template <class F, class V> static inline void fill_fragment(F &f, V v) {
+template <class F, class V> static inline __attribute__((always_inline)) void fill_fragment(F &f, V v) {
     for (int i = 0; i < F::num_elements; i++)
         f.x[i] = wmma_cvt<typename F::element_type>(v);
 }
 
 // matrix_a / matrix_b with a compile-time layout
 template <class Use, int M, int N, int K, class T, class L, class P>
-static inline void load_matrix_sync(fragment<Use, M, N, K, T, L> &f, const P *p, unsigned ldm) {
+static inline __attribute__((always_inline)) void load_matrix_sync(fragment<Use, M, N, K, T, L> &f, const P *p,
+                                                                   unsigned ldm) {
     typedef fragment<Use, M, N, K, T, L> F;
     for (int r = 0; r < F::R; r++)
         for (int c = 0; c < F::C; c++)
@@ -77,14 +78,16 @@ static inline void load_matrix_sync(fragment<Use, M, N, K, T, L> &f, const P *p,
 }
 // accumulator with a run-time layout
 template <int M, int N, int K, class T, class P>
-static inline void load_matrix_sync(fragment<accumulator, M, N, K, T> &f, const P *p, unsigned ldm, layout_t l) {
+static inline __attribute__((always_inline)) void load_matrix_sync(fragment<accumulator, M, N, K, T> &f, const P *p,
+                                                                   unsigned ldm, layout_t l) {
     typedef fragment<accumulator, M, N, K, T> F;
     for (int r = 0; r < F::R; r++)
         for (int c = 0; c < F::C; c++)
             f.x[r * F::C + c] = l == mem_col_major ? p[(size_t)c * ldm + r] : p[(size_t)r * ldm + c];
 }
 template <int M, int N, int K, class T, class P>
-static inline void store_matrix_sync(P *p, const fragment<accumulator, M, N, K, T> &f, unsigned ldm, layout_t l) {
+static inline __attribute__((always_inline)) void store_matrix_sync(P *p, const fragment<accumulator, M, N, K, T> &f,
+                                                                    unsigned ldm, layout_t l) {
     typedef fragment<accumulator, M, N, K, T> F;
     for (int r = 0; r < F::R; r++)
         for (int c = 0; c < F::C; c++) {
@@ -111,8 +114,9 @@ template <> struct wmma_kind<precision::tf32> {
 };
 
 template <int M, int N, int K, class TA, class LA, class LB, class TC>
-static inline void mma_sync(fragment<accumulator, M, N, K, TC> &d, const fragment<matrix_a, M, N, K, TA, LA> &a,
-                            const fragment<matrix_b, M, N, K, TA, LB> &b, const fragment<accumulator, M, N, K, TC> &c) {
+static inline __attribute__((always_inline)) void
+mma_sync(fragment<accumulator, M, N, K, TC> &d, const fragment<matrix_a, M, N, K, TA, LA> &a,
+         const fragment<matrix_b, M, N, K, TA, LB> &b, const fragment<accumulator, M, N, K, TC> &c) {
     hipemu_count_wmma(wmma_kind<TA>::v);
     TC out[M * N];
     for (int i = 0; i < M; i++)

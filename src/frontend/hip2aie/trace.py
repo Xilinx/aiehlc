@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import provenance
 from . import source as S
 
 EMU_DIR = Path(__file__).resolve().parent / "emu"
@@ -69,6 +70,7 @@ class Trace:
     dims: dict[str, int]
     workdir: Path
     cpu: bool = False
+    sites: list = field(default_factory=list)  # provenance.Site: which source lines made the accesses / ops
 
     def acc(self, buf=None, rw=None, phase=None, block=None):
         return [a for a in self.accesses if (buf is None or a.buf == buf) and (rw is None or a.rw == rw)
@@ -243,7 +245,13 @@ def run(t: Target, dims: dict[str, int], workdir: Path, timeout: int = 600) -> T
                        timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"harness failed (rc {r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
-    return _parse(t, dims, workdir, trace_path)
+    tr = _parse(t, dims, workdir, trace_path)
+    tr.sites = provenance.symbolize(workdir / "harness", _raw_sites(trace_path), t.path)
+    return tr
+
+
+def _raw_sites(trace_path: Path) -> list[dict]:
+    return [ev for ev in map(json.loads, trace_path.read_text().splitlines()) if ev["ev"] == "site"]
 
 
 def _user_copy(t: Target, workdir: Path) -> Path | None:

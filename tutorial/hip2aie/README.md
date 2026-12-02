@@ -9,6 +9,8 @@ carried to the Versal AI Engine by **hip2aie** (`src/frontend/hip2aie`) -- witho
 | [1. How the language is transferred](01_language_transfer.md) | the two execution models; hip2aie's pipeline (run the kernel on x86, prove what it computes, read how it is organized, map, emit); every HIP / C construct and every HIP optimization and what it becomes on the AIE -- and why some do not transfer |
 | [2. Milestones](02_milestones.md) | each measured step: the HIP ladder on the MI210 (0.35 % -> 69.9 %) and the AIE ladder from the same source (0.052 % -> 85.3 %), with what each step changes and why it helps |
 | [3. Data types and meshes](03_dtypes_and_meshes.md) | bf16 / fp16 / bf32 / fp32 and any mesh (2 x 2 .. 4 x 6): the compiler changes, gemm_plan's two layouts, hip2aie's float path; int8 85.7 % on 4 x 4, 88.8-90.5 % on smaller meshes, the floats' numbers and limits |
+| [4. One kernel, source and target](04_source_to_target.md) | the HIP kernel with every optimization (`gemm_mf<128, 128, 64, 2>`: `__shared__` + padding, 16-byte loads, double buffer + prefetch, `__syncthreads`, MFMA + register blocking) in full, next to the full AIE code hip2aie writes at the `vector` and `plan` levels (24.6 % / 87.0 % on palmyra-14) and the naive kernel at `scalar`; every generated construct cites the HIP lines it stands for |
+| [5. Primitive by primitive](05_primitives.md) | each HIP primitive -- launch, `blockIdx` / `threadIdx`, global loads, `__shared__`, `__syncthreads`, double buffering, LDS padding, fragment reads, MFMA, register blocking, epilogue, L2 reuse, `__launch_bounds__` -- its source form, what the trace records, the rule, and the AIE code |
 
 ## Results (2026-11-28, every run `GOLDEN PASS` with the same `out_crc`)
 
@@ -37,6 +39,9 @@ python3 -m frontend.hip2aie translate ../example/hip2aie/cpu/gemm_cpu.c --functi
 
 # tests (no GPU or board needed)
 python3 -m pytest -q frontend/hip2aie/test/test_hip2aie.py
+
+# regenerate the listings of chapters 4 / 5 (and cuda2aie's 3 / 4) from the translator
+python3 ../tutorial/hip2aie/make_listings.py
 ```
 
 `--level` picks how far the translation goes: `scalar` (the source's statements), `vector` (`aie::mmul`),
