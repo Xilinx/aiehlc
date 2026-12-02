@@ -153,6 +153,8 @@ esac
 kobj_cache_get() {
     local fn="$1" e="${AIEHLC_KOBJ_CACHE}/$2" f
     [ -f "$e/kernel.o" ] && [ -f "$e/DONE" ] || return 1
+    # an entry stored before one-kernel AOT builds kept host_ctrlpkt.h: drop it, recompile
+    if [ -f ./ctrlpkt_sites.txt ] && [ ! -f "$e/cwd/host_ctrlpkt.h" ]; then rm -rf "$e"; return 1; fi
     # no -p: restored files must look new to the mtime-based reuse checks and make
     mkdir -p "${BUILD_DIR}" || return 1   # a fresh aout/ (aiehlc.sh wipes it) has no build/ yet
     cp "$e/kernel.o" "${BUILD_DIR}/kernel.o" || return 1
@@ -193,7 +195,10 @@ kobj_cache_put() {
     f=$(sed -nE 's/.*id="bridge.cfg" value="([^"]+)".*/\1/p' ./aieml.prx 2>/dev/null | head -1)
     if [ -n "$f" ] && [ -f "./$f" ]; then echo "$f" > "$t/bcf.name"; cp -L "./$f" "$t/bcf.after"; fi
     mkdir -p "$t/cwd"
-    for f in "./host_ctrlpkt_${fn}.h" "./kernel_${fn}_ctrlpkt.h" "./ctrlpkt_${fn}"; do
+    local single=()
+    # one-kernel AOT build: kc.sh writes the host's sites header without a kernel suffix (key covers host.cc)
+    [ -f ./ctrlpkt_sites.txt ] && single=("./host_ctrlpkt.h" "./ctrlpkt")
+    for f in "./host_ctrlpkt_${fn}.h" "./kernel_${fn}_ctrlpkt.h" "./ctrlpkt_${fn}" "${single[@]}"; do
         # -L: in the parallel path these may be links into the worklocal that kc.sh wrote through
         [ -e "$f" ] && cp -rpL "$f" "$t/cwd/"
     done
