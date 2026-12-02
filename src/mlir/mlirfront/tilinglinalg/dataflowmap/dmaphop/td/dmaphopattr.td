@@ -24,7 +24,6 @@ def DirectionAttr : I32EnumAttr<"Direction", "Port direction attribute",
 }
 
 def dmaphopdialect : Dialect {
-    // keep the pre-LLVM-24 textual form (inherent attrs in attr-dict)
     let useStrictPropertiesInAssemblyFormat = 0;
     let name = "dmaphop";
     let cppNamespace = "dmaphop";

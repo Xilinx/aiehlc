@@ -6,7 +6,6 @@
 include "mlir/IR/OpBase.td"
 
 def RoutingHWDialect : Dialect {
-    // keep the pre-LLVM-24 textual form (inherent attrs in attr-dict)
     let useStrictPropertiesInAssemblyFormat = 0;
     let name = "routinghw";
     let cppNamespace = "routinghw";

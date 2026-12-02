@@ -5254,13 +5254,11 @@ public:
             const llvm::RewriteBuffer *RewriteBuf =
                 TheRewriter.getRewriteBufferFor(TheRewriter.getSourceMgr().getMainFileID());
             if (RewriteBuf) {
-                // RewriteBuf->write(llvm::outs());
-                // llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
-	  		} else {
-					llvm::errs() << "RewriteBuf is null\n";
-				}
+            } else {
+                llvm::errs() << "RewriteBuf is null\n";
+            }
 
-			if (isTilingLinalgMode) {
+            if (isTilingLinalgMode) {
 				// ---- NEW PATH: tilinglinalg pipeline ----
 				llvm::outs() << "[TilingLinalg] Running multi-tile pipeline (mesh="
 							 << tilingMeshRows << "x" << tilingMeshCols << ")\n";

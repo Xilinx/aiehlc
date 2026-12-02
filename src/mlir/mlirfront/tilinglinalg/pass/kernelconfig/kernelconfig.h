@@ -73,7 +73,6 @@ class TilingBcf {
         return true;
     }
 
-    // The BCF placement as an llvm-aie linker script (SP starts at the stack base: the AIE stack grows up).
     std::string generateLdScript(uint32_t pmSize = 0x4000) const {
         auto sorted = symbols_;
         std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second < b.second; });

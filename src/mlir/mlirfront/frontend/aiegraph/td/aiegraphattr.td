@@ -13,7 +13,6 @@ include "mlir/Interfaces/FunctionInterfaces.td"
 include "mlir/IR/EnumAttr.td"
 
 def aiegraphdialect : Dialect {
-    // keep the pre-LLVM-24 textual form (inherent attrs in attr-dict)
     let useStrictPropertiesInAssemblyFormat = 0;
     let name = "aiegraph";
     let cppNamespace = "aiegraph";

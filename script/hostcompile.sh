@@ -599,7 +599,7 @@ if [[ "$platform" == "sim" ]]; then
     exit $?
 fi
 
-XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-${XILINX_VITIS}/aietools}"   # no Vitis: script/novitis_setup.sh
+XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-${XILINX_VITIS}/aietools}"
 LOCAL_ALIB_INCLUDE="${AIEHLC_ROOT}/thirdparty/alib/include"
 if [ -d "${LOCAL_ALIB_INCLUDE}/xaiengine" ] && [ "$(ls -A ${LOCAL_ALIB_INCLUDE}/xaiengine 2>/dev/null)" ]; then
     AIETOOLS_INCLUDE_BASE="${LOCAL_ALIB_INCLUDE}"

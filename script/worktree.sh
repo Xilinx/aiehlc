@@ -35,7 +35,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORKTREES_DIR="${REPO_ROOT}/.worktrees"
-LLVM_INSTALL_DIR="${LLVM_INSTALL_DIR:-}"   # empty: CMake finds LLVM 24 itself (doc/build.md)
+LLVM_INSTALL_DIR="${LLVM_INSTALL_DIR:-}"
 
 usage() {
     cat <<'EOF'

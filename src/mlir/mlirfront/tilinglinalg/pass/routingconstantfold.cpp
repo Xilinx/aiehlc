@@ -111,10 +111,6 @@ struct FoldConstantOperandsIntoCall : public mlir::OpRewritePattern<mlir::emitc:
                     newArgs[i] = constValue;
                     changed = true;
                 } else {
-                    // all the func parameter should present in the newArgs, for the operand ,it should have a slot in
-                    // newArgs but declare it is operand by using n:Index, n is the index of operand paramerter, for
-                    // example func(%a,%b) , 1:Index means the second operand , it is %b, the newArgs can be [1:i32,
-                    // 1:Index, 0:Index] then after convert into c like func(1, %b, %a)
                     newArgs[i] = rewriter.getIndexAttr(operandIdx++);
                     newOperands.push_back(currentOperand);
                 }
@@ -208,16 +204,11 @@ struct FoldConstantOperandsIntoCallOpaqueOp : public mlir::OpRewritePattern<mlir
                 if (operandIndex >= callOp.getNumOperands())
                     return mlir::failure();
                 mlir::Value currentOperand = callOp.getOperands()[operandIndex];
-                // Check if this is a PartitionTensor* from emitc.expression containing emitc.apply "&"
                 if (mlir::Attribute constValue =
                         findConstantValue(getContext(), rewriter, calleeName, currentOperand)) {
                     newArgs[i] = constValue;
                     changed = true;
                 } else {
-                    // all the func parameter should present in the newArgs, for the operand ,it should have a slot in
-                    // newArgs but declare it is operand by using n:Index, n is the index of operand paramerter, for
-                    // example func(%a,%b) , 1:Index means the second operand , it is %b, the newArgs can be [1:i32,
-                    // 1:Index, 0:Index] then after convert into c like func(1, %b, %a)
                     newArgs[i] = rewriter.getIndexAttr(operandIdx++);
                     newOperands.push_back(currentOperand);
                 }

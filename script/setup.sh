@@ -66,17 +66,11 @@ USE_LLVMAIE=0
 SKIP_BSP=0
 LOCAL_AIE_RT_REPO=0
 PATH_SET_ONLY=0
-# aie-rt: AMD-AECG-AIENGINE/aie-rt main-aie-next first, else Xilinx/aie-rt xlnx_rel_v2026.2.
-# Both have the AIE2PS driver and XAIE_PART_INIT_OPT_CTRL_TLASTERROR_DISABLE (used by the
-# high-throughput control path in src/mlir/runtime/aie_runtime.c, required); Xilinx main-aie and
-# xlnx_rel_v2026.1 lack it and are not supported.
-# AIE_RT_REPO=<url|local clone> [AIE_RT_BRANCH=<branch>] uses only that repo, no fallback.
 AIE_RT_PRIMARY_REPO="https://github.com/AMD-AECG-AIENGINE/aie-rt.git"
 AIE_RT_PRIMARY_BRANCH="main-aie-next"
 AIE_RT_FALLBACK_REPO="https://github.com/Xilinx/aie-rt.git"
 AIE_RT_FALLBACK_BRANCH="xlnx_rel_v2026.2"
 
-# aierepo_clone_default: the AIE_RT_REPO override, else the primary repo, else the fallback.
 aierepo_clone_default() {
     if [ -n "${AIE_RT_REPO:-}" ]; then
         echo "Installing aie-rt headers from ${AIE_RT_REPO} (branch ${AIE_RT_BRANCH:-${AIE_RT_PRIMARY_BRANCH}})"
@@ -85,7 +79,7 @@ aierepo_clone_default() {
     fi
     echo "Installing aie-rt headers from ${AIE_RT_PRIMARY_REPO} (branch ${AIE_RT_PRIMARY_BRANCH})"
     aierepo_download_check "${AIE_RT_PRIMARY_REPO}" "${AIE_RT_PRIMARY_BRANCH}" && return 0
-    [ -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] && return 1   # cloned, but its headers failed
+    [ -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] && return 1
     echo "Falling back to ${AIE_RT_FALLBACK_REPO} (branch ${AIE_RT_FALLBACK_BRANCH})"
     aierepo_download_check "${AIE_RT_FALLBACK_REPO}" "${AIE_RT_FALLBACK_BRANCH}"
 }
@@ -123,7 +117,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --vitis-settings|--path-to-vitis-settings)
             VITIS_SETTINGS_PATH="$2"
-            AIEHLC_VITIS="$2"   # an explicit choice replaces the saved one
+            AIEHLC_VITIS="$2"
             shift 2
             ;;
         *)
@@ -142,7 +136,6 @@ if [ "${PATH_SET_ONLY:-0}" -eq 0 ] && [ "${AIEHLC_DEV}" -eq 1 ]; then
     fi
 fi
 
-# llvm-aie (Peano), the open-source AIE kernel compiler, into thirdparty/llvm-aie
 aiehlc_install_llvm_aie() {
     if [ ! -e "${AIEHLC_DIR}/thirdparty/llvm-aie" ]; then
         (cd "$AIEHLC_DIR/thirdparty" &&
@@ -166,7 +159,6 @@ if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
 fi
 popd
 
-#set up the vitis path (no Vitis found: script/vitis_select.sh asks, or uses the saved choice)
 source "$SCRIPT_DIR/vitis_select.sh"
 unset AIEHLC_NO_VITIS
 if [ -n "${XILINX_VITIS:-}" ]; then
@@ -182,8 +174,6 @@ elif which aiecompiler > /dev/null 2>&1; then
 else
     echo "XILINX_VITIS is not set or aiecompiler not found."
     if [ -z "${AIEHLC_VITIS:-}" ] && [ ! -f "$VITIS_SETTINGS_PATH" ]; then
-        # Not at the default (AMD-internal /proj) path: use a local install, newest first --
-        # the aiehlc-managed one (script/install_vitis.sh), then the AMD installer defaults.
         _aiehlc_vitis_dest="${AIEHLC_VITIS_INSTALL_DIR:-$(cd "$AIEHLC_DIR/.." && pwd)/Xilinx}"
         _aiehlc_local=$(ls -1 "$_aiehlc_vitis_dest"/*/Vitis/settings64.sh \
                               /tools/Xilinx/*/Vitis/settings64.sh /tools/Xilinx/Vitis/*/settings64.sh \
@@ -223,7 +213,6 @@ if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
 fi
 
 echo "XILINX_VITIS: ${XILINX_VITIS:-}"
-# AI Engine tools license given to setup earlier (vitis_select.sh aiehlc_license_use)
 if [ -f "${AIEHLC_DIR%/}/.aiehlc_license" ]; then
     _aiehlc_lic="$(cat "${AIEHLC_DIR%/}/.aiehlc_license")"
     case ":${XILINXD_LICENSE_FILE:-}:" in
@@ -266,7 +255,6 @@ else
     export CLANG_INCLUDE_PATH="${_gcc_include_base}/${_gcc_version}/include/"
 fi
 unset _gcc_include_base _gcc_version
-# No AIE compiler license (vitis_select.sh): kernels go to llvm-aie until the license check passes.
 if [ "${AIEHLC_NO_VITIS:-0}" != "1" ] && [ "$(cat "${AIEHLC_DIR%/}/.aiehlc_kernel_compiler" 2>/dev/null)" = "llvm-aie" ]; then
     [ "${PATH_SET_ONLY:-0}" != "1" ] && { aiehlc_install_llvm_aie || return 1; }
     export AIEHLC_USE_LLVM_AIE=1
@@ -280,8 +268,6 @@ if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
         aiehlc_novitis_setup
     fi
 fi
-# LLVM/MLIR/clang 24+ build (script/llvm/build.sh). Respect a caller-set value;
-# otherwise the first LLVM 24+ of the same candidates CMakeLists.txt searches.
 if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     _aiehlc_main="$(cd "$AIEHLC_DIR" && pwd)"
     if _gcd="$(git -C "$AIEHLC_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
@@ -308,7 +294,7 @@ else
 fi
 
 if [ "$SKIP_BSP" -eq 0 ]; then
-    rm -f "${AIE_DRIVER_PARENT_DIR}/.aiehlc_libcache_key"   # alib is wiped below: aiehlc.sh must rebuild it
+    rm -f "${AIE_DRIVER_PARENT_DIR}/.aiehlc_libcache_key"
     if [ -d "${AIE_DRIVER_PARENT_DIR}/include/" ]; then
         echo "Cleaning thirdparty/alib/include/ directory..."
         rm -rf "${AIE_DRIVER_PARENT_DIR}/include/"

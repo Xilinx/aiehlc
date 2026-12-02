@@ -64,9 +64,6 @@ using namespace dmaphop;
 #include "aiehlcsymbol.h"
 #include "dmaphopop.h.inc"
 namespace dmaphop {
-// LLVM 24 ODS emits Op::create(builder, loc, <result>, ...); a result named like its
-// class (`port`, `tile`) shadowed the class inside it, so the classes are PortOp /
-// TileOp and the old names stay as aliases.
 using port = PortOp;
 using tile = TileOp;
 } // namespace dmaphop
