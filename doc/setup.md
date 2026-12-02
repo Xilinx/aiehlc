@@ -87,11 +87,12 @@ current directory.
 
 ### Step 4: run it
 
-**On the AIE simulator** (no board):
+**On the AIE simulator** (no board; the simulator examples avoid board-only headers such as
+`xil_cache.h`, so use one of them, e.g. `passthrough_sim.cc`):
 
 ```bash
-source script/aiehlc.sh --platform sim --aie-version 5 \
-    --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
+source script/aiehlc.sh --platform sim --aie-version 5 --sim-tiles 0:3 \
+    --runtime-source-file ./example/tileprogram/ccode/passthrough_sim.cc
 bash script/runsim.sh aout/worklocal
 ```
 
