@@ -157,11 +157,9 @@ source script/aiehlc.sh --aie-version 5 \
 `aiehlc.sh` picks llvm-aie for the kernel on its own (`aiehlc.sh: no Vitis -- compiling the
 kernel with llvm-aie`).
 
-> **Status:** without Vitis, setup, the AIE driver library build and aiehlc's code generation
-> (`aout/worklocal/host.cc`, `kernel.cc`, `routing.cc`) work. The **kernel compile does not yet**:
-> the kernels use the AIE window API headers (`adf/window/window.h`) that only Vitis ships, and
-> the multi-tile flow does not yet write the linker script llvm-aie needs. Until that is done, use
-> [section 1](#1-user-setup-with-vitis) to get a board ELF.
+> **Status:** without Vitis the whole build works -- the kernel is compiled and linked by llvm-aie,
+> the host by the Arm GNU toolchain, and you get `aout/main.elf`. It has not been run on a board
+> yet, and llvm-aie is experimental: for production use, prefer [section 1](#1-user-setup-with-vitis).
 
 ---
 
