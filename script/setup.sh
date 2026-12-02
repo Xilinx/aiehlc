@@ -142,16 +142,21 @@ if [ "${PATH_SET_ONLY:-0}" -eq 0 ] && [ "${AIEHLC_DEV}" -eq 1 ]; then
     fi
 fi
 
-pushd .
-
-if [ "$USE_LLVMAIE" -eq 1 ]; then
+# llvm-aie (Peano), the open-source AIE kernel compiler, into thirdparty/llvm-aie
+aiehlc_install_llvm_aie() {
     if [ ! -e "${AIEHLC_DIR}/thirdparty/llvm-aie" ]; then
-        cd "$AIEHLC_DIR/thirdparty"
-        pip download llvm_aie -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
-        unzip llvm_aie*whl
+        (cd "$AIEHLC_DIR/thirdparty" &&
+            python3 -m pip download --no-deps llvm_aie -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly &&
+            unzip -q llvm_aie*whl) || { echo "ERROR: llvm-aie download failed"; return 1; }
     else
         echo "llvm-aie directory already exists. Skipping download and extraction."
     fi
+}
+
+pushd .
+
+if [ "$USE_LLVMAIE" -eq 1 ]; then
+    aiehlc_install_llvm_aie
 else
     echo "Skipping llvm-aie installation (pass --enable-llvmaie to install it)."
 fi
@@ -252,6 +257,15 @@ else
     export CLANG_INCLUDE_PATH="${_gcc_include_base}/${_gcc_version}/include/"
 fi
 unset _gcc_include_base _gcc_version
+if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
+    source "$SCRIPT_DIR/novitis_setup.sh"
+    if [ "${PATH_SET_ONLY:-0}" != "1" ]; then
+        aiehlc_install_llvm_aie || return 1
+        aiehlc_novitis_setup fetch || return 1
+    else
+        aiehlc_novitis_setup
+    fi
+fi
 # LLVM/MLIR/clang 24+ build (script/llvm/build.sh). Respect a caller-set value;
 # otherwise the first LLVM 24+ of the same candidates CMakeLists.txt searches.
 if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
