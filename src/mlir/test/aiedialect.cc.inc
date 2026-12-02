@@ -15,6 +15,7 @@
 MLIR_DEFINE_EXPLICIT_TYPE_ID(::mlir::AieADialect)
 namespace mlir {
 
+
 AieADialect::AieADialect(::mlir::MLIRContext *context)
     : ::mlir::Dialect(getDialectNamespace(), context, ::mlir::TypeID::get<AieADialect>())
     
@@ -24,5 +25,6 @@ AieADialect::AieADialect(::mlir::MLIRContext *context)
 }
 
 AieADialect::~AieADialect() = default;
+
 
 } // namespace mlir
