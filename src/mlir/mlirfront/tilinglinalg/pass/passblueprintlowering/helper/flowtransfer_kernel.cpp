@@ -766,7 +766,11 @@ void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitD
             for (const dfplan::PlanStream &ps : dfplan::activePlan().streams)
                 if (ps.arg == c.funcArgIdx)
                     slots = std::max(slots, ps.slots);
-            const int64_t have = (int64_t)bufCount * ((kernelBufElements * t.elementSizeBytes + 31) / 32 * 32);
+            // the buffers as the allocator places them: each 4-byte rounded, 32-byte aligned -- the last one
+            // ends at its size, not at the next 32-byte boundary (a 3-way split gave 2 x 8188 B = a 16380 B
+            // span, counted as 16384, so a 2 x 8192 B copy was refused later in assignCopyCores)
+            const int64_t sz = (kernelBufElements * t.elementSizeBytes + 3) & ~(int64_t)3;
+            const int64_t have = (int64_t)(bufCount - 1) * ((sz + 31) / 32 * 32) + sz;
             const int64_t need = slots > 0 ? (int64_t)(slots - 1) * ((block + 31) / 32 * 32) + block : 0;
             if (block > 0 && have < need) {
                 kernelBufElements = std::max<int64_t>(kernelBufElements, block / t.elementSizeBytes);

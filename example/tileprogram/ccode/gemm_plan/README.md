@@ -50,3 +50,22 @@ declaretile.self`, `routed 28 plan net(s): 138 switch connections`,
 | **+ allocated resources, device table, inlined plan runtime with tile sync (as committed)** | **1.147-1.153 ms every launch, 1.150 mean** | **85.3-85.7 % / 85.5 % mean** |
 
 The first launch (2.18 ms) also loads the kernel and B; it is excluded from the steady mean.
+
+## Data types and meshes (`GP_DTYPE`, `GP_HW_ROWS` x `GP_HW_COLS`; palmyra-14, 1000 MHz, 2026-11-28)
+
+`--define GP_DTYPE=1..5`: int8, bf16, fp16, bf32 (bf16 in / fp32 out), fp32. The ports stay byte windows; the
+microkernel (`mmul<8,8,8,T,T,accfloat>`, fp32 `mmul<4,8,4,float,float>`) and the host (`gplan_ref.h`: data,
+rule and crc of each dtype) are the only dtype-aware parts. `--define GP_HW_ROWS=R --define GP_HW_COLS=C`:
+layout 1 (this file's shared 2 x 8) for 4 x C, layout 2 (row / column `.share = broadcast`) for any other
+R <= C; 1 x 1 is refused. Every row GOLDEN PASS:
+
+| build | steady | % of peak |
+|---|---|---|
+| int8 4 x 4 (default) | 1.435 ms | 85.65 % |
+| int8 4 x 2 / 4 x 6 (N 256 / 768) | 1.417 / 1.446 ms | 86.74 / 84.98 % |
+| int8 3 x 3 / 2 x 2 / 2 x 4 / 1 x 2 (layout 2) | 0.922 / 1.363 / 1.369 / 1.449 ms | 88.81 / 90.13 / 89.75 / 90.46 % |
+| bf16 / fp16 4 x 4 | 6.926 ms | 35.5 % |
+| bf32 4 x 4 (M 4096) | 4.587 ms | 28.6 % |
+| fp32 4 x 4 (M 4096) | 977.8 ms | 0.27 % (emulated fp32 mmul) |
+
+Skills `gemmplandtypes`, `gemmplanmesh`; tutorial `tutorial/hip2aie/03_dtypes_and_meshes.md`.

@@ -5,6 +5,7 @@
 
 #include "passdfscheduletoapi.h"
 #include "aie_runtime_resource.h"
+#include "../dataflowplan/plantarget.h"
 #include "mlir/Conversion/SCFToEmitC/SCFToEmitC.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -1902,6 +1903,29 @@ struct StartIoInnerPattern : public OpConversionPattern<dfschedule::StartIoOp> {
         // transfer starts on the first launch only; later launches get an event __Runtime_wait skips.
         const char *startFn =
             op->hasAttr("dfschedule.first_launch_only") ? "__Runtime_startio_first" : "__Runtime_startio";
+        // A channel start repeats at most chMaxRepeat (256) times: a longer walk (a gathered output of many
+        // cores x tiles, e.g. 6 cores x 60 tiles on one shim S2MM channel) goes into the channel's task queue
+        // as n equal starts of the same BD (n <= chStartQueue), as the dataflow plan does for its channels
+        // (plandma.cpp). A walk that cannot be split is a build error -- the runtime would refuse the start
+        // ("Invalid Repeat Count") and the launch would hang.
+        const dfplan::PlanTarget &T = dfplan::planTarget();
+        if ((int64_t)repeatCount > T.chMaxRepeat) {
+            int n = 2;
+            while (n <= T.chStartQueue && (repeatCount % n || repeatCount / n > (uint32_t)T.chMaxRepeat))
+                n++;
+            if (n > T.chStartQueue)
+                return op.emitError() << "a DMA channel start would repeat " << repeatCount << " times: at most "
+                                      << T.chMaxRepeat << " per start and " << T.chStartQueue
+                                      << " equal starts in the task queue";
+            llvm::outs() << "[DfscheduleToApi] start_io repeat " << repeatCount << " > " << T.chMaxRepeat << ": " << n
+                         << " queued starts of " << repeatCount / n << "\n";
+            auto part = rewriter.create<emitc::ConstantOp>(loc, rewriter.getI32Type(),
+                                                           rewriter.getI32IntegerAttr((int32_t)(repeatCount / n)));
+            for (int q = 0; q < n - 1; q++)
+                rewriter.create<emitc::CallOpaqueOp>(loc, ioEventType, startFn, nullptr, nullptr,
+                                                     ValueRange{state.devInstRef, ioHandle, bdId, part.getResult()});
+            repeatConst = part;
+        }
         auto startIoCall = rewriter.create<emitc::CallOpaqueOp>(loc, ioEventType, startFn, nullptr, nullptr,
                                                                 ValueRange{
                                                                     state.devInstRef,       // XAie_DevInst* dev
