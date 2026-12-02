@@ -143,7 +143,8 @@ EOF
   ~/.Xilinx/ or point to it:  export XILINXD_LICENSE_FILE=<path to the .lic file>
   Step by step: doc/setup.md, "Step 2: the AIE compiler license"
   then rerun: source script/setup.sh
-  Until then aiehlc.sh builds kernels with the open-source llvm-aie compiler.
+  Until then aiehlc.sh builds kernels with the open-source llvm-aie compiler (experimental),
+  and the AIE simulator (--platform sim) does not work.
 EOF
         echo "llvm-aie" > "$kc"
     else
