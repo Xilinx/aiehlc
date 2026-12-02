@@ -63,16 +63,36 @@ branch `xlnx_rel_v2026.2`; `AIE_RT_REPO` / `AIE_RT_BRANCH` to pick another).
 
 ### Step 2: the AIE compiler license
 
-After Vitis is set up, setup compiles a one-line kernel with the AIE compiler (`xchesscc`). If
-that fails for lack of a license it says so: request an AI Engine tools license from the AMD
-Product Licensing site (https://www.xilinx.com/getlicense), save the `.lic` file and
+The AIE kernel compiler (`xchesscc`) and the AIE simulator need an AI Engine tools license; the
+rest of Vitis does not. Setup tests it with a one-line kernel compile and tells you when it is
+missing (`AIEMLbuild license not found` or similar). To get one:
 
-```bash
-export XILINXD_LICENSE_FILE=<path to the .lic file>
-```
+1. **Find your host ID.** A node-locked license is tied to the network card (MAC address) of the
+   machine that compiles:
+   ```bash
+   ip link show | awk '/link\/ether/ {print $2}'      # e.g. 3c:ec:ef:12:34:56
+   ```
+   Use the address of the machine's permanent Ethernet interface (not a docker/virtual one).
+   The Vivado License Manager in your Vitis install (`vlm`) shows the same host IDs.
+2. **Request the license.** Sign in to the AMD Product Licensing site,
+   https://www.xilinx.com/getlicense, with your AMD account. Under *Create New Licenses*, select the
+   AI Engine tools license for Vitis (it covers the AIE compiler and simulator features named in
+   the error, e.g. `AIEMLbuild`, `AIEMLv2build`), choose **node-locked**, and enter the host ID
+   from step 1. Licensing sends a `Xilinx.lic` file (also downloadable from the site's
+   *Manage Licenses* tab).
+3. **Install it.** Copy the file to `~/.Xilinx/` (Vitis looks there), or point to it:
+   ```bash
+   mkdir -p ~/.Xilinx && cp Xilinx.lic ~/.Xilinx/
+   # or: export XILINXD_LICENSE_FILE=/path/to/Xilinx.lic
+   # a license server instead: export XILINXD_LICENSE_FILE=<port>@<server>
+   ```
+4. **Check it:** `source script/setup.sh` again; it prints `AIE compiler (xchesscc): OK`.
 
-Until then, kernels can be built with the open-source compiler: add `--use-llvm-aie` to
-`aiehlc.sh` (see [section 2](#2-user-setup-without-vitis) for its limits).
+In `script/docker.sh` the container sees `~/.Xilinx` and every `*_LICENSE_FILE` variable, and runs
+with the host's network so a node-locked license matches the host ID.
+
+Until the license works, setup switches kernel builds to the open-source llvm-aie compiler on its
+own (see [section 2](#2-user-setup-without-vitis) for its limits); the simulator needs the license.
 
 ### Step 3: compile an example
 
@@ -167,7 +187,7 @@ kernel with llvm-aie`).
 ## 3. Developer setup
 
 For changing aiehlc itself (the compiler, the MLIR passes, the runtime). Requires Vitis: do
-[section 1](#1-user-setup-with-vitis) step 1 first. Extra host packages (Ubuntu; `script/docker.sh`
+[section 1](#1-user-setup-with-vitis) steps 1 and 2 (Vitis and the AIE tools license) first. Extra host packages (Ubuntu; `script/docker.sh`
 has them): `sudo apt-get install cmake ninja-build zlib1g-dev libzstd-dev liblzma-dev libxml2-dev`.
 Then:
 
