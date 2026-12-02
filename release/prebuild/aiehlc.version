@@ -1,0 +1,5 @@
+commit=f84a7ad978a6f4f8fe79e7001878d4141e1a34fb
+dirty=no
+llvm=24.0.0git
+glibc_floor=2.34
+built=2026-12-01T20:18:26Z
