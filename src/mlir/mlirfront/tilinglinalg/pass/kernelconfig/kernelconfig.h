@@ -9,6 +9,7 @@
 #ifndef TILINGLINALG_KERNELCONFIG_H
 #define TILINGLINALG_KERNELCONFIG_H
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -69,6 +70,48 @@ class TilingBcf {
             return false;
         ofs << generate();
         ofs.close();
+        return true;
+    }
+
+    // The BCF placement as an llvm-aie linker script (SP starts at the stack base: the AIE stack grows up).
+    std::string generateLdScript(uint32_t pmSize = 0x4000) const {
+        auto sorted = symbols_;
+        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
+        uint32_t last = stackAddr_ + stackSize_;
+        for (const auto &sym : sorted)
+            last = std::max(last, sym.second);
+        uint32_t limit = 0x80000;
+        for (const auto &r : reservedDMB_)
+            if (r.first >= last)
+                limit = std::min(limit, r.first);
+
+        std::ostringstream o;
+        o << std::hex;
+        o << "ENTRY(__start)\nSECTIONS\n{\n  . = 0x0;\n";
+        o << "  .text : {\n    KEEP(*crt0.o(.text*))\n    *(.text._main_init)\n    *(.text*)\n  }\n";
+        o << "  ASSERT(. <= 0x" << pmSize << ", \"kernel program memory overflow\")\n";
+        o << "  _sp_start_value_DM_stack = 0x" << stackAddr_ << ";\n";
+        for (const auto &sym : sorted) {
+            o << "  .bss." << sym.first << " 0x" << sym.second << " : { *(.bss." << sym.first << ") *(.data."
+              << sym.first << ") }\n";
+        }
+        o << "  . = MAX(., 0x" << stackAddr_ + stackSize_ << ");\n";
+        o << "  .data : { *(.data*) *(.rodata*) *(.init_array*) *(.fini_array*) }\n";
+        o << "  .bss : { *(.bss*) *(COMMON) }\n";
+        o << "  ASSERT(. <= 0x" << limit << ", \"kernel data memory overflow\")\n";
+        for (const auto &sym : sorted) {
+            o << "  ASSERT(" << sym.first << " == 0x" << sym.second << ", \"" << sym.first
+              << " not at its BCF address\")\n";
+        }
+        o << "}\nPROVIDE(_main = main);\n";
+        return o.str();
+    }
+
+    bool exportLdScript(const std::string &path) const {
+        std::ofstream ofs(path);
+        if (!ofs.is_open())
+            return false;
+        ofs << generateLdScript();
         return true;
     }
 

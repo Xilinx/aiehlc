@@ -17,7 +17,9 @@
 #include <aie2psintrin.h>
 #endif
 
+#if __has_include(<adf/window/window.h>)
 #include <adf/window/window.h>
+#endif
 // #include <aie_api/adf/window.hpp>
 
 # if 0

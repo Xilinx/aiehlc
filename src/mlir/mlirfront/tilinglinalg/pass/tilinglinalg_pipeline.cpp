@@ -2426,6 +2426,10 @@ after_host_emit:
             } else {
                 llvm::errs() << "Failed to write BCF to " << bcfPath << "\n";
             }
+            std::string ldPath =
+                outputDir + "/" + (hostFuncSuffix.empty() ? "main" : "main_" + hostFuncSuffix) + ".ld.script";
+            if (!bcf.exportLdScript(ldPath))
+                llvm::errs() << "Failed to write linker script to " << ldPath << "\n";
 
             TilingPrx prx("kernel", 22);
             prx.setBcfPath(bcfBaseName + ".bcf");
