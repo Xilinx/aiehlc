@@ -117,6 +117,7 @@ aiehlc_vitis_choose() {
 aiehlc_aie_license_check() {
     command -v xchesscc >/dev/null 2>&1 || return 0
     local stamp="${AIEHLC_DIR%/}/.aiehlc_aie_license_ok" t log rc
+    local kc="${AIEHLC_DIR%/}/.aiehlc_kernel_compiler"
     [ -f "$stamp" ] && [ "$(cat "$stamp")" = "${XILINX_VITIS:-}" ] && return 0
     t="$(mktemp -d)" || return 0
     echo 'int f(int a) { return a + 1; }' > "$t/t.cc"
@@ -127,6 +128,7 @@ aiehlc_aie_license_check() {
     rm -rf "$t"
     if [ "$rc" -eq 0 ]; then
         echo "${XILINX_VITIS:-}" > "$stamp"
+        rm -f "$kc"
         echo "AIE compiler (xchesscc): OK"
         return 0
     fi
@@ -139,8 +141,10 @@ EOF
   Request an AI Engine tools license from the AMD Product Licensing site
   (https://www.xilinx.com/getlicense), save the .lic file and point to it:
       export XILINXD_LICENSE_FILE=<path to the .lic file>
-  Until then build kernels with the open-source compiler: aiehlc.sh ... --use-llvm-aie
+  then rerun: source script/setup.sh
+  Until then aiehlc.sh builds kernels with the open-source llvm-aie compiler.
 EOF
+        echo "llvm-aie" > "$kc"
     else
         echo "WARNING: test compile with xchesscc failed (rc $rc):"
         printf '%s\n' "$log" | tail -5 | sed 's/^/    /'
