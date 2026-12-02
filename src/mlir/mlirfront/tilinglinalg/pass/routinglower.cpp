@@ -1033,8 +1033,8 @@ struct RoutingmovedatabyioConvert : public ConversionPattern {
         int row = createhwmesh.getRow();
         auto shape = createscheduletensor.getShape();
 
-        int tensor_x = shape[0].cast<mlir::IntegerAttr>().getInt();
-        int tensor_y = shape[1].cast<mlir::IntegerAttr>().getInt();
+        int tensor_x = llvm::cast<mlir::IntegerAttr>(shape[0]).getInt();
+        int tensor_y = llvm::cast<mlir::IntegerAttr>(shape[1]).getInt();
 
         llvm::StringRef split_axis = partitionmesh.getSplitaxis();
         llvm::StringRef hw_axis_owner = partitiontensor.getPartition().getHwAxisOwner();
