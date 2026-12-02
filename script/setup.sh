@@ -223,8 +223,17 @@ if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
 fi
 
 echo "XILINX_VITIS: ${XILINX_VITIS:-}"
+# AI Engine tools license given to setup earlier (vitis_select.sh aiehlc_license_use)
+if [ -f "${AIEHLC_DIR%/}/.aiehlc_license" ]; then
+    _aiehlc_lic="$(cat "${AIEHLC_DIR%/}/.aiehlc_license")"
+    case ":${XILINXD_LICENSE_FILE:-}:" in
+        *":${_aiehlc_lic}:"*) ;;
+        *) export XILINXD_LICENSE_FILE="${_aiehlc_lic}${XILINXD_LICENSE_FILE:+:$XILINXD_LICENSE_FILE}" ;;
+    esac
+    unset _aiehlc_lic
+fi
 if [ -n "${XILINX_VITIS:-}" ] && [ "${PATH_SET_ONLY:-0}" != "1" ]; then
-    aiehlc_aie_license_check
+    aiehlc_aie_license_check || return 1
 fi
 
 if [ -n "${XILINX_VITIS:-}" ]; then
