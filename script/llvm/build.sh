@@ -4,11 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 ###############################################################################
 # Fetch and build the LLVM/MLIR/clang aiehlc links against (doc/build.md:
-# LLVM 24, RTTI on, mlir+clang).
 #   bash script/llvm/build.sh [LLVM_SRC_DIR]
-#   (default: $AIEHLC_LLVM_SRC_DIR, else <main checkout>/thirdparty/llvm-project-24, shared by all git worktrees)
-# Env: LLVM_REF (default: the pinned LLVM 24 commit below), LLVM_JOBS (default nproc),
-#      LLVM_TARGETS (default "Native;AArch64;NVPTX;AMDGPU").
 # Result: <LLVM_SRC_DIR>/build -- pass it as LLVM_INSTALL_DIR
 #      (cmake -DLLVM_INSTALL_DIR=... or export before `source script/setup.sh`).
 set -euo pipefail

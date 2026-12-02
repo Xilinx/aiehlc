@@ -24,7 +24,6 @@ include "dfscheduletype.td"
 
 #ifndef AIEHLC_PUBLIC_SYMBOL_TD
 #define AIEHLC_PUBLIC_SYMBOL_TD
-// every aiehlc symbol is public (tilinglinalg/aiehlcsymbol.h)
 def AiehlcPublicSymbol : NativeOpTrait<"PublicSymbol"> { let cppNamespace = "::aiehlc"; }
 #endif
 

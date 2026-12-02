@@ -18,7 +18,6 @@ include "mlir/IR/EnumAttr.td"
 
 // Dialect: dfscheblueprint
 def dfscheblueprintdialect : Dialect {
-    // keep the pre-LLVM-24 textual form (inherent attrs in attr-dict)
     let useStrictPropertiesInAssemblyFormat = 0;
     let name = "dfscheblueprint";
     let cppNamespace = "dfscheblueprint";

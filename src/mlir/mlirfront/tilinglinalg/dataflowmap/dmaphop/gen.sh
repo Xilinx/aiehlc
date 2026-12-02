@@ -40,8 +40,6 @@ ${LLVM_BIN}/mlir-tblgen -gen-typedef-decls $TD/dmaphoptype.td -typedefs-dialect=
 ${LLVM_BIN}/mlir-tblgen --gen-attrdef-defs $TD/dmaphopattr.td -attrdefs-dialect=dmaphop -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} >  $INC/dmaphopattr.cc.inc
 ${LLVM_BIN}/mlir-tblgen --gen-attrdef-decls $TD/dmaphopattr.td -attrdefs-dialect=dmaphop -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} >  $INC/dmaphopattr.h.inc
 
-#${LLVM_BIN}/mlir-tblgen --gen-type-interface-defs $TD/dmamapterface.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o  $INC/dmamapterface.cc.inc
-#${LLVM_BIN}/mlir-tblgen --gen-type-interface-decls $TD/dmamapterface.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o  $INC/dmamapterface.h.inc
 
 ${LLVM_BIN}/mlir-tblgen -gen-op-defs $TD/dmaphopop.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} > $INC/dmaphopop.cc.inc
 ${LLVM_BIN}/mlir-tblgen -gen-op-decls $TD/dmaphopop.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} > $INC/dmaphopop.h.inc

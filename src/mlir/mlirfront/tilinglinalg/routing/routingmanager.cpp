@@ -51,9 +51,6 @@ int64_t tilearrayType::getTileBase() const {
 LogicalResult createtilearrayOp::inferReturnTypes(mlir::MLIRContext *ctx, std::optional<mlir::Location>,
                                                   mlir::ValueRange, mlir::DictionaryAttr args, mlir::PropertyRef,
                                                   mlir::RegionRange, llvm::SmallVectorImpl<mlir::Type> &infer) {
-    // args is arguments
-    // auto items = args.get("items").dyn_cast_or_null<TileRangeArrayAttr>();
-    // if (!items) return failure();
     TileRangeAttr ta = TileRangeAttr::get(ctx, -1,-1);
     llvm::SmallVector<TileRangeAttr,4> slist;
     slist.push_back(ta);
@@ -65,7 +62,6 @@ LogicalResult createtilearrayOp::inferReturnTypes(mlir::MLIRContext *ctx, std::o
 LogicalResult createdataio::inferReturnTypes(mlir::MLIRContext *ctx, std::optional<mlir::Location>, mlir::ValueRange,
                                              mlir::DictionaryAttr args, mlir::PropertyRef, mlir::RegionRange,
                                              llvm::SmallVectorImpl<mlir::Type> &infer) {
-    // args is arguments
     auto items = llvm::dyn_cast_or_null<StringAttr>(args.get("iotype"));
     auto items2 = llvm::dyn_cast_or_null<StringAttr>(args.get("direction"));
     if (!items || !items)

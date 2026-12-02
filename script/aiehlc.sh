@@ -517,7 +517,6 @@ if [ "$COMPILE_AIELIB_ONLY" -eq 0 ] && [ -z "$runtime_source_file" ]; then
     return 0
 fi
 
-# Convert runtime_source_file to an absolute path: relative to AIEHLC_DIR, else to the cwd
 if [ -n "$runtime_source_file" ] && [[ "$runtime_source_file" != /* ]]; then
     if [ -f "${AIEHLC_DIR}/${runtime_source_file}" ]; then
         runtime_source_file="$(cd "${AIEHLC_DIR}" && cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
@@ -546,7 +545,6 @@ if [ -n "${XILINX_VITIS:-}" ] && [ "$use_llvm_aie" != "true" ] && [ "${AIEHLC_US
     echo "aiehlc.sh: WARNING: setup.sh has not confirmed an AIE compiler (xchesscc) license for this Vitis;"
     echo "  the kernel compile fails with 'license not found' without one (doc/setup.md, Step 2)."
 fi
-# No Vitis (script/novitis_setup.sh) or no AIE compiler license: the kernel is compiled with llvm-aie
 if [ "${AIEHLC_USE_LLVM_AIE:-0}" = "1" ] && [ "$use_llvm_aie" != "true" ]; then
     if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
         echo "aiehlc.sh: no Vitis -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
@@ -590,8 +588,7 @@ KERNEL_DIR=$(pwd)/aout/
 rm -rf $KERNEL_DIR
 # Also clean build/aout/ if it exists (stale from previous runs with different CWD)
 [ -d "$(pwd)/build/aout" ] && rm -rf "$(pwd)/build/aout"
-export XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-$XILINX_VITIS/aietools}"   # no Vitis: script/novitis_setup.sh
-CARDANO_AIE_ARCH_MODEL_DIR="$XILINX_VITIS_AIETOOLS/data/versal_prod/lib"
+export XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-$XILINX_VITIS/aietools}"
 
 # Check if local thirdparty/alib/include has xaiengine headers
 LOCAL_ALIB_INCLUDE="${AIEHLC_DIR}/thirdparty/alib/include"
@@ -810,7 +807,6 @@ if [ "$GDB_MODE" -eq 1 ]; then
     AIEHLC_RC=$?
 else
     dbg_echo "+ $LD_SO --library-path ${LIB_PATH}:${LIB_BASE_PATH} ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
-    # Vitis: run aiehlc with the Vitis SDK loader + glibc; without Vitis (no LD_SO) directly
     _aiehlc_launch=("${AIEHLC}")
     [ -n "${LD_SO:-}" ] && _aiehlc_launch=("$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}")
     AIEHLC_DEFINES="${USER_DEFINES}" env "${PIPE_ENV[@]}" "${_aiehlc_launch[@]}" \

@@ -188,12 +188,14 @@ void TilingCodePass::runOnOperation() {
               auto var = ivName(forallop.getInductionVars()[i]);
               int intVal = 0;
               ///*
+<<<<<<< HEAD
               // auto val = upper[i].get<mlir::Value>();
+=======
+>>>>>>> f38c7331 (Remove the comments this branch added)
               if (auto val = llvm::dyn_cast<mlir::Value>(upper[i])) {
                   if (auto cstOp = val.getDefiningOp<mlir::arith::ConstantOp>()) {
                       if (auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(cstOp.getValue())) {
                           intVal = intAttr.getInt();
-                          // Use 'intVal' here
                       }
                   }
               }

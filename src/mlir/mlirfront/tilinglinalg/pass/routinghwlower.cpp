@@ -214,12 +214,6 @@ struct ConnectStreamPktSwitchPortpattern: public ConversionPattern {
         auto dropheader = "XAIE_SS_PKT_DROP_HEADER";
         auto nodropheader = "XAIE_SS_PKT_DONOT_DROP_HEADER";
 
-        // StringRef callee = "XAie_StrmConnCctEnable";
-        // Value arg0 = rewriter.create<mlir::emitc::ConstantOp>(op->getLoc(),
-        // rewriter.getI32Type(),rewriter.getI32IntegerAttr(42));
-        /// auto callOp = rewriter.create<mlir::emitc::CallOp>(op->getLoc(), callee, TypeRange{rewriter.getI32Type()},
-        /// ValueRange{arg0});
-
         auto colConstOp = rewriter.create<emitc::ConstantOp>(op->getLoc(), rewriter.getI32Type(),rewriter.getI32IntegerAttr(colValue));
         auto rowConstOp = rewriter.create<emitc::ConstantOp>(op->getLoc(),rewriter.getI32Type(), rewriter.getI32IntegerAttr(rowValue));
 
@@ -397,12 +391,6 @@ struct ConnectStreamSingleSwitchPortpattern: public ConversionPattern {
         if (auto pi = op->getAttrOfType<IntegerAttr>("slaveportidx")) {
             slaveportidx = pi.getInt();
         }
-
-        // StringRef callee = "XAie_StrmConnCctEnable";
-        // Value arg0 = rewriter.create<mlir::emitc::ConstantOp>(op->getLoc(),
-        // rewriter.getI32Type(),rewriter.getI32IntegerAttr(42));
-        /// auto callOp = rewriter.create<mlir::emitc::CallOp>(op->getLoc(), callee, TypeRange{rewriter.getI32Type()},
-        /// ValueRange{arg0});
 
         auto colConstOp = rewriter.create<emitc::ConstantOp>(op->getLoc(), rewriter.getI32Type(),rewriter.getI32IntegerAttr(colValue));
         auto rowConstOp = rewriter.create<emitc::ConstantOp>(op->getLoc(),rewriter.getI32Type(), rewriter.getI32IntegerAttr(rowValue));
@@ -758,7 +746,6 @@ void RoutingHWLowerPass::runOnOperation() {
     }
     // Apply the patterns greedily. This will simplify and clean up the IR.
     if (mlir::failed(mlir::applyPatternsGreedily(module, std::move(patternscde)))) {
-        // Handle error
         signalPassFailure();
     }
 };

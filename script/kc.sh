@@ -335,8 +335,6 @@ fi
 
 # --- Validate environment ---
 
-# No Vitis (script/novitis_setup.sh): llvm-aie compiles the kernel and XILINX_VITIS_AIETOOLS is
-# the stand-in include tree with the open-source AIE API headers.
 if [ -z "$XILINX_VITIS" ] && { [ "$use_llvm_aie" != "true" ] || [ -z "${XILINX_VITIS_AIETOOLS:-}" ]; }; then
     echo "Error: XILINX_VITIS environment variable not set"
     return 1

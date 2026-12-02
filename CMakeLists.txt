@@ -30,8 +30,6 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffunction-sections -fdata-sections -fvi
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -ffunction-sections -fdata-sections -fvisibility=hidden")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -Wl,--icf=all -fuse-ld=gold")
 
-# LLVM 24+: -DLLVM_INSTALL_DIR, $ENV{LLVM_INSTALL_DIR}, then the candidates below; none usable ->
-# script/llvm/build.sh builds it into AIEHLC_LLVM_SRC_DIR/build. -DAIEHLC_AUTO_BUILD_LLVM=OFF: error.
 set(AIEHLC_LLVM_MIN_MAJOR 24)
 option(AIEHLC_AUTO_BUILD_LLVM "Build LLVM with script/llvm/build.sh when none is found" ON)
 # Main checkout of this repo: the parent of `git rev-parse --git-common-dir`

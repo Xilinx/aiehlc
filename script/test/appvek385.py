@@ -101,7 +101,6 @@ ALLGMIOBOOT_PDI_DIR = os.path.normpath(os.path.join(
     "platform/_x/link/vivado/vpl/prj/prj.runs/impl_1"))
 #XSDB_ALT_PATH = "/everest/set_vnc_bkup/vnc/t50/es1/tools/Labtools/9999.0/bin/xsdb"
 XSDB_ALT_PATH = "/proj/xbuilds/2025.2_daily_latest/installs/lin64/HEAD/Vitis/bin/xsdb"
-# Vitis settings64.sh on the board's host (puts xsdb on PATH there)
 VITIS_SETTINGS = (os.environ.get("VEK385_VITIS_SETTINGS")
                   or "/proj/xbuilds/2025.2_daily_latest/installs/lin64/HEAD/Vitis/settings64.sh")
 

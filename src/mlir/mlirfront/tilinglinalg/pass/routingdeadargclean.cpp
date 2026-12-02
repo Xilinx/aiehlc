@@ -171,7 +171,6 @@ void RoutingDeadArgPass::runOnOperation()  {
         }
         // Apply the patterns greedily. This will simplify and clean up the IR.
         if (mlir::failed(mlir::applyPatternsGreedily(module, std::move(patternscde)))) {
-            // Handle error
             signalPassFailure();
         }
     }

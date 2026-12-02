@@ -3,16 +3,6 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 ###############################################################################
-# Sourced by script/setup.sh: decide which Vitis aiehlc uses when none is set up.
-#
-# The answer is kept in <repo>/.aiehlc_toolchain so later shells (and aiehlc.sh, which
-# sources setup.sh --path-set-only on every run) do not ask again:
-#   VITIS_SETTINGS=<path>/Vitis/settings64.sh   use that Vitis
-#   VITIS=none                                   no Vitis: the reduced flow
-# Delete the file (or pass --vitis-settings / set AIEHLC_VITIS) to choose again.
-#
-# Non-interactive: AIEHLC_VITIS=install | none | <path to settings64.sh>.
-# AIEHLC_VITIS_AUTO_INSTALL=1 is the same as AIEHLC_VITIS=install.
 
 AIEHLC_TOOLCHAIN_FILE="${AIEHLC_DIR%/}/.aiehlc_toolchain"
 
@@ -44,7 +34,6 @@ aiehlc_toolchain_save() {
     printf '%s\n' "$1" > "$AIEHLC_TOOLCHAIN_FILE"
 }
 
-# aiehlc_vitis_choose: sets VITIS_SETTINGS_PATH, or AIEHLC_NO_VITIS=1. rc 1 = stop setup.
 aiehlc_vitis_choose() {
     local choice="${AIEHLC_VITIS:-}" ans path
     if [ -z "$choice" ] && [ -f "$AIEHLC_TOOLCHAIN_FILE" ]; then
@@ -56,7 +45,7 @@ aiehlc_vitis_choose() {
     fi
     [ -z "$choice" ] && [ "${AIEHLC_VITIS_AUTO_INSTALL:-0}" = "1" ] && choice=install
     if [ -z "$choice" ] && [ "${PATH_SET_ONLY:-0}" = "1" ]; then
-        choice=none   # aiehlc.sh: never prompt mid-build
+        choice=none
     fi
     if [ -z "$choice" ]; then
         if [ -t 0 ]; then
@@ -112,10 +101,8 @@ aiehlc_vitis_choose() {
     return 0
 }
 
-# aiehlc_license_steps: how to get and install the AI Engine tools license (doc/setup.md, Step 2).
 aiehlc_license_steps() {
     local n b mac pick="" lm ids=""
-    # physical NICs; the license is usually requested for one that is up
     for n in /sys/class/net/*; do
         [ -e "$n/device" ] || continue
         b=$(basename "$n"); mac=$(tr -d ':' < "$n/address")
@@ -141,7 +128,6 @@ aiehlc_license_steps() {
 EOF
 }
 
-# aiehlc_aie_license_test: one-line kernel through xchesscc. Sets _aiehlc_lic_log; rc 0 = compiled.
 aiehlc_aie_license_test() {
     local t rc
     t="$(mktemp -d)" || return 1
@@ -154,7 +140,6 @@ aiehlc_aie_license_test() {
     return $rc
 }
 
-# aiehlc_license_use <file | port@server>: export it for xchesscc and keep it for later shells.
 aiehlc_license_use() {
     case "$1" in
         *@*) ;;
@@ -164,8 +149,6 @@ aiehlc_license_use() {
     printf '%s\n' "$1" > "${AIEHLC_DIR%/}/.aiehlc_license"
 }
 
-# aiehlc_aie_license_check: xchesscc must have its license. Without one, setup prints how to get it
-# and (interactively) asks for it; llvm-aie for the kernels only when the user picks it.
 aiehlc_aie_license_check() {
     command -v xchesscc >/dev/null 2>&1 || return 0
     local stamp="${AIEHLC_DIR%/}/.aiehlc_aie_license_ok" kc="${AIEHLC_DIR%/}/.aiehlc_kernel_compiler" ans val

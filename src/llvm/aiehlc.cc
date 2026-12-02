@@ -5212,8 +5212,11 @@ public:
             const llvm::RewriteBuffer *RewriteBuf =
                 TheRewriter.getRewriteBufferFor(TheRewriter.getSourceMgr().getMainFileID());
             if (RewriteBuf) {
+<<<<<<< HEAD
                 // RewriteBuf->write(llvm::outs());
                 // llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
+=======
+>>>>>>> f38c7331 (Remove the comments this branch added)
             } else {
                 llvm::errs() << "RewriteBuf is null\n";
             }

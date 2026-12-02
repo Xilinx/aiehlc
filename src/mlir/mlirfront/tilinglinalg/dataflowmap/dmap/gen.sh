@@ -42,8 +42,6 @@ ${LLVM_BIN}/mlir-tblgen --gen-attrdef-decls $TD/dmapattr.td -attrdefs-dialect=dm
 ${LLVM_BIN}/mlir-tblgen --gen-enum-decls $TD/dmapattr.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} >  $INC/dmapenums.h.inc
 ${LLVM_BIN}/mlir-tblgen --gen-enum-defs $TD/dmapattr.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} >  $INC/dmapenums.cc.inc
 
-#${LLVM_BIN}/mlir-tblgen --gen-type-interface-defs $TD/dmamapterface.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o  $INC/dmamapterface.cc.inc
-#${LLVM_BIN}/mlir-tblgen --gen-type-interface-decls $TD/dmamapterface.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o  $INC/dmamapterface.h.inc
 
 ${LLVM_BIN}/mlir-tblgen -gen-op-defs $TD/dmapop.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} > $INC/dmapop.cc.inc
 ${LLVM_BIN}/mlir-tblgen -gen-op-decls $TD/dmapop.td -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} > $INC/dmapop.h.inc
