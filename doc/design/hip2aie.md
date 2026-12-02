@@ -25,7 +25,31 @@ python -m frontend.hip2aie translate SRC (--kernel 'gemm_mf<64, 128, 64, 1>' | -
 | scalar body | `scalarbody.py` | for loop-written GEMMs (CPU, naive HIP): the accumulator declaration, reduction and epilogue statements, subscripts checked against the layout and rewritten to block accesses |
 | map | `mapping.py` | the AIE decisions -- (topic, source fact, AIE construct, reason) rows -- and the emitter parameters |
 | emit | `emit_aie.py`, `aie/hip2aie_aie.h` | `<name>.cc` (kernel + launch + host driver with the shared GOLDEN / PERF lines) and the headers it includes |
-| report | `report.py` | `hip2aie_report.md` / `.json` |
+| provenance | `provenance.py` | the **source line** of every traced event (see below) grouped by role, cited by each decision and by `<- file line role` comments in the generated code |
+| report | `report.py` | `hip2aie_report.md` / `.json` (decisions with their source lines, and a table of every role's lines with their text) |
+
+### Provenance: which source lines each AIE construct stands for
+
+The generated code is meant to be read against the source, so every construct carries a comment
+`// <what> <- gemm_hip.cpp 197 A loads; 209,214 LDS stores; 184,185 __shared__`. The line numbers are
+**measured, not searched for**: the runtime (`emu/hipemu_rt.cpp`) notes, per kind of event, its call site --
+the return address of the `__tsan_readN` / `__tsan_writeN` hook (the instrumented access), of
+`hipemu_syncthreads`, of every MFMA / `sdot4` / `__dp4a` / wmma / warp-collective entry -- with a count, the
+access width and the first and last barrier phase it ran in (`{"ev":"site",...}` lines). `provenance.py`
+resolves the addresses with `llvm-symbolizer --inlining` (base subtracted only for a PIE; the harness links
+non-PIE) and keeps the frames of the user's file, innermost first, so an access inside a helper or lambda
+(`gload`, `fetch`) gives the helper's line *and* the line that called it -- two call sites of one load
+helper (before the K loop and inside it) are how the prefetch shows. `SourceMap` groups the sites into roles
+(`load_A`, `lds_store`, `barrier`, `matrix`, `load_call`, ...; shared memory touched only in the last phase
+is the `lds_epilogue`, e.g. wmma's `store_matrix_sync` into a shared tile); declarations that execute nothing
+(`__shared__`, `__launch_bounds__`, `blockIdx` arithmetic) are found in the kernel's text and marked so.
+`provenance.TOPIC_ROLES` says which roles each decision cites; `emit_aie._from` writes the comments, and for
+the plan level `annotate_body` writes an annotated copy of `gemm_plan_body.cc` (comments above anchors of the
+active int8 / float branch, never inside a macro continuation, moved above a statement that spans lines). The
+annotation adds comment lines only (tested: the code lines equal an emission without it); comments go on
+the line above a `#define` / `#pragma`, because aiehlc reads macro values from the text. The CUDA device
+primitives are `always_inline` so their sites are the user's lines. The access width is reported, not used:
+the x86 compiler may split a GPU vector copy (CUDA's `int4` read field by field shows as 4-byte loads).
 
 ### Why run the kernel instead of parsing it
 
@@ -140,7 +164,12 @@ matters most: a GPU optimization transfers by its **intent**, not by its form.
 
 ## Tests
 
-`src/frontend/hip2aie/test/test_hip2aie.py` (22 tests, ~90 s, no GPU / board): launch and signature reading,
+`src/frontend/hip2aie/test/test_hip2aie.py` (26 tests, no GPU / board): launch and signature reading,
 trace + recognition of v0, v1, v2, v3, v5, v6, the int8 and float CPU functions and the bf16 / fp16 / fp32
 MFMA kernels, scalar-body extraction (source lines checked), mapping refusals, plan features, meshes,
-float spelling, emitted programs (all levels, transposed B).
+float spelling, emitted programs (all levels, transposed B), provenance (v4's roles at their exact lines,
+annotation adds comments only, the tutorial listings in sync -- `tutorial/hip2aie/make_listings.py --check`).
+
+The tutorial's chapters 4 and 5 (`tutorial/hip2aie/04_source_to_target.md`, `05_primitives.md`, and
+cuda2aie's 3 and 4) show the whole source next to the whole generated code; their code blocks are filled
+from `tutorial/<tool>/listings/`, which `make_listings.py` writes by running the translator.

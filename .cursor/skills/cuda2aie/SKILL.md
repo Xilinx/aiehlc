@@ -22,6 +22,10 @@ python3 -m pytest -q frontend/cuda2aie/test/test_cuda2aie.py        # 15 tests, 
 The trace compiler must support `_Float16` (`/opt/rocm/llvm/bin/clang++`, or `HIP2AIE_CXX`); the system
 clang 14 fails with `_Float16 is not supported on this target`.
 
+Every generated construct cites the source lines it stands for (`// ... <- gemm_hip.cpp 197 A loads`), measured
+from the trace's call sites; the tutorial shows source and target side by side (hip2aie chapters 4-5, cuda2aie
+3-4; listings by `tutorial/hip2aie/make_listings.py`). Traps and how it works: skill **h2aprovenance**.
+
 ## The NVIDIA test GPU (XSJSSWSIP50)
 
 - Quadro P2000: Pascal sm_61, 8 SMs, 1480 MHz reported, 1721 MHz max, power-capped to ~1468 MHz under load

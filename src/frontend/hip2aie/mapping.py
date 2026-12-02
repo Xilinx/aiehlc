@@ -17,6 +17,7 @@ reads the parameters. Three levels, each lowering the same recognized GEMM:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from .recognize import GemmSem, Organization
 from .scalarbody import ScalarBody
@@ -61,6 +62,7 @@ class Decision:
     source: str
     aie: str
     why: str
+    lines: str = ""  # the source lines this decision comes from (provenance.SourceMap.cite), '' if unknown
 
 
 @dataclass
@@ -85,6 +87,7 @@ class AiePlan:
     cols: int = MESH_COLS
     layout: int = 1  # plan: 1 = shared 2 x 8 (4 rows), 2 = row / column broadcast
     tile: int = CORE_TILE  # scalar / vector: output tile rows = cols per core step
+    smap: Any = None  # provenance.SourceMap: source lines by role, for comments in the generated code
 
     @property
     def dtype_name(self) -> str:
@@ -157,7 +160,7 @@ def _mesh(mesh: tuple[int, int], level: str, D: list[Decision]) -> tuple[int, in
 
 def plan(sem: GemmSem, org: Organization, dims: dict[str, int], kind: str, level: str,
          features: tuple[str, ...] = PLAN_FEATURES, body: ScalarBody | None = None,
-         launches_repeat: bool = True, mesh: tuple[int, int] = (MESH_ROWS, MESH_COLS)) -> AiePlan:
+         launches_repeat: bool = True, mesh: tuple[int, int] = (MESH_ROWS, MESH_COLS), smap: Any = None) -> AiePlan:
     if level not in LEVELS:
         raise Unsupported(f"unknown level `{level}` (one of {', '.join(LEVELS)})")
     M, N, K = dims[sem.m], dims[sem.n], dims[sem.k]
@@ -169,8 +172,13 @@ def plan(sem: GemmSem, org: Organization, dims: dict[str, int], kind: str, level
     _staging(org, p, kind, D)
     _compute(sem, org, kind, level, dt, features, body, D)
     _reuse(org, kind, level, features, launches_repeat, p, D)
+    if smap is not None:
+        from .provenance import TOPIC_ROLES
+        for d in D:
+            d.lines = smap.cite(*TOPIC_ROLES.get(d.topic, ()))
     p.decisions = D
     p.body = body
+    p.smap = smap
     return p
 
 

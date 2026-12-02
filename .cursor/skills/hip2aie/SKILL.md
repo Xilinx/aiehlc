@@ -9,6 +9,10 @@ description: Translate a HIP (ROCm) or plain C GEMM into an aiehlc kernel-only p
 
 Design `doc/design/hip2aie.md`; tutorial `tutorial/hip2aie/`. Pipeline: trace (run the launch on x86) ->
 recognize (prove the contraction, read the tiling) -> map (decision table) -> emit (+ report).
+Every generated construct cites the source lines it stands for (`// ... <- gemm_hip.cpp 197 A loads`), measured
+from the trace's call sites; the tutorial shows source and target side by side (hip2aie chapters 4-5, cuda2aie
+3-4; listings by `tutorial/hip2aie/make_listings.py`). Traps and how it works: skill **h2aprovenance**.
+
 
 ```bash
 cd src

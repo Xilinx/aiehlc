@@ -26,7 +26,11 @@ GEMM_PLAN_DIR = REPO / "example" / "tileprogram" / "ccode" / "gemm_plan"
 
 
 def _hdr(plan: AiePlan, origin: str) -> str:
-    rows = "\n".join(f"//   {d.topic:<26} {d.aie}" for d in plan.decisions)
+    from .provenance import TOPIC_ROLES
+    sm = plan.smap
+    cite = {d.topic: sm.short(*TOPIC_ROLES.get(d.topic, ())) if sm is not None else "" for d in plan.decisions}
+    rows = "\n".join(f"//   {d.topic:<26} {d.aie}" + (f"\n//   {'':<26}   <- {cite[d.topic]}" if cite[d.topic] else "")
+                      for d in plan.decisions)
     return f"""// Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -35,6 +39,19 @@ def _hdr(plan: AiePlan, origin: str) -> str:
 // The decisions (why: hip2aie_report.md next to this file):
 {rows}
 """
+
+
+def _from(plan: AiePlan, indent: int, what: str, *roles: str) -> str:
+    """A comment line naming the source lines an AIE construct comes from ('' when the trace tied none):
+    `// <what> <- gemm_hip.cpp 197 A loads; 230,240 __syncthreads`. The lines are the trace's call
+    sites (provenance.py), so they are the lines that actually did it, not a text search."""
+    sm = plan.smap
+    cite = sm.short(*roles) if sm is not None else ""
+    if not cite:
+        return ""
+    text = f"{what} <- {cite}"
+    assert "__global__" not in text
+    return " " * indent + "// " + text + "\n"
 
 
 def _acc(plan: AiePlan) -> str:
@@ -115,15 +132,15 @@ __global__ void {name}(aie::port<input_window_{wi} *, aie::IFM, aie::shape<KA_M,
     (void){m};
     (void){n};
     (void){k};
-{round_mode}    const int pm = aie::program_id(0), pn = aie::program_id(1);
+{round_mode}{_from(plan, 4, "the core's place replaces the block / thread index", "block_index", "thread_index")}    const int pm = aie::program_id(0), pn = aie::program_id(1);
     static {"int32_t" if plan.dtype == 1 else "float"} part[KA_TM * KA_TN]; // partial sums across K chunks
     for (int s = 0; s < KA_R; s++) {{
         const int i0 = (pm * KA_R + s) * KA_TM, j0 = pn * KA_TN;
-        {to} *y = ({to} *)aie::store_buffer(c, {{i0, j0}}, {{KA_TM, KA_TN}});
+{_from(plan, 8, "the output block the stores of C go to", "store_C", "lds_epilogue")}        {to} *y = ({to} *)aie::store_buffer(c, {{i0, j0}}, {{KA_TM, KA_TN}});
         for (int kc = 0; kc < KA_NK; kc++) {{
             const int k0 = kc * KA_KC;
-            const {ti} *xa = (const {ti} *)aie::load_buffer(a, {{i0, k0}}, {{KA_TM, KA_KC}}, {{.depth = 2}});
-            const {ti} *xb = (const {ti} *)aie::load_buffer(b, {{j0, k0}}, {{KA_TN, KA_KC}}, {{.depth = 2}});
+{_from(plan, 12, "the loads of A, staged as a DMA block", "load_A", "lds_store", "shared_decl")}            const {ti} *xa = (const {ti} *)aie::load_buffer(a, {{i0, k0}}, {{KA_TM, KA_KC}}, {{.depth = 2}});
+{_from(plan, 12, "the loads of B, staged as a DMA block", "load_B")}            const {ti} *xb = (const {ti} *)aie::load_buffer(b, {{j0, k0}}, {{KA_TN, KA_KC}}, {{.depth = 2}});
 #define A_BLK(i_, k_) xa[((i_) - i0) * KA_KC + ((k_) - k0)]
 #define B_BLK(j_, k_) xb[((j_) - j0) * KA_KC + ((k_) - k0)]
 #define C_BLK(i_, j_) y[((i_) - i0) * KA_TN + ((j_) - j0)]
@@ -141,7 +158,7 @@ __global__ void {name}(aie::port<input_window_{wi} *, aie::IFM, aie::shape<KA_M,
 #undef A_BLK
 #undef B_BLK
 #undef C_BLK
-            aie::release(a);
+{_from(plan, 12, "the barrier that hands a staged buffer back", "barrier")}            aie::release(a);
             aie::release(b);
         }}
         aie::commit(c);
@@ -152,7 +169,7 @@ static void {name}_run({hi} *A, {hi} *B, {ho} *C) {{
     aieSetDevice(0);
     aieArray device;
     aieMesh mesh = device.partition({{3, {3 + C - 1}, 0, 6}}, {R}, {C});
-    {name}<<<mesh>>>(A, B, C);
+{_from(plan, 4, "the launch", "launch")}    {name}<<<mesh>>>(A, B, C);
 }}
 
 typedef struct {{
@@ -227,18 +244,18 @@ def _l1(plan: AiePlan, name: str, origin: str) -> str:
 __global__ void {name}(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M, KA_K>> a,
                        aie::port<input_window_int8 *, aie::WEIGHTS, aie::shape<KA_N, KA_K>> b,
                        aie::port<output_window_int8 *, aie::OFM, aie::shape<KA_M, KA_N>> c) {{
-    const int pm = aie::program_id(0), pn = aie::program_id(1);
+{_from(plan, 4, "the core's place replaces the block index", "block_index", "thread_index")}    const int pm = aie::program_id(0), pn = aie::program_id(1);
     const int kb = KA_KC / 8, nk = KA_K / KA_KC, nti = KA_TN / 8;
-    alignas(64) static int32_t acc[KA_TM * KA_TN];
-    typedef aie::mmul<8, 8, 8, int8_t, int8_t> MM; // MFMA's counterpart: one mac_8x8_8x8, 512 MAC / cycle
-    for (int s = 0; s < KA_R; s++) {{
-        int8_t *y = aie::store_buffer(c, {{(pm * KA_R + s) * KA_TM, pn * KA_TN}}, {{KA_TM, KA_TN}}, {{.align = 64}});
-        for (int j = 0; j < nk; j++) {{
-            const int8_t *x = aie::load_buffer(a, {{(pm * KA_R + s) * KA_TM, j * KA_KC}}, {{KA_TM, KA_KC}},
+{_from(plan, 4, "partial sums in core memory replace the accumulator registers held across the K loop", "matrix_call")}    alignas(64) static int32_t acc[KA_TM * KA_TN];
+{_from(plan, 4, "the matrix instruction", "matrix")}    typedef aie::mmul<8, 8, 8, int8_t, int8_t> MM; // MFMA's counterpart: one mac_8x8_8x8, 512 MAC / cycle
+{_from(plan, 4, "the GPU's waves of blocks become this loop over the core's own tiles", "launch")}    for (int s = 0; s < KA_R; s++) {{
+{_from(plan, 8, "the output tile (sent by aie::commit below)", "store_C", "lds_epilogue")}        int8_t *y = aie::store_buffer(c, {{(pm * KA_R + s) * KA_TM, pn * KA_TN}}, {{KA_TM, KA_TN}}, {{.align = 64}});
+{_from(plan, 8, "the K loop over staged chunks", "matrix_call", "barrier")}        for (int j = 0; j < nk; j++) {{
+{_from(plan, 12, "staging: global loads + shared-memory stores + the shared arrays become one DMA block", "load_A", "lds_store", "shared_decl")}{_from(plan, 12, ".depth = 2 (ping-pong) carries the double buffer / prefetch", "load_call", "lds_store_call")}            const int8_t *x = aie::load_buffer(a, {{(pm * KA_R + s) * KA_TM, j * KA_KC}}, {{KA_TM, KA_KC}},
                                                {{.depth = 2, .align = 64}});
-            const int8_t *w = aie::load_buffer(b, {{pn * KA_TN, j * KA_KC}}, {{KA_TN, KA_KC}}, {{.depth = 2, .align = 64}});
+{_from(plan, 12, "B's staging", "load_B")}            const int8_t *w = aie::load_buffer(b, {{pn * KA_TN, j * KA_KC}}, {{KA_TN, KA_KC}}, {{.depth = 2, .align = 64}});
             // 2 x 2 accumulator block (the MFMA register block's counterpart); partial sums in core memory
-            for (int mh = 0; mh < KA_TM / 16; mh++)
+{_from(plan, 12, "register blocking: each loaded operand feeds several matrix instructions", "matrix")}{_from(plan, 12, "the operand fragments the lanes read from shared memory: aie::load_v of host-packed blocks", "lds_load")}            for (int mh = 0; mh < KA_TM / 16; mh++)
                 for (int nh = 0; nh < KA_TN / 16; nh++) {{
                     const int8_t *__restrict pa0 = x + (2 * mh) * kb * 64, *__restrict pa1 = pa0 + kb * 64;
                     const int8_t *__restrict pb0 = w + (2 * nh) * kb * 64, *__restrict pb1 = pb0 + kb * 64;
@@ -271,7 +288,7 @@ __global__ void {name}(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M,
                         c10.mac(a1, b0);
                         c11.mac(a1, b1);
                     }}
-                    if (j == nk - 1) {{
+{_from(plan, 20, "the epilogue: the low byte of each sum", "store_C", "lds_epilogue")}                    if (j == nk - 1) {{
                         int8_t *t = y + ((2 * mh) * nti + 2 * nh) * 64;
                         aie::store_v(t, c00.to_vector<int8_t>(0));
                         aie::store_v(t + 64, c01.to_vector<int8_t>(0));
@@ -284,10 +301,10 @@ __global__ void {name}(aie::port<input_window_int8 *, aie::IFM, aie::shape<KA_M,
                         aie::store_v(ac + 192, c11.to_vector<int32_t>());
                     }}
                 }}
-            aie::release(a);
+{_from(plan, 12, "the barrier that hands a staged buffer back for refilling", "barrier")}            aie::release(a);
             aie::release(b);
         }}
-        aie::commit(c);
+{_from(plan, 8, "the stores of C: the tile goes out by DMA", "store_C", "lds_epilogue")}        aie::commit(c);
     }}
 }}
 
@@ -302,7 +319,7 @@ static void {name}_run(int8_t *A, int8_t *B, int8_t *C) {{
     aieSetDevice(0);
     aieArray device;
     aieMesh mesh = device.partition({{2, {2 + C}, 0, 6}}, {R}, {C}); // + the control-packet column
-    {name}<<<mesh>>>(A, B, C);
+{_from(plan, 4, "the launch", "launch")}    {name}<<<mesh>>>(A, B, C);
 }}
 
 typedef struct {{
@@ -321,7 +338,7 @@ int main() {{
            M, N, M, K, H2A_NL);
     int8_t *A = (int8_t *)malloc(M * K), *B = (int8_t *)malloc(N * K);
     gpref_init_i8(A, B, M, N, K);
-{_layout_prep(plan)}    /* operands packed into mmul order once, outside the launches */
+{_layout_prep(plan)}{_from(plan, 4, "the lanes' fragment gathering from shared memory becomes a one-time host pack", "lds_load")}    /* operands packed into mmul order once, outside the launches */
     int8_t *Ap = (int8_t *)__Runtime_alloc_uncached(M * K);
     h2a_pack(A, Ap, M, K, KA_TM, KA_KC, 0);
     l1_out out;
@@ -364,6 +381,15 @@ def _l2(plan: AiePlan, name: str, origin: str) -> str:
              f"#define GP_HW_COLS {plan.cols}", f"#define GP_LAYOUT {plan.layout}",
              f"#define GP_RING {plan.ring}", f"#define GP_KEEP {'true' if plan.keep else 'false'}",
              f"#define GP_PARTS {plan.parts}", "#define GP_LAUNCHES 8"]
+    # (a comment goes on the line ABOVE a #define / #pragma: aiehlc reads macro values from the text)
+    cites = {"GP_DTYPE": ("the element type of the matrix instruction", ("matrix",)),
+             "GP_RING": ("A's MemTile ring: the reuse of A the GPU's cache served", ("load_A",)),
+             "GP_KEEP": ("B held in the MemTiles: the reuse of B the GPU's cache served", ("load_B",)),
+             "GP_PARTS": ("bank-split chunks: the shared-memory padding", ("shared_decl", "lds_store"))}
+    for i, kn in enumerate(knobs):
+        key = kn.split()[1]
+        if key in cites:
+            knobs[i] = _from(plan, 0, cites[key][0], *cites[key][1]) + kn
     if plan.a_transpose:
         knobs.append("#define GP_A_SRC_KM 1 /* the source keeps A as K x M: the host transposes it once */")
     if plan.b_transpose:
@@ -372,10 +398,93 @@ def _l2(plan: AiePlan, name: str, origin: str) -> str:
                "#pragma control_plan_op_control_packet", "#pragma control_packet_mode(aot)",
                "#pragma KERNELCONFIGOFFLOAD", "#pragma output_tile_major"]
     if plan.persistent:
-        pragmas.append("#pragma persistent_kernel")
+        pragmas.append(_from(plan, 0, "the kernel stays loaded; a launch releases a go lock", "launch")
+                       + "#pragma persistent_kernel")
     return (_hdr(plan, origin) + "\n".join(pragmas) + "\n" + "\n".join(knobs) + "\n"
             + "// the kernel (aie::load_buffer / store_buffer blocks with the plan's options), launch and host driver\n"
             + '#include "gemm_plan_body.cc"\n')
+
+
+# gemm_plan_body.cc anchors -> (comment, source roles). The plan level's kernel is gemm_plan's body; the copy
+# written next to the generated program carries, above each of these lines, the source lines it stands for.
+_BODY_COMMON = [
+    (r"^// How A and B travel", "OPTS_A / OPTS_B: .depth = 2 is the double buffer / prefetch", ("load_call", "lds_store_call")),
+    (r"^// How A and B travel", ".share / .stage / .ring / .keep plan the reuse the GPU's cache served for these loads",
+     ("block_index", "load_A", "load_B")),
+    (r"^// How A and B travel", ".parts = 2 splits each chunk over two banks, as the shared-memory padding does",
+     ("shared_decl", "lds_store")),
+    (r"^#define GEMM_NEXT_CHUNK", "prefetch: chunk k is taken before chunk k - 1 is released (the barrier)",
+     ("load_call", "barrier")),
+]
+_BODY_INT8 = [
+    (r"typedef aie::mmul<8, 8, 8, int8_t", "the matrix instruction", ("matrix",)),
+    (r"const int pm = aie::program_id\(0\)", "the core's place replaces the block / thread index",
+     ("block_index", "thread_index")),
+    (r"static int32_t acc\[", "partial sums across K chunks replace the accumulators held across the K loop",
+     ("matrix_call",)),
+    (r"KaMM4 X0, X1", "register blocking: 8 accumulators, each loaded operand feeds several MACs", ("matrix",)),
+    (r"for \(int t = 0; t < SH_TILES", "the GPU's waves of blocks become this loop over the core's tiles", ("launch",)),
+    (r"aie::store_buffer\(c", "the output tile the stores of C go to", ("store_C", "lds_epilogue")),
+    (r"auto xa = aie::load_buffer\(a, \{arow, 0\}", "staging of A: global loads + shared-memory stores + arrays",
+     ("load_A", "lds_store", "shared_decl")),
+    (r"auto xb = aie::load_buffer\(b, \{brow, 0\}", "staging of B", ("load_B",)),
+    (r"aie::vector<int8_t, 64> va0", "the fragments the lanes read from shared memory", ("lds_load",)),
+    (r"GEMM_NEXT_CHUNK\(1\);", "the next chunk is prefetched before this one is consumed", ("load_call",)),
+    (r"for \(int j = 1; j < SH_NK - 1", "the K loop", ("matrix_call", "barrier")),
+    (r"SH_INNER_W\(K4_OUT", "the epilogue: the low byte of each sum into the output tile", ("store_C", "lds_epilogue")),
+    (r"aie::release\(a\);", "the barrier that hands the last chunk back", ("barrier",)),
+    (r"aie::commit\(c\);", "the stores of C: the tile goes out by DMA", ("store_C", "lds_epilogue")),
+]
+_BODY_FP = [
+    (r"const int pm = aie::program_id\(0\)", "the core's place replaces the block / thread index",
+     ("block_index", "thread_index")),
+    (r"for \(int t = 0; t < SH_TILES", "the GPU's waves of blocks become this loop over the core's tiles", ("launch",)),
+    (r"aie::store_buffer\(c", "the output tile the stores of C go to", ("store_C", "lds_epilogue")),
+    (r"for \(int k = 0; k < SH_NK", "the K loop", ("matrix_call", "barrier")),
+    (r"auto xa = aie::load_buffer\(a", "staging of A: global loads + shared-memory stores + arrays",
+     ("load_A", "lds_store", "shared_decl")),
+    (r"auto xb = aie::load_buffer\(b", "staging of B", ("load_B",)),
+    (r"gp_fp_chunk\(", "the matrix instruction on the fragments", ("matrix", "lds_load")),
+    (r"aie::release\(a\);", "the barrier that hands the chunk back", ("barrier",)),
+    (r"aie::commit\(c\);", "the stores of C: the tile goes out by DMA", ("store_C", "lds_epilogue")),
+]
+
+
+def annotate_body(text: str, plan: AiePlan) -> str:
+    """gemm_plan_body.cc with a `// ... <- file:line` comment above each anchor of the active branch (int8 or
+    floating point). Only whole comment lines are inserted, never inside a macro continuation."""
+    if plan.smap is None:
+        return text
+    lines = text.splitlines(True)
+    k0 = next(i for i, l in enumerate(lines) if re.match(r"__global__ void gemm_ka\(", l))
+    i8 = next(i for i in range(k0, len(lines)) if lines[i].startswith("#if GP_DTYPE == 1"))
+    depth, fp = 0, None
+    for i in range(i8 + 1, len(lines)):
+        if lines[i].startswith("#if"):
+            depth += 1
+        elif lines[i].startswith("#endif"):
+            depth -= 1
+        elif lines[i].startswith("#else") and depth == 0:
+            fp = i
+            break
+    branch = (_BODY_INT8, i8, fp) if plan.dtype == 1 else (_BODY_FP, fp, len(lines))
+    ins: dict[int, list[str]] = {}
+
+    def put(anchors, lo, hi):
+        for pat, what, roles in anchors:
+            at = next((i for i in range(lo, hi) if re.search(pat, lines[i])
+                       and not lines[i - 1].rstrip().endswith("\\")), None)
+            c = _from(plan, 0, what, *roles) if at is not None else ""
+            while c and at > lo and lines[at - 1].rstrip().endswith(("=", "(", ",")):
+                at -= 1  # the anchor continues a statement: comment above the statement's first line
+            if c:
+                ind = len(lines[at]) - len(lines[at].lstrip()) if not lines[at].startswith("#") else 0
+                ins.setdefault(at, []).append(" " * ind + c)
+    put(_BODY_COMMON, k0, i8)
+    put(branch[0], branch[1], branch[2])
+    head = (f"// (annotated by {{tool}} for {plan.smap.name}: a `<-` comment names the source lines the next line "
+            f"stands for)\n")
+    return "".join((head if i == 2 else "") + "".join(ins.get(i, [])) + l for i, l in enumerate(lines))
 
 
 def emit(plan: AiePlan, out_dir: Path, name: str, origin: str, dims_names: tuple[str, str, str],
@@ -397,8 +506,11 @@ def emit(plan: AiePlan, out_dir: Path, name: str, origin: str, dims_names: tuple
                 .replace("hip2aie_report.md", f"{tool}_report.md").replace("(hip2aie level", f"({tool} level"))
     src = out_dir / f"{name}.cc"
     src.write_text(text)
-    for h in ("gplan_ref.h", "simplegemm_peak.h") + (("gemm_plan_tile.h", "gemm_plan_fp.h", "gemm_plan_body.cc")
-                                                      if plan.level == "plan" else ()):
+    for h in ("gplan_ref.h", "simplegemm_peak.h") + (("gemm_plan_tile.h", "gemm_plan_fp.h") if plan.level == "plan"
+                                                      else ()):
         shutil.copy(GEMM_PLAN_DIR / h, out_dir / h)
+    if plan.level == "plan":  # the kernel: gemm_plan's body, annotated with the source lines
+        body = annotate_body((GEMM_PLAN_DIR / "gemm_plan_body.cc").read_text(), plan).replace("{tool}", tool)
+        (out_dir / "gemm_plan_body.cc").write_text(body)
     shutil.copy(HERE / "aie" / "hip2aie_aie.h", out_dir / "hip2aie_aie.h")
     return src

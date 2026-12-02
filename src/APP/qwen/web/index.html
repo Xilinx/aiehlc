@@ -46,12 +46,21 @@ button:disabled{opacity:.4;cursor:default}
 table{width:100%;border-collapse:collapse;margin-top:6px}td{padding:3px 4px;border-bottom:1px solid #2a2a2a}td:last-child{text-align:right;font-variant-numeric:tabular-nums}
 .pbar{height:7px;background:#2a2a2a;border-radius:4px;overflow:hidden}.pbar i{display:block;height:100%;background:var(--acc)}
 #phase{font-weight:600}
-</style></head><body>
+.tex{font-family:"Cambria Math","STIX Two Math","Latin Modern Math",serif;white-space:nowrap}
+.tex.d{display:block;text-align:center;margin:.7em 0;font-size:1.12em;overflow-x:auto}
+.tex .fr{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;margin:0 .15em;font-size:.92em}
+.tex .fr .dn{border-top:1px solid currentColor;padding:0 .2em}.tex .fr.bn .dn{border-top:0}
+.tex .rt{border-top:1px solid currentColor;padding:0 .1em}.tex .rm{font-style:normal}
+</style>
+<!-- optional: KaTeX from a CDN when the browser can reach it (nothing is bundled); without it texLite renders -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+</head><body>
 <div id="chat">
  <header><b>Qwen3.5-9B</b><span class="tag" id="hwtag">int4 · VEK385_2 · AIE cores + A78 baremetal</span><span class="tag" id="st">idle</span></header>
  <div id="msgs"></div>
  <div id="form"><div id="box"><textarea id="in" rows="1" placeholder="Message Qwen (on the board)..."></textarea><button id="send">Send</button></div>
-  <div class="opts"><label><input type="checkbox" id="think"> thinking</label><label>max tokens <input type="number" id="maxt" value="256" min="16" max="1500"></label>
+  <div class="opts"><label><input type="checkbox" id="think"> thinking</label><label>max tokens <input type="number" id="maxt" value="2560" min="16" max="2560"></label>
   <label><input type="checkbox" id="multi" checked> keep history</label>
   <label title="Exact greedy decoding: no LM-head short list, no near-tie draft acceptance. Slower (about 13 instead of 14 tok/s); the text is then exactly the model's greedy output."><input type="checkbox" id="exact"> exact</label></div></div>
 </div>
@@ -140,6 +149,63 @@ function inl(t){const c=[];t=esc(t).replace(/`([^`]+)`/g,(m,x)=>{c.push(x);retur
      .replace(/(^|[^*])\*([^*\s][^*]*?)\*/g,"$1<i>$2</i>").replace(/~~(.+?)~~/g,"<s>$1</s>")
      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
   return t.replace(/\u0000(\d+)\u0000/g,(m,i)=>"<code>"+c[+i]+"</code>")}
+/* LaTeX in the answers: $$..$$ and \[..\] (display), \(..\) and $..$ (inline). Taken out of the text before the
+ * Markdown pass (placeholders), rendered after it: by KaTeX when the browser could load it, else by texLite below
+ * (fractions, roots, super / subscripts, Greek and the common symbols). Both escape their input. */
+const TEXSYM={alpha:"α",beta:"β",gamma:"γ",delta:"δ",epsilon:"ε",varepsilon:"ε",zeta:"ζ",eta:"η",
+ theta:"θ",kappa:"κ",lambda:"λ",mu:"μ",nu:"ν",xi:"ξ",pi:"π",rho:"ρ",sigma:"σ",tau:"τ",
+ phi:"φ",varphi:"φ",chi:"χ",psi:"ψ",omega:"ω",Gamma:"Γ",Delta:"Δ",Theta:"Θ",Lambda:"Λ",
+ Pi:"Π",Sigma:"Σ",Phi:"Φ",Psi:"Ψ",Omega:"Ω",times:"×",cdot:"·",div:"÷",pm:"±",mp:"∓",
+ leq:"≤",le:"≤",geq:"≥",ge:"≥",neq:"≠",ne:"≠",approx:"≈",equiv:"≡",sim:"∼",propto:"∝",
+ infty:"∞",partial:"∂",nabla:"∇",sum:"∑",prod:"∏",int:"∫",oint:"∮",to:"→",rightarrow:"→",
+ leftarrow:"←",Rightarrow:"⇒",Leftarrow:"⇐",Leftrightarrow:"⇔",leftrightarrow:"↔",mapsto:"↦",
+ "in":"∈",notin:"∉",subset:"⊂",subseteq:"⊆",supset:"⊃",cup:"∪",cap:"∩",emptyset:"∅",
+ forall:"∀",exists:"∃",ldots:"…",cdots:"⋯",dots:"…",vdots:"⋮",quad:" ",qquad:"  ",
+ angle:"∠",circ:"∘",hbar:"ℏ",ell:"ℓ",langle:"⟨",rangle:"⟩",lfloor:"⌊",rfloor:"⌋",
+ lceil:"⌈",rceil:"⌉",neg:"¬",land:"∧",lor:"∨",perp:"⊥",parallel:"∥",oplus:"⊕",
+ otimes:"⊗",ll:"≪",gg:"≫",prime:"′",degree:"°",therefore:"∴",because:"∵",top:"⊤",
+ lbrace:"{",rbrace:"}",vert:"|",mid:"|",backslash:"\\"};
+const TEXACC={hat:"̂",bar:"̄",overline:"̄",vec:"⃗",tilde:"̃",dot:"̇",ddot:"̈"};
+function texLite(s){let i=0;
+  function grp(){if(s[i]==="{"){i++;const r=seq("}");i++;return r}return atom()}
+  function atom(){const ch=s[i];
+    if(ch==="{")return grp();
+    if(ch==="\\"){const m=/^\\([a-zA-Z]+|[\s\S]?)/.exec(s.slice(i));i+=m[0].length;const n=m[1];
+      if(/^[dt]?frac$|^binom$/.test(n)){const a=grp(),b=grp();
+        return `<span class="fr${n==="binom"?" bn":""}"><span>${a}</span><span class="dn">${b}</span></span>`}
+      if(n==="sqrt"){let x="";if(s[i]==="["){const e=s.indexOf("]",i);x=`<sup>${esc(s.slice(i+1,e))}</sup>`;i=e+1}
+        return x+"√<span class=\"rt\">"+grp()+"</span>"}
+      if(/^(text|textrm|textit|mathrm|mathit|mathsf|mathtt|operatorname|mathbb|mathcal|mathfrak)$/.test(n))return `<span class="rm">${grp()}</span>`;
+      if(/^(textbf|mathbf|boldsymbol|bm)$/.test(n))return `<b>${grp()}</b>`;
+      if(TEXACC[n])return grp()+TEXACC[n];
+      if(n==="begin"||n==="end"){grp();return""}
+      if(/^(left|right|big|Big|bigg|Bigg|bigl|bigr|displaystyle|textstyle|limits|nolimits|nonumber|!)$/.test(n))return"";
+      if(n===","||n===";"||n===":"||n===" "||n==="")return" ";
+      if(n==="\\")return"<br>";
+      if(TEXSYM[n])return TEXSYM[n];
+      if(/^[a-zA-Z]+$/.test(n))return `<span class="rm">${n}</span>`; /* \sin, \log, \max ... */
+      return esc(n)} /* \{ \} \% \$ \_ */
+    i++;
+    if(ch==="&"||ch==="~")return" ";
+    return /[a-zA-Z]/.test(ch)?`<i>${ch}</i>`:esc(ch)}
+  function seq(end){let o="";
+    while(i<s.length&&s[i]!==end){
+      if(s[i]==="^"){i++;o+=`<sup>${grp()}</sup>`}else if(s[i]==="_"){i++;o+=`<sub>${grp()}</sub>`}else o+=atom()}
+    return o}
+  let o="";while(i<s.length){o+=seq("}");if(i<s.length){o+="}";i++}} /* (a stray } is shown, not fatal) */
+  return o}
+function tex(src,disp){let h=null;
+  if(window.katex){try{h=katex.renderToString(src,{displayMode:!!disp,throwOnError:false})}catch(e){h=null}}
+  if(h===null)h=texLite(src.trim());
+  return disp?`<div class="tex d">${h}</div>`:`<span class="tex">${h}</span>`}
+let MATH=[];
+function mathOut(t){const put=(x,d)=>{MATH.push([x,d]);return"\u0001"+(MATH.length-1)+"\u0001"};
+  return t.split(/(`[^`\n]*`)/).map((seg,k)=>k%2?seg:mathSeg(seg,put)).join("")} /* (not inside `code`) */
+function mathSeg(t,put){
+  return t.replace(/\$\$([\s\S]+?)\$\$/g,(m,x)=>put(x,1)).replace(/\\\[([\s\S]+?)\\\]/g,(m,x)=>put(x,1))
+          .replace(/\\\(([\s\S]+?)\\\)/g,(m,x)=>put(x,0))
+          .replace(/\$([^\s$](?:[^$\n]*[^\s$])?)\$(?!\d)/g,(m,x)=>put(x,0))}
+function mathIn(h){return h.replace(/\u0001(\d+)\u0001/g,(m,i)=>tex(MATH[+i][0],MATH[+i][1]))}
 function cells(l){return l.trim().replace(/^\||\|$/g,"").split("|").map(x=>x.trim())}
 function mdBlocks(src){const L=src.split("\n"),o=[];let i=0;
   while(i<L.length){const l=L[i];
@@ -158,10 +224,10 @@ function mdBlocks(src){const L=src.split("\n"),o=[];let i=0;
     const p=[];while(i<L.length&&L[i].trim()&&!/^(#{1,6}\s|\s*>|\s*([-*+]|\d+[.)])\s+|\s*\|.*\|\s*$)/.test(L[i]))p.push(inl(L[i++]));
     if(!p.length)p.push(inl(L[i++]));o.push("<p>"+p.join("<br>")+"</p>")}
   return o.join("")}
-function md(src){const parts=src.split(/^```/m);let h="";
-  parts.forEach((part,k)=>{if(k%2===0){h+=mdBlocks(part);return}
+function md(src){const parts=src.split(/^```/m);let h="";MATH=[];
+  parts.forEach((part,k)=>{if(k%2===0){h+=mdBlocks(mathOut(part));return}
     const nl=part.indexOf("\n"),code=nl<0?"":part.slice(nl+1);h+="<pre><code>"+esc(code.replace(/\n$/,""))+"</code></pre>"});
-  return h}
+  return mathIn(h)}
 function add(role,text){const d=document.createElement("div");d.className="msg "+role;
   d.innerHTML=`<div class="who">${role==="user"?"U":"Q"}</div><div style="flex:1;min-width:0"><div class="body"></div><div class="meta"></div></div>`;
   const b=d.querySelector(".body");if(role==="user")b.textContent=text;else{b.classList.add("md");b.innerHTML=md(text)}

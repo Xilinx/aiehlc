@@ -309,6 +309,10 @@ static const uint8_t *q4_chunk(const qw_mat *w, int rb, int g) {
     return w->data + (((size_t)s * L + l) * QW_LAUNCH_CHUNKS + g_q4_order[rbl * QW_SLICE_CH + kc]) * QW_CHUNK_BYTES;
 }
 
+/* for matmul implementations outside this file (a78/qwen_gemv_a78.c) */
+const uint8_t *qw_q4_chunk(const qw_mat *w, int rb, int g) { return q4_chunk(w, rb, g); }
+void qw_quant_act(const float *x, int K, int8_t *q, float *s) { quant_act(x, K, q, s); }
+
 static void matmul_rows(const qw_mat *w, const int8_t *xq, const float *xs, int n, float *y, int rb0, int rb1) {
     const int K = w->cols, G = K / QW_G, R = w->rows;
     for (int rb = rb0; rb < rb1; rb++) {
@@ -700,11 +704,42 @@ static void linear_attn(qw_model *m, int li, int n) {
     PROF_ADD(m, QW_P_MATMUL);
 }
 
+/* RoPE of one head vector. The angles of a position are the same for every head and layer: kept per position
+ * (direct-mapped; the pass's positions are entered by the core that writes the K cache, before the worker cores
+ * read them). The same expressions as computing them in place, so the same bits. */
+#define ROPE_SLOTS 64
+static float rope_cs[ROPE_SLOTS][256], rope_den[128];
+static int rope_tag[ROPE_SLOTS], rope_rot;
 static void rope(float *v, int pos, int rot, float theta) {
     const int h = rot / 2;
+    if (h > 128) { /* (no table for such a head) */
+        for (int i = 0; i < h; i++) {
+            const float f = (float)pos / powf(theta, (float)(2 * i) / (float)rot);
+            const float c = cosf(f), s = sinf(f), a = v[i], b = v[i + h];
+            v[i] = a * c - b * s, v[i + h] = b * c + a * s;
+        }
+        return;
+    }
+    if (rope_rot != rot) {
+        for (int i = 0; i < h; i++)
+            rope_den[i] = powf(theta, (float)(2 * i) / (float)rot);
+        for (int i = 0; i < ROPE_SLOTS; i++)
+            rope_tag[i] = -1;
+        rope_rot = rot;
+    }
+    float *cs = rope_cs[pos & (ROPE_SLOTS - 1)];
+    if (rope_tag[pos & (ROPE_SLOTS - 1)] != pos) {
+        for (int i = 0; i < h; i++) {
+            const float f = (float)pos / rope_den[i];
+            cs[i] = cosf(f), cs[128 + i] = sinf(f);
+        }
+        rope_tag[pos & (ROPE_SLOTS - 1)] = pos;
+    }
     for (int i = 0; i < h; i++) {
-        const float f = (float)pos / powf(theta, (float)(2 * i) / (float)rot);
-        const float c = cosf(f), s = sinf(f), a = v[i], b = v[i + h];
+        /* volatile: the loop is not vectorized, so the products round as in the loop that computed the angles
+         * in place (a vectorized loop contracts them differently: other last bits, other tokens) */
+        volatile float cv = cs[i];
+        const float c = cv, s = cs[128 + i], a = v[i], b = v[i + h];
         v[i] = a * c - b * s, v[i + h] = b * c + a * s;
     }
 }
@@ -758,7 +793,94 @@ static void fa_heads_part(void *c, int part, int nparts) {
     }
 }
 
-static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int n, int pos) {
+/* -D QW_ATTN_CHECK: an accelerated attention (out) against the same sums in fp32 from the fp32 cache, before the
+ * gates. Also what parts of an 8-bit (attn_check > 1: that many bits) format would cost on their own: the scores
+ * from quantized q and K with exact V (diag 0), exact scores with 8-bit V (diag 1). */
+static void fa_check(qw_model *m, int nt, const float *qn, const int *lim, const int *extra, const float *out,
+                     const float *kc, const float *vc) {
+    const int H = m->heads, KV = m->kv_heads, D = m->head_dim, kvd = KV * D;
+    const float lv = (float)((1 << ((m->attn_check > 1 ? m->attn_check : 8) - 1)) - 1), isd = 1.0f / sqrtf((float)D);
+    for (int i = 0; i < nt; i++)
+        for (int h = 0; h < H; h++) {
+            const float *q = qn + ((size_t)i * H + h) * D, *oa = out + ((size_t)i * H + h) * D;
+            const int j = h / (H / KV), top = extra[i] >= lim[i] ? extra[i] + 1 : lim[i];
+            float sc[top], sc1[top], mx = -1e30f, mx1 = -1e30f, sum = 0, s1 = 0, o[D], o1[D], o2[D], qq[D], aq = 0;
+            for (int d = 0; d < D; d++)
+                aq = fabsf(q[d]) > aq ? fabsf(q[d]) : aq;
+            for (int d = 0; d < D; d++)
+                qq[d] = rintf(q[d] / aq * lv) * aq / lv, o[d] = 0, o1[d] = 0, o2[d] = 0;
+            for (int s = 0; s < top; s++) {
+                const float *kp = kc + (size_t)s * kvd + j * D;
+                const int vis = s < lim[i] || s == extra[i];
+                float ak = 0, acc = 0;
+                for (int d = 0; d < D; d++)
+                    ak = fabsf(kp[d]) > ak ? fabsf(kp[d]) : ak;
+                for (int d = 0; d < D; d++)
+                    acc += ak > 0 ? qq[d] * (rintf(kp[d] / ak * lv) * ak / lv) : 0;
+                sc[s] = vis ? dot(q, kp, D) * isd : -1e30f, sc1[s] = vis ? acc * isd : -1e30f;
+                mx = sc[s] > mx ? sc[s] : mx, mx1 = sc1[s] > mx1 ? sc1[s] : mx1;
+                if (vis)
+                    m->attn_diag[2] += (double)(sc1[s] - sc[s]) * (sc1[s] - sc[s]), m->attn_diag[3] += 1;
+            }
+            for (int s = 0; s < top; s++) {
+                const float w = expf(sc[s] - mx), w1 = expf(sc1[s] - mx1), *vp = vc + (size_t)s * kvd + j * D;
+                float av = 0;
+                for (int d = 0; d < D; d++)
+                    av = fabsf(vp[d]) > av ? fabsf(vp[d]) : av;
+                sum += w, s1 += w1;
+                for (int d = 0; d < D; d++) {
+                    o[d] += w * vp[d], o1[d] += w1 * vp[d];
+                    o2[d] += w * (av > 0 ? rintf(vp[d] / av * 127.0f) * av / 127.0f : 0);
+                }
+            }
+            for (int d = 0; d < D; d++) {
+                const double r = o[d] / sum, e = oa[d] - r, e1 = o1[d] / s1 - r, e2 = o2[d] / sum - r;
+                m->attn_err2 += e * e, m->attn_ref2 += r * r, m->attn_diag[0] += e1 * e1, m->attn_diag[1] += e2 * e2;
+            }
+            m->attn_diag[4] = mx > m->attn_diag[4] ? mx : m->attn_diag[4];
+        }
+}
+
+/* the heads on the accelerator (m->attn_run), four query tokens at a time; the gates stay here */
+static void fa_accel(qw_model *m, const qw_layer *L, int slot, const float *qkv, const float *kc, const float *vc,
+                     float *att, int n, int pos) {
+    const int H = m->heads, KV = m->kv_heads, D = m->head_dim, qd = H * D * 2, kvd = KV * D;
+    const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd;
+    const float *qnw = (const float *)L->q_norm.data;
+    float qn[4 * H * D], out[4 * H * D];
+    m->attn_sync(m->attn_ctx, slot, kc, vc, pos, n);
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        const int nt = n - t0 < 4 ? n - t0 : 4;
+        int lim[4], extra[4];
+        for (int i = 0; i < nt; i++) {
+            const int t = t0 + i, br = t == m->branch_t, p = br ? pos + m->ckpt_t + 1 : pos + t;
+            lim[i] = br ? p : p + 1, extra[i] = br ? pos + t : -1;
+            for (int h = 0; h < H; h++) {
+                rmsnorm(qn + ((size_t)i * H + h) * D, qkv + (size_t)t * wq + h * 2 * D, qnw, D, m->eps, 1);
+                rope(qn + ((size_t)i * H + h) * D, p, rot, m->theta);
+            }
+        }
+        m->attn_run(m->attn_ctx, slot, nt, qn, lim, extra, out);
+        m->attn_calls++;
+        if (m->attn_check)
+            fa_check(m, nt, qn, lim, extra, out, kc, vc);
+        for (int i = 0; i < nt; i++)
+            for (int h = 0; h < H; h++) {
+                const float *gate = qkv + (size_t)(t0 + i) * wq + h * 2 * D + D, *oh = out + ((size_t)i * H + h) * D;
+                float *o = att + (size_t)(t0 + i) * H * D + h * D;
+                int d = 0;
+#ifdef __aarch64__
+                for (; d + 4 <= D; d += 4)
+                    vst1q_f32(o + d, vdivq_f32(vld1q_f32(oh + d),
+                                               vaddq_f32(vdupq_n_f32(1.0f), exp4(vnegq_f32(vld1q_f32(gate + d))))));
+#endif
+                for (; d < D; d++)
+                    o[d] = oh[d] * sigm(gate[d]);
+            }
+    }
+}
+
+static void full_attn(qw_model *m, const qw_layer *L, int slot, float *kc, float *vc, int n, int pos) {
     const int H = m->heads, KV = m->kv_heads, D = m->head_dim, qd = H * D * 2, kvd = KV * D;
     const int rot = (int)(D * m->rope_frac), wq = qd + 2 * kvd;
     float *qkv = m->buf0, *att = m->buf1;
@@ -781,7 +903,9 @@ static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int 
             memcpy(vc + (size_t)p * kvd + j * D, row + qd + kvd + j * D, sizeof(float) * D);
         }
     }
-    {
+    if (m->attn_run && slot >= 0 && pos + n >= m->attn_min)
+        fa_accel(m, L, slot, qkv, kc, vc, att, n, pos);
+    else {
         struct fa_job fj = {m, L, qkv, kc, vc, att, n, pos};
         par_run(m, fa_heads_part, &fj);
     }
@@ -789,6 +913,36 @@ static void full_attn(qw_model *m, const qw_layer *L, float *kc, float *vc, int 
     PROF_RE(m);
     m->matmul(m->matmul_ctx, &L->o, att, n, m->buf2);
     PROF_ADD(m, QW_P_MATMUL);
+}
+
+/* the full-attention heads alone (what an accelerator would take over): n tokens at position pos of the first
+ * full layer, on a cache and queries filled with pseudo-random values. Returns the seconds of one run. */
+double qw_attn_bench(qw_model *m, int pos, int n, float *out, int accel, int fill) {
+    const int H = m->heads, KV = m->kv_heads, D = m->head_dim, kvd = KV * D, wq = H * D * 2 + 2 * kvd;
+    const qw_layer *L = 0;
+    for (int i = 0; i < m->layers && !L; i++)
+        if (m->layer[i].full)
+            L = &m->layer[i];
+    if (!L || !m->now || pos + n > m->max_ctx || n > m->max_batch)
+        return -1;
+    uint32_t r = 12345;
+    for (size_t i = 0; fill && i < (size_t)(pos + n) * kvd; i++) {
+        r = r * 1664525u + 1013904223u, m->kcache[i] = ((int)(r >> 9) % 2001 - 1000) * 0.002f;
+        r = r * 1664525u + 1013904223u, m->vcache[i] = ((int)(r >> 9) % 2001 - 1000) * 0.002f;
+    }
+    for (size_t i = 0; fill && i < (size_t)n * wq; i++)
+        r = r * 1664525u + 1013904223u, m->buf0[i] = ((int)(r >> 9) % 2001 - 1000) * 0.002f;
+    const int bt = m->branch_t;
+    m->branch_t = -1;
+    struct fa_job fj = {m, L, m->buf0, m->kcache, m->vcache, out ? out : m->buf1, n, pos};
+    double t0 = m->now();
+    if (accel)
+        fa_accel(m, L, 0, m->buf0, m->kcache, m->vcache, out ? out : m->buf1, n, pos);
+    else
+        par_run(m, fa_heads_part, &fj);
+    const double dt = m->now() - t0;
+    m->branch_t = bt;
+    return dt;
 }
 
 static void mlp(qw_model *m, const qw_layer *L, int n) {
@@ -818,7 +972,7 @@ static void decoder_layer(qw_model *m, const qw_layer *L, int li, float *kc, flo
     for (int t = 0; t < n; t++)
         rmsnorm(m->xn + (size_t)t * Hd, m->x + (size_t)t * Hd, (const float *)L->in_norm.data, Hd, m->eps, 1);
     if (L->full)
-        full_attn(m, L, kc, vc, n, pos);
+        full_attn(m, L, li >= 0 ? m->slot[li] : m->n_full, kc, vc, n, pos); /* (the MTP layer: after the model's) */
     else
         linear_attn(m, li, n);
     for (size_t i = 0; i < (size_t)n * Hd; i++)

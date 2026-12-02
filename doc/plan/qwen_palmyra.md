@@ -265,3 +265,63 @@ qwen_ref.py: torch reference      AIE (persistent kernel): small-M GEMM -- int4 
     neutral there and lifts predictable text over the 3-tokens-per-pass cap: the chat page's count 17.8 -> 21.3,
     translation 17.2 -> 20.8, list 16.7 -> 18.8 tok/s; code 16.5-17.2, explanations 13.9-14.9. Not every chat
     answer is above 18.
+
+* 2026-11-30: VEK385 rev B (vek385-25 @ portobello11, LPDDR5X-6400 all-GMIO PDI pair, 20 GiB). The library, blob
+  and loaders of the 4 x 8 mesh run unchanged (the blob at `0x8_0000_0000`, 6 GiB there): 11.87 tok/s (en),
+  0.357 ms per launch -- one group of memory controllers (C0C1) gives ~25 GB/s. With a second copy of the blob
+  in the other group (C2C3, `0x500_0000_0000`) and four of the eight shim columns reading it
+  (`__Runtime_plan_ddr_alt`, `QW_ALT_BASE` / `QW_ALT_COLS`): **16.74 / 16.26 / 16.74 tok/s**, 0.238 ms per
+  launch, tokens identical to VEK385_2. Four choices of the four columns: 16.3-16.6 (no difference), so the DDR
+  is no longer what limits the launch. Needed on the way: the console is `com1` on rev B; netboot's GEM
+  buffers work in low DDR on this PDI (`NETBOOT_DMA_BASE=""`); the loader maps destinations above the BSP's
+  4 TB itself (`qwen_load.c map_high`). Not done: rev A (10 GiB: the blob would have to be split between the
+  groups), what limits the 0.238 ms now.
+* 2026-11-30: the weight matmul on the A78 cores alone (`src/APP/qwen/a78/qwen_gemv_a78.c`, `-D QW_A78`), to
+  answer "would seven A78s reach the AIE's token rate, since they read DDR as fast". Seven cores in parallel
+  read 27 GB/s (two already 25; write 34, copy 12), the AIE's eight shim columns 33. The NEON kernel (nibbles
+  sign-extended by shifts, 4 k x 16 rows transposed by zips, SDOT, up to 4 token columns on the unpacked
+  weights; bit-identical to `qw_matmul_cpu`) gives, on palmyra-14 with the 4 x 4 blob: 4.08 tok/s without
+  speculative decoding (AIE 7.77) and 4.9 / 5.2 / 5.2 with it (AIE 4 x 4: 12.1 / 11.8 / 12.1, 4 x 8:
+  14.7 / 14.2 / 14.7). One 4096 x 4096 matrix: 0.49 ms for one token, 0.93 ms for four (AIE: 0.268-0.335 ms
+  for up to four). So the answer is no: a pass costs 0.245 s (16.7 GB/s, compute-bound, not the 27 GB/s),
+  and extra token columns cost compute, which is what makes speculation pay on the AIE. Untuned.
+* 2026-11-30: UFS from baremetal, read only (could the weights live on the board instead of coming over the
+  network?). The BSP's `ufspsxc` driver works as it is (`XUfsPsxc_Initialize`, `XUfsPsxc_ReadPolled`; `xilffs`
+  has a UFS back end too). VEK385 rev B (vek385-25): HS-G4-B, **1.0 GB/s** (64 MB reads, any command size from
+  64 KB up) -- the 5 GB blob in ~5 s against ~2 minutes over netboot. VEK385_2 (palmyra-14): the PHY
+  calibration words in the eFuse cache are zero, the driver refuses every HS gear (status 0x424), PWM-G4 gives
+  9.3 MB/s (PWM-G1, the state after init, 0.6 MB/s). Traps: set the gear before reading; a logical unit that
+  is not ready (unit 2 on palmyra-14) keeps `ReadPolled` in its TEST UNIT READY loop for good; the units are
+  small as provisioned (20 GB / 1 GB / 4 GB on vek385-25, 1 / 1 / 4 GB on palmyra-14). Nothing was written:
+  the farm board's unit 0 holds data in its first 7.2 GB and the user decided against writing there. NVMe has
+  no baremetal driver in the BSP (only `xdmapcie`).
+
+* 2026-11-30: baremetal NVMe (`src/tool/nvme/`) and a UFS store library (`src/tool/ufs/`). NVMe on vek385-33
+  (rev B2, WD Blue SN5000 500 GB): the BSP's `xdmapcie` brings the link up and enumerates; the drive answered
+  only after (1) the ECAM at `0x1000_0000_0000` was mapped (48-bit regime), (2) bus master was set on the root
+  port through bus 0 of the ECAM, (3) the root port's stray prefetchable window `0 .. 0x2F_FFFF` was closed (the
+  drive's DMA to low DDR was aborted), (4) each queue got its own page. Read 2.64 GB/s, write + flush
+  2.79 GB/s; the write test (256 MB at the 400 GB mark, all zeros before: pattern read back identical, blob
+  put / get identical, original content restored) passes. UFS library: read path 1.3 GB/s on vek385-25; write
+  path not run. Not done: the Qwen app loading its blob from either (5 GB in ~2 s / ~5 s).
+
+### 2026-12-01: full attention on the AIE
+
+Goal (user, 2026-11-30): move the attention layer to the AIE, one layer 2x faster than the APU, the whole token
+rate +30 % on palmyra.
+
+- Measured first: at ~90 tokens of context attention is 1.6 % of the time (0.084 s of 5.2 s), so nothing can be
+  gained there; it grows linearly with the context -- 15.9 ms per layer for a 4-token pass at 2,048 slots, which is
+  why a 2,560-token chat answer ran at 10 tok/s.
+- Built as a second mode of the persistent qwen_gemv kernel (no plan change, the blob is reused): x = header +
+  queries, w stream = 512 cache slots of int8 K / V per launch, 2 cores per head, online softmax.
+- Steps that failed and why: the scalar version (soft-float library: 23.6 KB of a 16 KB program memory, reported
+  only as `aiehlc_ctrlpkt: encode failed rc=-1`); the fp32 vector version (emulated multiplies: 22.6 KB);
+  power-of-two scales + bf16 polynomial: 16.9 KB, 15.7 KB with clang's unrolling off. Then wrong results from
+  aligned vector loads at offset pointers, and 10-32 % error on real prompts from the MTP layer writing into
+  layer 0's cache (index -1).
+- Result (palmyra-23): one layer 2.5x at 512 slots, 7.8x at 2,048, 11.6x at 4,000; decode +31 % / +43 % / +120 %
+  after 945 / 1,551 / 3,131-token prompts; 2.06 % rms against fp32 on a real prompt; short prompts bit-identical.
+- Open: the A78 side of an accelerated call still costs ~240 us (x arrange, query quantization, y read) and the
+  cache writes ~90 us per slot and layer; precision could reach ~1.2 % with non-power-of-two K steps.
+
