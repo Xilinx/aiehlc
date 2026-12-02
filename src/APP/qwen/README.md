@@ -42,6 +42,67 @@ switching is one more run of the script (~2 minutes when both exist). Both meshe
 
 The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../doc/plan/qwen_palmyra.md).
 
+## Where each op runs: AIE vs APU (A78)
+
+Qwen3.5-9B: 32 decoder layers = 24 Gated DeltaNet (linear attention) + 8 full attention (every 4th layer), hidden
+4096, MLP 12288, 248,320-token vocabulary, plus one MTP layer for the drafts. The rule: **every int4 weight matrix
+runs on the AIE** (`m->matmul` = `qw_matmul_aie`; only a non-int4 matrix would fall back to the CPU), plus, with
+`-D QW_ATTN_AIE`, the full-attention heads. Everything else runs on the A78 cores.
+
+**In short, per forward pass** (one pass of n tokens: up to 32 in prefill, up to 4 in a decode verify pass; the counts
+do not depend on n, the work inside each op does):
+
+| | op kinds | op instances per forward | share of a decode step |
+|---|---|---|---|
+| AIE | 7 weight matmuls (+ 1: full-attention heads with `QW_ATTN_AIE`) | 129 matmuls = 477 launches of 4096 x 4096 (+ 8 attention layers) | ~80 % |
+| A78 | 18 (norms, gates, DeltaNet recurrence, conv, RoPE, KV cache, attention when not on the AIE, sampling, ...) | ~347 (+ x quantization and y scatter around each of the 129 matmuls) | ~20 % on 7 cores |
+
+Per MTP draft: 6 matmuls on the AIE (+ the MTP layer's attention with `QW_ATTN_AIE`), the rest of the MTP layer on
+the A78.
+
+**AIE ops** (int4 weights x int8 activations, `aie/qwen_gemv_kernel.cc`; one launch = 4096 rows x 4096 columns):
+
+| op | weight (rows x cols) | per forward | launches each | launches per forward |
+|---|---|---|---|---|
+| DeltaNet in_proj (q, k, v, z) `la.qkvz` | 12288 x 4096 | 24 | 3 | 72 |
+| DeltaNet out_proj `la.out` | 4096 x 4096 | 24 | 1 | 24 |
+| full-attention q (with gate), k, v `fa.qkv` | 10240 x 4096 (12288 padded) | 8 | 3 | 24 |
+| full-attention o_proj `fa.o` | 4096 x 4096 | 8 | 1 | 8 |
+| MLP gate + up `mlp.gu` | 24576 x 4096 | 32 | 6 | 192 |
+| MLP down `mlp.down` | 4096 x 12288 | 32 | 3 | 96 |
+| lm_head | 248320 x 4096 (fast mode: first 96 K rows) | 1 | 61 (fast: 24) | 61 (fast: 24) |
+| **total weight matmuls** | | **129** | | **477** (fast: 440) |
+| full-attention heads: q.K, softmax, p.V (`-D QW_ATTN_AIE`, once the cache holds >= `QW_ATTN_MIN` = 192 slots) | K / V cache, int8 | 8 | ceil(slots / 512) per 4 query tokens | |
+| MTP draft: `mtp.fc` (4096 x 8192), its qkv, o, gate + up, down, lm_head on the 48 K draft vocabulary | | 6 per draft | | |
+
+**A78 ops** (`engine/qwen_engine.c`, NEON, the parallel parts split over 7 cores):
+
+| op | where | per forward |
+|---|---|---|
+| embedding lookup (int4 row, dequantized) | input | 1 |
+| RMSNorm (input + post-attention) | every layer | 64 |
+| residual adds | every layer | 64 |
+| SwiGLU: silu(gate) x up | every MLP | 32 |
+| final RMSNorm | output | 1 |
+| DeltaNet a / b projection (fp32 GEMV, 64 x 4096 -- too small to launch) | DeltaNet layers | 24 |
+| DeltaNet causal conv1d (kernel 4) + SiLU | DeltaNet layers | 24 |
+| DeltaNet q / k L2 norm | DeltaNet layers | 24 |
+| DeltaNet decay and beta (softplus, exp, sigmoid) | DeltaNet layers | 24 |
+| DeltaNet state recurrence (32 heads x 128 x 128, rank-1 update, two banks for rollback) | DeltaNet layers | 24 |
+| DeltaNet gated RMSNorm x silu(z) | DeltaNet layers | 24 |
+| q_norm / k_norm (RMSNorm per head) | full-attention layers | 8 |
+| RoPE on q and k | full-attention layers | 8 |
+| K / V cache write (and, with `QW_ATTN_AIE`, its int8 copy in the launch layout, `qt_put`) | full-attention layers | 8 |
+| attention heads q.K, softmax, p.V -- **only without `QW_ATTN_AIE` or below `QW_ATTN_MIN`** | full-attention layers | 8 |
+| attention output gate: x sigmoid(gate) | full-attention layers | 8 |
+| x quantization to int8 + y scatter (around every AIE matmul) | every AIE matmul | 129 |
+| sampling: argmax, draft acceptance, commit / rollback / branch replay | output | 1 |
+
+The DeltaNet recurrence is the largest A78 part: it is sequential per token and per head and reads and writes a
+64 KB fp32 state per head (32 heads x 24 layers = 48 MB). Moving more of these parts (the K / V
+quantization, the norms) onto the AIE is possible: the KCO lookup table freed ~8.4 KB of the core's program memory
+(skill **kcotiletable**).
+
 ## Layout
 
 | dir | file | what |
