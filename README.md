@@ -4,6 +4,11 @@ AIEHLC (AIE High-Level Compiler) compiles **one C++ file** -- a host `main()`
 plus a `__global__` AIE kernel -- into an ELF that runs on an AMD Versal AI
 Engine array: VCK190 (AIE), VEK280 (AIE-ML), VEK385 (AIE2PS); bare metal or Linux.
 
+**Get started** ([setup guide](doc/setup.md)):
+[1. with Vitis](doc/setup.md#1-user-setup-with-vitis) (full flow) ·
+[2. without Vitis](doc/setup.md#2-user-setup-without-vitis) (open-source tools, reduced flow) ·
+[3. developer setup](doc/setup.md#3-developer-setup) (build aiehlc itself)
+
 - **No DMA, routing or scheduling to declare.** You write what each core
   computes and which block of each tensor it reads and writes
   (`aie::load_buffer` / `aie::store_buffer`, in whole-tensor coordinates,
@@ -93,6 +98,7 @@ is [tutorial 1b](tutorial/aieprogram/01_contraction/conv2d.md).
 
 ## Quick start
 
+First time? See the [setup guide](doc/setup.md) (with Vitis, without Vitis, or developer).
 Prerequisites: AMD Vitis (set `XILINX_VITIS`, `source $XILINX_VITIS/../settings64.sh`),
 and for a hardware run a VEK385 board reachable by `script/test/appvek385.py`
 -- or use the AIE simulator. A pre-built `aiehlc` binary is used unless you
@@ -107,7 +113,7 @@ source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
 
 # run it on a VEK385: USERNAME = your login on the board's host, VEK385IP = that host,
-# VEK385PDI = the board image the host can read (tutorial/hw/vek385-reva/vek385.pdi, copied there)
+# VEK385PDI = the board image (tutorial/hw/ has them), at a path the board's host can read
 USERNAME=<user> VEK385IP=<board host> VEK385PDI=<path on that host>/vek385.pdi \
     python3 script/test/appvek385.py -y ./aout/main.elf
 #   [BENCH] aie_wall_ms=93.845
