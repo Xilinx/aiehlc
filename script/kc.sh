@@ -335,12 +335,14 @@ fi
 
 # --- Validate environment ---
 
-if [ -z "$XILINX_VITIS" ]; then
+# No Vitis (script/novitis_setup.sh): llvm-aie compiles the kernel and XILINX_VITIS_AIETOOLS is
+# the stand-in include tree with the open-source AIE API headers.
+if [ -z "$XILINX_VITIS" ] && { [ "$use_llvm_aie" != "true" ] || [ -z "${XILINX_VITIS_AIETOOLS:-}" ]; }; then
     echo "Error: XILINX_VITIS environment variable not set"
     return 1
 fi
 
-XILINX_VITIS_AIETOOLS="$XILINX_VITIS/aietools"
+XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-$XILINX_VITIS/aietools}"
 
 # Ensure Vitis aietools shared libraries (e.g. libLLVM.so.20.1) are discoverable.
 # Vitis 2026.1+ ships a dynamically-linked `opt` that requires this.

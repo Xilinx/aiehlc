@@ -291,7 +291,7 @@ compile_one_kernel() {
         source "${AIEHLC_ROOT}/script/setup.sh" --path-set-only
         cd "${saved_pwd}"
     fi
-    if [ -z "$XILINX_VITIS" ]; then
+    if [ -z "$XILINX_VITIS" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
         echo "Error: XILINX_VITIS environment variable not set"
         exit 1
     fi
@@ -599,7 +599,7 @@ if [[ "$platform" == "sim" ]]; then
     exit $?
 fi
 
-XILINX_VITIS_AIETOOLS="${XILINX_VITIS}/aietools"
+XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-${XILINX_VITIS}/aietools}"   # no Vitis: script/novitis_setup.sh
 LOCAL_ALIB_INCLUDE="${AIEHLC_ROOT}/thirdparty/alib/include"
 if [ -d "${LOCAL_ALIB_INCLUDE}/xaiengine" ] && [ "$(ls -A ${LOCAL_ALIB_INCLUDE}/xaiengine 2>/dev/null)" ]; then
     AIETOOLS_INCLUDE_BASE="${LOCAL_ALIB_INCLUDE}"
