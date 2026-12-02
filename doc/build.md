@@ -51,6 +51,8 @@ every git worktree), `$AIEHLC_LLVM_BUILD`, the tree's own
 `cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into
 `thirdparty/llvm-project-24/build`, about an hour; `LLVM_REF=<ref>` to pick another,
 `AIEHLC_LLVM_SRC_DIR=<dir>` (env or `-D`) to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead).
+`source script/llvm_env.sh` (tcsh: `llvm_env.csh`) exports `LLVM_INSTALL_DIR` / `MLIR_DIR` and
+puts that build's `bin/` on `PATH`.
 aie-rt: `setup.sh` clones `github.com/AMD-AECG-AIENGINE/aie-rt` branch `main-aie-next`, and when
 that fails `github.com/Xilinx/aie-rt` branch `xlnx_rel_v2026.2`. `AIE_RT_REPO` (+ `AIE_RT_BRANCH`)
 uses only that repo.
@@ -90,9 +92,24 @@ sudo apt-get install libncurses5-dev
 sudo apt-get install ninja-build
 ```
 
-5. LLVM, MLIR and clang 24 (RTTI on): nothing to do by hand, see above. An LLVM you build
-   yourself needs `-DLLVM_ENABLE_RTTI=ON` ("undefined reference to typeinfo" otherwise) and
-   `-DLLVM_ENABLE_PROJECTS="mlir;clang"`.
+5. Install LLVM, MLIR, and clang 24 (`script/llvm/build.sh` builds the pinned commit) with RTTI enabled.
+
+Build from source and enable RTTI option
+
+<https://mlir.llvm.org/getting_started/>
+
+When configuring your project with CMake, we recommend including the following settings to ensure compatibility with aiehlc.
+The most critical setting is enabling Run-Time Type Information (RTTI) for the LLVM build:
+-DLLVM_ENABLE_RTTI=ON
+This is required to resolve "undefined reference to typeinfo" linker errors and to enable the use of dynamic casting mechanisms like mlir::dyn_cast.
+
+```bash
+-DLLVM_ENABLE_PROJECTS="mlir;clang" \
+-DLLVM_TARGETS_TO_BUILD="Native;AArch64;NVPTX;AMDGPU" \
+-DCMAKE_BUILD_TYPE=Release \
+-DLLVM_ENABLE_ASSERTIONS=ON \
+-DLLVM_ENABLE_RTTI=ON 
+```
 
 5. Install Vitis
 
@@ -103,13 +120,22 @@ sudo apt-get install ninja-build
 
 ## Compile
 
-### Configure and build
+### Find the llvm build or install path
+
+for example the llvm build is
+
+```
+/Users/user/src/app/thirdparty/llvm-project-24/build
+```
+
+### cmake with set llvm path into the said path
+
+default will use /usr/local/, if the LLVM path is different or need to use local llvm do following
 
 ```bash
 mkdir ./build
 cd ./build
-cmake -G Ninja ..                                   # finds or builds LLVM 24 (see above)
-# cmake -G Ninja .. -DLLVM_INSTALL_DIR=<llvm build> # use a specific LLVM 24+ build
-# cmake -G Ninja .. -DAIEHLC_AUTO_BUILD_LLVM=OFF    # only look, never build LLVM
-ninja
+cmake ../ -DLLVM_INSTALL_DIR=/Users/user/src/app/thirdparty/llvm-project-24/build
+make -j32
+ls
 ```

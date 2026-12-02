@@ -6,7 +6,7 @@ Pick the setup that matches what you want to do:
 |---|---|---|
 | [1. User setup with Vitis](#1-user-setup-with-vitis) | the full flow: compile, simulate, run on a board | AMD Vitis (free download, AMD account) |
 | [2. User setup without Vitis](#2-user-setup-without-vitis) | a reduced flow with open-source tools only | nothing preinstalled |
-| [3. Developer setup](#3-developer-setup) | build the aiehlc compiler itself | AMD Vitis, LLVM (built for you) |
+| [3. Developer setup](#3-developer-setup) | build the aiehlc compiler itself | AMD Vitis, LLVM 24 (built for you) |
 
 All three start the same way:
 
@@ -173,10 +173,11 @@ source script/setup.sh --dev      # also installs the git pre-commit hook
 mkdir -p build && cd build && cmake .. && make -j$(nproc) aiehlc && cd ..
 ```
 
-- **LLVM:** aiehlc builds against LLVM/Clang/MLIR. `cmake` looks for an existing build
-  (`LLVM_INSTALL_DIR`, `AIEHLC_LLVM_SRC_DIR`, `thirdparty/llvm-project/build`,
-  `../llvm-project/build`, `/usr/local`); if there is none it downloads and builds the pinned LLVM
-  into `thirdparty/llvm-project/build` (about an hour; `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an
+- **LLVM:** aiehlc builds against LLVM/Clang/MLIR 24 or newer. `cmake` looks for an existing
+  LLVM 24+ build (`LLVM_INSTALL_DIR`, `AIEHLC_LLVM_SRC_DIR`, `thirdparty/llvm-project-24/build`,
+  `AIEHLC_LLVM_BUILD`, `thirdparty/llvm-project/build`, `../llvm-project/build`, `/usr/local`;
+  older LLVMs are skipped); if there is none it downloads and builds the pinned LLVM 24 commit
+  into `thirdparty/llvm-project-24/build` (about an hour; `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an
   error instead). Details: [build.md](build.md).
 - **Your compiler wins:** once `build/aiehlc` exists, `aiehlc.sh` uses it instead of
   `release/prebuild/aiehlc`.
