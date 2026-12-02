@@ -1,8 +1,8 @@
 # AIEHLC
 
-AIEHLC (AIE High-Level Compiler) compiles **one C++ file** -- a host `main()`
-plus a `__global__` AIE kernel -- into an ELF that runs on an AMD Versal AI
-Engine array: VCK190 (AIE), VEK280 (AIE-ML), VEK385 (AIE2PS); bare metal or Linux.
+AIEHLC (AIE High-Level Compiler) compiles **one C++ file** -- a host `main()` plus a `__global__`
+AIE kernel -- into an ELF that runs on an AMD Versal AI Engine array: VCK190 (AIE), VEK280 (AIE-ML),
+VEK385 (AIE2PS); bare metal or Linux.
 
 **Get started** ([setup guide](doc/setup.md)):
 [1. with Vitis](doc/setup.md#1-user-setup-with-vitis) (full flow) ·
@@ -24,13 +24,11 @@ Engine array: VCK190 (AIE), VEK280 (AIE-ML), VEK385 (AIE2PS); bare metal or Linu
   errors with a source line, not hangs; after every build, `flowcheck`
   re-checks that the stream routes deliver each dataflow to the right cores.
 
-## Example: Conv2d on 16 tiles in parallel
+## Example: conv2d on 16 tiles
 
-A 7x7 stride-2 int8 convolution (224 x 224 x 3 -> 112 x 112 x 64, the ResNet
-stem) on a 4 x 4 mesh of AIE tiles. Mesh row `pid_h` takes 28 output rows, mesh
-column `pid_c` takes 16 of the 64 output channels; each tile computes 4 x 4
-blocks of 7 x 28 x 16 outputs from their 19 x 61 x 4 input footprints. This is
-the whole program -- there is no DMA, routing or buffer code to write:
+A 7x7 stride-2 int8 convolution (224 x 224 x 3 -> 112 x 112 x 64, the ResNet stem) on a 4 x 4 mesh:
+mesh row `pid_h` takes 28 output rows, mesh column `pid_c` 16 of the 64 output channels. This is the
+whole program:
 
 <!-- code: example/tileprogram/ccode/simpleconv2dkernel_port_less.cc nocomments notimer nocheck devicelast; replace , *ref = (int8_t *)__Runtime_Alloc(out_n) => ; after init_conv2d_test_data(: kernel call to parallel compute in 4x4 tiles -->
 ```cpp
@@ -86,43 +84,22 @@ int main() {
 ```
 <!-- /code -->
 
-From `simpleconv2d_new_load.h`: the input is stored padded and channel-aligned
-(`INPUT_H_PAD x INPUT_W_PAD x INPUT_C_ALIGN` = 230 x 230 x 4), `K x NUM_FILTERS`
-= 196 x 64 filter bytes, `M x N` = 12,544 pixels x 64 channels of output, and
-`HW_ROWS x HW_COLS` = 4 x 4. The launch passes `M, N, K` after the buffers:
-the conv lowering reads its GEMM dimensions from them (keep them). The full file
-([example/tileprogram/ccode/simpleconv2dkernel_port_less.cc](example/tileprogram/ccode/simpleconv2dkernel_port_less.cc))
-also times the launch and checks every output against a CPU convolution --
-on the board: `PASS: 0 mismatches out of 802816`. A line-by-line walkthrough
-is [tutorial 1b](tutorial/aieprogram/01_contraction/conv2d.md).
+The full file, [simpleconv2dkernel_port_less.cc](example/tileprogram/ccode/simpleconv2dkernel_port_less.cc),
+also checks every output against a CPU convolution (`PASS: 0 mismatches out of 802816` on the
+board); [tutorial 1b](tutorial/aieprogram/01_contraction/conv2d.md) walks through it line by line.
 
 ## Quick start
 
-First time? See the [setup guide](doc/setup.md) (with Vitis, without Vitis, or developer).
-Prerequisites: AMD Vitis (set `XILINX_VITIS`, `source $XILINX_VITIS/../settings64.sh`),
-and for a hardware run a VEK385 board reachable by `script/test/appvek385.py`
--- or use the AIE simulator. A pre-built `aiehlc` binary is used unless you
-[build your own](doc/build.md).
+After [setup](doc/setup.md):
 
 ```bash
-source script/setup.sh          # once: builds the aie-rt driver headers, sets PATH
-bash script/verify_env.sh       # checks Vitis, the cross compilers, LLVM, board settings
-
-# compile the conv2d above (host ELF with the kernel embedded) into ./aout
+source script/setup.sh
 source script/aiehlc.sh --aie-version 5 \
-    --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
-
-# run it on a VEK385: USERNAME = your login on the board's host, VEK385IP = that host,
-# VEK385PDI = the board image (tutorial/hw/ has them), at a path the board's host can read
-USERNAME=<user> VEK385IP=<board host> VEK385PDI=<path on that host>/vek385.pdi \
-    python3 script/test/appvek385.py -y ./aout/main.elf
-#   [BENCH] aie_wall_ms=93.845
-#   PASS: 0 mismatches out of 802816
+    --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc   # -> aout/main.elf
 ```
 
-Only the kernel analysis (what the compiler derives from your blocks), in about
-a second and without a board: `./build/aiehlc-convtile trace <file.cc>`.
-Other platforms (PetaLinux, AIE-ML, llvm-aie) and the simulator:
+`--aie-version`: `1` VCK190, `2` VEK280, `5` VEK385. Running it on the simulator or a board:
+[doc/setup.md](doc/setup.md#step-4-run-it); other platforms (PetaLinux, llvm-aie):
 [doc/reference/build_and_run.md](doc/reference/build_and_run.md).
 
 ## Learn
@@ -130,10 +107,12 @@ Other platforms (PetaLinux, AIE-ML, llvm-aie) and the simulator:
 | Start with | What it teaches |
 |---|---|
 | [tutorial/aieprogram](tutorial/aieprogram/README.md) | The programming model, by operator family: contraction (GEMM, conv2d), elementwise, reduction, data movement, indexing; then GEMM optimization step by step (scheduling options, vector instructions). Every example checks itself on the board. |
+| [tutorial/compilerinside](tutorial/compilerinside/README.md) | One GEMM from 0.01 % to 85 % of peak, one source change per step, with the compiler IR at each level |
 | [tutorial/aiednn](tutorial/aiednn/howto/templatekernel.md) | Writing a library-grade ML kernel for AIEDNN (a bf16 GEMM as a C++ template). |
 | [tutorial/model](tutorial/model) | Whole models on the AIE: [ResNet18](tutorial/model/resnet18.md), [yolov26](tutorial/model/yolov26.md), [tiny SD UNet](tutorial/model/tiny-sdm-unet.md). |
 | [doc/tutorial_aiegraph.md](doc/tutorial_aiegraph.md) | `aiegraph`: take a model from Python (ONNX / PyTorch) to int8 C, offload layers to AIE kernels, build the board ELF. |
 | [doc/tutorial_userkernel.md](doc/tutorial_userkernel.md) | Plugging your own AIE kernel into one layer of a model. |
+| [tutorial/hip2aie](tutorial/hip2aie/README.md), [tutorial/cuda2aie](tutorial/cuda2aie/README.md) | Bringing a HIP or CUDA GEMM to the AIE |
 | [tutorial/tutorial.md](tutorial/tutorial.md) | The low-level driver API underneath: one kernel loaded, routed and run by hand. |
 
 A model from Python, in short:
@@ -156,42 +135,37 @@ module.build(target="a78", output="resnet18_a78")                  # main.elf
 
 ![architecture: 6 MLIR dialects](doc/diagram/autorouting_ir_architecture.png)
 
-1. **Kernel analysis.** The kernel body is compiled for x86 and run once per
-   core; every `load_buffer` / `store_buffer` is recorded and each port's
-   blocks are fitted to `base * program_id + step * loop index`. That fit is a
-   DMA pattern: a block that depends only on the mesh row is broadcast along
-   the row, one that depends only on the mesh column down the column, an output
-   block of each core is gathered back.
-2. **MLIR lowering**, one concern per dialect: `routing` (what goes to which
-   tiles) -> `dmap` (logical streams) -> `dmaphop` (physical tiles, ports,
-   paths) -> `dfscheblueprint` / `dfschedule` (DMA buffer descriptors, locks,
-   launch order) and `routinghw` (stream-switch connections). Every stage
-   dumps its IR, and you can feed an edited routing IR back in.
-3. **Code generation**: EmitC writes `host.cc` (Arm), `kernel.cc` (each core)
-   and `routing.cc` (switch setup); the AIE compiler builds the kernel, which
-   is embedded in the host ELF.
+1. **Kernel analysis.** The kernel runs once per core on x86; every `load_buffer` / `store_buffer` is
+   recorded and fitted to `base * program_id + step * loop index`, which is a DMA pattern (broadcast
+   along a mesh row or column, gather of each core's output).
+2. **MLIR lowering**, one concern per dialect: `routing` -> `dmap` (logical streams) -> `dmaphop`
+   (physical tiles and paths) -> `dfscheblueprint` / `dfschedule` (buffer descriptors, locks, launch
+   order) and `routinghw` (stream-switch connections).
+3. **Code generation**: `host.cc` (Arm), `kernel.cc` (each core) and `routing.cc` (switch setup); the
+   AIE compiler builds the kernel, which is embedded in the host ELF.
 
-Step by step, with the IR of a real build at every stage:
-[tutorial 1a, section 5](tutorial/aieprogram/01_contraction/gemm.md#5-what-the-compiler-made-of-it).
-The C front end: [doc/diagram/architecture.png](doc/diagram/architecture.png);
+Every stage with real IR: [tutorial 1a, section 5](tutorial/aieprogram/01_contraction/gemm.md#5-what-the-compiler-made-of-it);
 the passes: [doc/tilinglinalg.md](doc/tilinglinalg.md).
 
-## Supported and limitations
+## Supported
 
 | | |
 |---|---|
 | Devices | Versal AI Core / AI Edge: AIE (`--aie-version 1`), AIE-ML (`2`), AIE2PS (`5`). Not Ryzen AI. |
-| Platforms | bare metal (APU, RPU) and PetaLinux; the AIE simulator |
-| Kernel compilers | Synopsys `xchesscc` (default), llvm-aie (experimental) |
-| I/O | GMIO (DDR <-> array) with the pre-built PDIs in [tutorial/hw](tutorial/hw). No PLIO: that needs your own hardware design. |
-| Operators, end to end | contraction (GEMM, conv2d) |
-| Operators, kernel analysis only | elementwise, reduction, data movement, indexing pass the analysis; their lowering is in progress ([status](tutorial/aieprogram/README.md)) |
-| Not expressible | data-dependent addressing (gather / scatter by runtime index); per-core input blocks on a 2-D mesh (use a row / column broadcast) |
+| Platforms | bare metal (APU, RPU), PetaLinux, the AIE simulator |
+| Kernel compilers | Synopsys `xchesscc` (default, with Vitis), llvm-aie (experimental) |
+| I/O | GMIO (DDR <-> array) with the pre-built PDIs in [tutorial/hw](tutorial/hw); no PLIO |
+| Operators end to end | contraction (GEMM, conv2d); elementwise, reduction, data movement and indexing pass the kernel analysis, lowering in progress ([status](tutorial/aieprogram/README.md)) |
+| Not expressible | data-dependent addressing (gather / scatter by runtime index) |
 
-It is not a VLIW compiler (per-core code generation is Synopsys / llvm-aie) and
-not a hardware design tool.
+## Results
 
-## Performance
+| | |
+|---|---|
+| int8 GEMM, 7680 x 512 x 2560, 4 x 4 mesh | **85.5 %** of the array's int8 peak on a VEK385, bit-exact ([gemm_plan.cc](example/tileprogram/ccode/gemm_plan/gemm_plan.cc)) |
+| HIP / CUDA GEMM -> AIE | 85.3 % (HIP MFMA) and 87.1 % (CUDA `__dp4a`) of peak with `hip2aie` / `cuda2aie` |
+| Qwen3.5-9B, int4 weights, one VEK385 | 14.7 tok/s decode with speculative decoding, bare metal ([src/APP/qwen](src/APP/qwen/README.md)) |
+| conv2d stem over the control-packet plane | 185 us per launch ([conv2dstem](doc/performance/conv2dstem_perf_review.md)) |
 
 A launch costs compute, data movement and control (configuring the array).
 At these sizes **control dominates**: a register write over AXI-MM costs
@@ -226,26 +200,20 @@ Step-by-step usage and runnable examples (single kernel, whole model, offline tu
 
 | Topic | |
 |---|---|
+| Setup and building aiehlc | [doc/setup.md](doc/setup.md), [doc/build.md](doc/build.md) |
 | Build and run: platforms, llvm-aie, simulator | [doc/reference/build_and_run.md](doc/reference/build_and_run.md) |
-| `aiehlc.sh` build options | [doc/reference/build_options.md](doc/reference/build_options.md) |
-| Runtime debug level (`#pragma aie_debug_level`) | [doc/reference/runtime_debug_level.md](doc/reference/runtime_debug_level.md) |
-| Core trace (`#pragma aie_trace`) | [doc/reference/core_trace.md](doc/reference/core_trace.md) |
-| Control-plane pragmas | [doc/reference/control_plane_pragmas.md](doc/reference/control_plane_pragmas.md), [doc/controlplane.md](doc/controlplane.md) |
-| Kernel config offload (`#pragma KERNELCONFIGOFFLOAD`) | [doc/reference/kernel_config_offload_pragma.md](doc/reference/kernel_config_offload_pragma.md) |
-| Debug tools: `aiediag`, the live schedule view / debug UI, `--prettydebug` | [doc/reference/debug_tools.md](doc/reference/debug_tools.md) |
-| Building aiehlc itself | [doc/build.md](doc/build.md) |
-| Design documents | [doc/](doc), [CLAUDE.md](CLAUDE.md) (architecture overview) |
+| `aiehlc.sh` options | [doc/reference/build_options.md](doc/reference/build_options.md) |
+| Pragmas: debug level, core trace, control plane, kernel config offload | [debug level](doc/reference/runtime_debug_level.md), [core trace](doc/reference/core_trace.md), [control plane](doc/reference/control_plane_pragmas.md), [config offload](doc/reference/kernel_config_offload_pragma.md) |
+| Debug tools (`aiediag`, the debug UI) | [doc/reference/debug_tools.md](doc/reference/debug_tools.md) |
+| Design documents | [doc/](doc) |
 
 ## Contributing
 
-Set up the clang-format pre-commit hook before you contribute:
-
-```bash
-source script/precommitsetup.sh
-```
+`source script/setup.sh --dev` installs the clang-format pre-commit hook; see the
+[developer setup](doc/setup.md#3-developer-setup).
 
 ## License
 
-This project is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+Apache License, Version 2.0; see [LICENSE](LICENSE).
 
 <p align="center">Copyright&copy; 2025-2026 Advanced Micro Devices, Inc.</p>
