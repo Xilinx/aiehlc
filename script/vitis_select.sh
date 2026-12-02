@@ -138,9 +138,10 @@ WARNING: the AIE kernel compiler (xchesscc) has no license:
 EOF
         printf '%s\n' "$log" | grep -i -m3 'licen' | sed 's/^/    /'
         cat <<'EOF'
-  Request an AI Engine tools license from the AMD Product Licensing site
-  (https://www.xilinx.com/getlicense), save the .lic file and point to it:
-      export XILINXD_LICENSE_FILE=<path to the .lic file>
+  Request an AI Engine tools license (node-locked to this machine's MAC address) from the AMD
+  Product Licensing site, https://www.xilinx.com/getlicense, copy the Xilinx.lic file to
+  ~/.Xilinx/ or point to it:  export XILINXD_LICENSE_FILE=<path to the .lic file>
+  Step by step: doc/setup.md, "Step 2: the AIE compiler license"
   then rerun: source script/setup.sh
   Until then aiehlc.sh builds kernels with the open-source llvm-aie compiler.
 EOF
