@@ -540,6 +540,11 @@ if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
     echo "Error: no Vitis environment (XILINX_VITIS unset). Run: source script/setup.sh (see doc/setup.md)"
     return 1
 fi
+if [ -n "${XILINX_VITIS:-}" ] && [ "$use_llvm_aie" != "true" ] && [ "${AIEHLC_USE_LLVM_AIE:-0}" != "1" ] &&
+   [ "$(cat "${AIEHLC_DIR%/}/.aiehlc_aie_license_ok" 2>/dev/null)" != "${XILINX_VITIS}" ]; then
+    echo "aiehlc.sh: WARNING: setup.sh has not confirmed an AIE compiler (xchesscc) license for this Vitis;"
+    echo "  the kernel compile fails with 'license not found' without one (doc/setup.md, Step 2)."
+fi
 # No Vitis (script/novitis_setup.sh) or no AIE compiler license: the kernel is compiled with llvm-aie
 if [ "${AIEHLC_USE_LLVM_AIE:-0}" = "1" ] && [ "$use_llvm_aie" != "true" ]; then
     if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
