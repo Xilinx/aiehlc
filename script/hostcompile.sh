@@ -568,7 +568,7 @@ fi
 # Restore AIEHLC_DIR after setup.sh (setup.sh overwrites it relative to script/)
 AIEHLC_DIR="${AIEHLC_ROOT}"
 
-if [ -z "${XILINX_VITIS}" ]; then
+if [ -z "${XILINX_VITIS}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
     echo "Warning: XILINX_VITIS not set. Link may fail (undefined XAie_*)."
     echo "Source script/setup.sh from repo root or set XILINX_VITIS."
 fi
