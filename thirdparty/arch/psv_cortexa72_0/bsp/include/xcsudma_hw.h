@@ -1,18 +1,24 @@
 /******************************************************************************
 * Copyright (C) 2014 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (C) 2022 - 2023 Advanced Micro Devices, Inc.  All rights reserved.
+* Copyright (C) 2022 - 2026 Advanced Micro Devices, Inc.  All rights reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
+
+#ifndef XCSUDMA_HW_H_
+/** @brief Include guard for the CSU DMA hardware header. */
+#define XCSUDMA_HW_H_
 
 /*****************************************************************************/
 /**
 *
 * @file xcsudma_hw.h
-* @addtogroup Overview
+* @addtogroup csuma_api CSUDMA APIs
 * @{
 *
+* @brief Defines hardware register offsets and constants for CSU DMA.
+*
 * The xcsudma_hw.h header file contains identifiers and register-level driver
-* functions (or macros) that can be used to access the Xilinx CSU_DMA core.
+* functions (or macros) that can be used to access the CSU_DMA core.
 *
 * <pre>
 * MODIFICATION HISTORY:
@@ -26,13 +32,12 @@
 * 1.11	sk     03/03/22 Update Overview section based on review comments.
 * 1.11	sk     03/03/22 Add cond INTERNAL to avoid internal macros.
 * 1.12	sk     03/03/22 Added support for VERSAL NET.
+* 1.16  ng     08/20/24 Added spartanup device support
+* 2.0   sd     11/10/25 Added support for VERSAL_2VP_P devices.
 * </pre>
 *
 ******************************************************************************/
 
-#ifndef XCSUDMA_HW_H_
-#define XCSUDMA_HW_H_	/**< Prevent circular inclusions
-			  *  by using protection macros	*/
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,7 +74,7 @@ extern "C" {
 #define XCSUDMA_SAFETY_CHK_OFFSET 0xFF8U /**< Safety Check Field Offset */
 #define XCSUDMA_FUTURE_ECO_OFFSET 0xFFCU /**< Future potential ECO Offset */
 /** @endcond */
-/*@}*/
+/** @} */
 
 /** @cond INTERNAL */
 /** @name CSU Base address, CRP Base Address and CSU_DMA reset offset
@@ -82,20 +87,31 @@ extern "C" {
 #ifndef XPS_CRP_BASEADDRESS
 #define XPS_CRP_BASEADDRESS	0xF1260000U	/**< CRP Base Address */
 #endif
-/*@}*/
+/** @} */
+
+#if defined(SPARTANUP)
+/** @name PMCL DMA, base address, reset offset and reset set mask
+ * @{
+ */
+#define PMC_GLOBAL_BASEADDR	(0x040A0000U)
+#define PMC_GLOBAL_RST_DMA	(PMC_GLOBAL_BASEADDR + 0x00000054U)
+#define PMC_GLOBAL_RST_DMA_RESET_SET_MASK	(0x00000001U)
+#define PMC_GLOBAL_RST_DMA_RESET_UNSET_MASK	(0x00000000U)
+/** @} */
+#endif
 
 /** @name CRP PMC_DMA reset offset
  * @{
  */
 #define XCRP_PMCDMA_RESET_OFFSET 0x00000328U	/**< PMC_DMA Reset offset */
 
-/*@}*/
+/** @} */
 /** @name CSU_DMA Reset register bit masks
  * @{
  */
 #define XCSUDMA_RESET_SET_MASK		0x00000001U	/**< Reset set mask */
 #define XCSUDMA_RESET_UNSET_MASK	0x00000000U	/**< Reset unset mask*/
-/*@}*/
+/** @} */
 
 /** @name Offset difference for Source and destination
  * @{
@@ -103,33 +119,33 @@ extern "C" {
 #define XCSUDMA_OFFSET_DIFF	0x00000800U	/**< Offset difference for
 						  *  source and
 						  *  destination channels */
-/*@}*/
+/** @} */
 
 /** @name Address register bit masks
  * @{
  */
-#if defined (VERSAL_NET)
+#if (defined(VERSAL_NET) || defined(VERSAL_2VP_P))
 #define XCSUDMA_ADDR_MASK	0xFFFFFFFFU	/**< Address mask */
 #else
 #define XCSUDMA_ADDR_MASK	0xFFFFFFFCU	/**< Address mask */
 #endif
 #define XCSUDMA_ADDR_LSB_MASK	0x00000003U	/**< Address alignment check
 						  *  mask */
-/*@}*/
+/** @} */
 /** @endcond */
 
 /** @name Size register bit masks and shifts
  * @{
  */
 #define XCSUDMA_SIZE_MASK	0x1FFFFFFCU	/**< Mask for size */
-#if defined (VERSAL_NET)
+#if (defined(VERSAL_NET) || defined(VERSAL_2VP_P))
 #define XCSUDMA_LAST_WORD_MASK	0x20000000U	/**< Last word check bit mask*/
 #define XCSUDMA_SIZE_SHIFT	0U		/**< Shift for size */
 #else
 #define XCSUDMA_LAST_WORD_MASK	0x00000001U	/**< Last word check bit mask*/
 #define XCSUDMA_SIZE_SHIFT	2U		/**< Shift for size */
 #endif
-/*@}*/
+/** @} */
 
 /** @cond INTERNAL */
 /** @name Status register bit masks and shifts
@@ -149,7 +165,7 @@ extern "C" {
 							  *  outstanding
 							  *  read/write
 							  *  commands */
-/*@}*/
+/** @} */
 
 /** @name Control register bit masks and shifts
  * @{
@@ -159,7 +175,7 @@ extern "C" {
 #define XCSUDMA_CTRL_APB_ERR_MASK	0x01000000U	/**< APB register
 							  *  access error
 							  *  mask */
-#define XCSUDMA_CTRL_ENDIAN_MASK	0x00800000U	/**< Endianess mask */
+#define XCSUDMA_CTRL_ENDIAN_MASK	0x00800000U	/**< Endianness mask */
 #define XCSUDMA_CTRL_BURST_MASK		0x00400000U	/**< AXI burst type
 							  *  mask */
 #define XCSUDMA_CTRL_TIMEOUT_MASK	0x003FFC00U	/**< Time out value
@@ -173,14 +189,14 @@ extern "C" {
 #define XCSUDMA_CTRL_SSS_FIFOTHRESH_SHIFT 25U		/**< SSS FIFO threshold
 							  *  shift */
 #define XCSUDMA_CTRL_APB_ERR_SHIFT	24U		/**< APB error shift */
-#define XCSUDMA_CTRL_ENDIAN_SHIFT	23U		/**< Endianess shift */
+#define XCSUDMA_CTRL_ENDIAN_SHIFT	23U		/**< Endianness shift */
 #define XCSUDMA_CTRL_BURST_SHIFT	22U		/**< AXI burst type
 							  *  shift */
 #define XCSUDMA_CTRL_TIMEOUT_SHIFT	10U		/**< Time out value
 							  *  shift */
 #define XCSUDMA_CTRL_FIFO_THRESH_SHIFT	2U		/**< FIFO thresh
 							  *  shift */
-/*@}*/
+/** @} */
 
 /** @name CheckSum register bit masks
  * @{
@@ -188,7 +204,7 @@ extern "C" {
 #define XCSUDMA_CRC_RESET_MASK		0x00000000U	/**< Mask to reset
 							  *  value of
 							  *  check sum */
-/*@}*/
+/** @} */
 /** @endcond */
 
 /** @name Interrupt Enable/Disable/Mask/Status registers bit masks
@@ -235,7 +251,7 @@ extern "C" {
 					(XCSUDMA_IXR_DONE_MASK)) */
 					/**< All interrupt mask
 					  *  for destination */
-/*@}*/
+/** @} */
 
 /** @cond INTERNAL */
 /** @name Control register 2 bit masks and shifts
@@ -256,10 +272,10 @@ extern "C" {
 							  *  AXI R/W CACHE */
 #define XCSUDMA_CTRL2_ROUTE_SHIFT	23U		/**< Shift for route */
 #define XCSUDMA_CTRL2_TIMEOUT_EN_SHIFT	22U		/**< Shift for Timeout
-							  *  enable feild */
+							  *  enable field */
 #define XCSUDMA_CTRL2_TIMEOUT_PRE_SHIFT	4U		/**< Shift for Timeout
-							  *  pre feild */
-/*@}*/
+							  *  pre field */
+/** @} */
 
 /** @name MSB Address register bit masks and shifts
  * @{
@@ -268,7 +284,7 @@ extern "C" {
 						  *  mask */
 #define XCSUDMA_MSB_ADDR_SHIFT	32U		/**< Shift for MSB bits of
 						  *  address */
-/*@}*/
+/** @} */
 /** @endcond */
 
 /** @name Software done timeout value
@@ -276,7 +292,7 @@ extern "C" {
  */
 #define XCSUDMA_DONE_TIMEOUT_VAL 300000000U	/**< SW timeout loop value
 						  *  for transfer completion */
-/*@}*/
+/** @} */
 
 /***************** Macros (Inline Functions) Definitions *********************/
 
@@ -286,10 +302,10 @@ extern "C" {
 /*****************************************************************************/
 /**
 *
-* This macro reads the given register.
+* @brief Reads a CSU DMA register.
 *
-* @param	BaseAddress is the Xilinx base address of the CSU_DMA core.
-* @param	RegOffset is the register offset of the register.
+* @param[in] BaseAddress Base address of the CSU_DMA core.
+* @param[in] RegOffset Register offset of the register.
 *
 * @return	The 32-bit value of the register.
 *
@@ -303,13 +319,11 @@ extern "C" {
 /*****************************************************************************/
 /**
 *
-* This macro writes the value into the given register.
+* @brief Writes a CSU DMA register.
 *
-* @param	BaseAddress is the Xilinx base address of the CSU_DMA core.
-* @param	RegOffset is the register offset of the register.
-* @param	Data is the 32-bit value to write to the register.
-*
-* @return	None.
+* @param[in] BaseAddress Base address of the CSU_DMA core.
+* @param[in] RegOffset Register offset of the register.
+* @param[in] Data 32-bit value to write to the register.
 *
 * @note		C-style signature:
 *		void XCsuDma_WriteReg(u32 BaseAddress, u32 RegOffset, u32 Data)
@@ -325,5 +339,5 @@ extern "C" {
 #endif
 
 
-#endif /* End of protection macro */
 /** @} */
+#endif /* End of protection macro */
