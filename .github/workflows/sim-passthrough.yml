@@ -16,6 +16,11 @@ jobs:
     name: Tilinglinalg flow (passthrough_sim.cc)
     runs-on: [self-hosted, linux]
     timeout-minutes: 180
+    # LLVM 24 on the runner, outside the workspace (actions/checkout cleans it): a build dir, or the
+    # llvm-project checkout CMake auto-builds into once and reuses
+    env:
+      AIEHLC_LLVM_BUILD: ${{ vars.AIEHLC_LLVM_BUILD }}
+      AIEHLC_LLVM_SRC_DIR: ${{ vars.AIEHLC_LLVM_SRC_DIR }}
     steps:
       - uses: actions/checkout@v7
 
