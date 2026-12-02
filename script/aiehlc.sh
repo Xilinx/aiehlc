@@ -543,7 +543,15 @@ if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
 fi
 # No Vitis (script/novitis_setup.sh) or no AIE compiler license: the kernel is compiled with llvm-aie
 if [ "${AIEHLC_USE_LLVM_AIE:-0}" = "1" ] && [ "$use_llvm_aie" != "true" ]; then
-    echo "aiehlc.sh: no Vitis or no xchesscc license -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
+    if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
+        echo "aiehlc.sh: no Vitis -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
+    else
+        echo "=================================================================================="
+        echo "aiehlc.sh: NOTE: the AIE compiler (xchesscc) has no license, so the kernel is compiled"
+        echo "  with the open-source llvm-aie instead (experimental). To use xchesscc, set up the"
+        echo "  license (doc/setup.md, Step 2) and rerun: source script/setup.sh"
+        echo "=================================================================================="
+    fi
     use_llvm_aie="true"
 fi
 
