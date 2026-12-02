@@ -114,20 +114,26 @@ aiehlc_vitis_choose() {
 
 # aiehlc_license_steps: how to get and install the AI Engine tools license (doc/setup.md, Step 2).
 aiehlc_license_steps() {
-    local macs
-    local n
+    local n b mac pick="" lm ids=""
+    # physical NICs; the license is usually requested for one that is up
     for n in /sys/class/net/*; do
-        case "$(basename "$n")" in lo|docker*|veth*|br-*|virbr*) continue ;; esac
-        [ -r "$n/address" ] && macs+="$(basename "$n")=$(cat "$n/address") "
+        [ -e "$n/device" ] || continue
+        b=$(basename "$n"); mac=$(tr -d ':' < "$n/address")
+        ids+="    $b  $mac  ($(cat "$n/operstate"))"$'\n'
+        [ -z "$pick" ] && [ "$(cat "$n/operstate")" = up ] && pick="$mac"
     done
-    cat <<EOF
-
-How to get the AI Engine tools license (node-locked to this machine):
-  1. Host ID: the MAC address of this machine's Ethernet card. Here: ${macs:-<run: ip link show>}
-     (pick the physical Ethernet interface, e.g. eth0 / eno1 / enp*)
+    lm=$(readlink -f "${XILINX_VITIS:-/nonexistent}/../Vivado/bin/unwrapped/lnx64.o/lmutil" 2>/dev/null)
+    [ -x "$lm" ] || lm=""
+    echo
+    echo "How to get the AI Engine tools license (node-locked to this machine):"
+    echo "  1. Host ID = the MAC address (12 hex digits, no colons) of one of this machine's Ethernet cards:"
+    printf '%s' "${ids:-    (none found: run  cat /sys/class/net/*/address)$'\n'}"
+    [ -n "$pick" ] && echo "     Use ${pick} (the card that is up) unless you know another one stays with the machine."
+    [ -n "$lm" ] && echo "     Same list from the license tools: ${lm} lmhostid"
+    cat <<'EOF'
   2. Sign in at https://www.xilinx.com/getlicense with your AMD account, "Create New Licenses",
-     select the AI Engine tools license for Vitis, node-locked, with the host ID from step 1.
-     AMD sends a Xilinx.lic file.
+     select the AI Engine tools license for Vitis, node-locked, host ID type "Ethernet MAC",
+     with the host ID from step 1. AMD sends a Xilinx.lic file.
   3. Give it to setup (answer 1 below, or later):
         AIEHLC_LICENSE=/path/to/Xilinx.lic source script/setup.sh
      A license server works too:  AIEHLC_LICENSE=<port>@<server> source script/setup.sh

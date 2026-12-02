@@ -77,13 +77,14 @@ machine's host IDs filled in and asks:
 
 The license you give is kept for later shells (`.aiehlc_license`). To get one:
 
-1. **Find your host ID.** A node-locked license is tied to the network card (MAC address) of the
-   machine that compiles:
+1. **Find your host ID.** A node-locked license is tied to the MAC address of one of the machine's
+   Ethernet cards, written as 12 hex digits without colons. Setup lists them (and marks the card
+   that is up); by hand:
    ```bash
-   ip link show | awk '/link\/ether/ {print $2}'      # e.g. 3c:ec:ef:12:34:56
+   <Vitis install>/Vivado/bin/unwrapped/lnx64.o/lmutil lmhostid    # the license tools' own list
+   cat /sys/class/net/<interface>/address                           # one card, with colons
    ```
-   Use the address of the machine's permanent Ethernet interface (not a docker/virtual one).
-   The Vivado License Manager in your Vitis install (`vlm`) shows the same host IDs.
+   Pick a physical card that stays with the machine (not a docker / virtual or USB one).
 2. **Request the license.** Sign in to the AMD Product Licensing site,
    https://www.xilinx.com/getlicense, with your AMD account. Under *Create New Licenses*, select the
    AI Engine tools license for Vitis (it covers the AIE compiler and simulator features named in
