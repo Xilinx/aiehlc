@@ -651,6 +651,11 @@ shape (v7); a runtime load guard serialized the prefetch (38 % -> 60 %, skill **
 body with the facts as `GP_*` knobs (one program for HIP and C). On the board: HIP v6 -> plan 85.7 % (4 x 4),
 89.7 % (2 x 4); bf16 MFMA -> plan 35.5 %; bf32 28.6 % with the MI210's out_crc; fp16 C -> scalar on 2 x 2
 GOLDEN PASS. 1 x 1 is refused (no mesh axis to fit). Tutorial chapter 3.
+**Provenance:** every construct of the generated code carries `// ... <- gemm_hip.cpp 197 A loads; 230,240
+__syncthreads` -- the source lines measured from the trace's call sites (`provenance.py`; the runtime notes
+the return address of each access hook / barrier / matrix op, `llvm-symbolizer` with inline frames), cited
+per decision in the report; tutorial chapters 4-5 (cuda2aie 3-4) put the whole source next to the whole
+generated code, listings written by `tutorial/hip2aie/make_listings.py` (skill **h2aprovenance**).
 Design **[doc/design/hip2aie.md](doc/design/hip2aie.md)**; tutorial **[tutorial/hip2aie/](tutorial/hip2aie/README.md)**;
 skill **hip2aie**.
 
@@ -1212,6 +1217,7 @@ Read the matching skill when the task fits:
 | Translate a HIP / C GEMM to an aiehlc kernel-only program (`python -m frontend.hip2aie translate`); `not a GEMM`, `no launch of`, `--level scalar needs a per-output scalar body`, `hipemu: deadlock`, a trace with no accesses | hip2aie |
 | HIP prefetch / double-buffered version slower than single-buffered on the MI210; `s_waitcnt vmcnt(0)` before every `global_load`, a runtime guard around cooperative tile loads | hipguardserialize |
 | Translate a CUDA GEMM to an aiehlc kernel-only program (`python -m frontend.cuda2aie translate`); run CUDA on XSJSSWSIP50 (P2000, private nvcc); `expected member name` at `warpSize`, `<<<` in the trace harness, a warp shuffle that deadlocks / reads a stale lane, `_Float16 is not supported`; what CUDA constructs are supported | cuda2aie |
+| hip2aie / cuda2aie `<- file line role` comments in generated code, the report's "Source lines by role", tutorial listings (`make_listings.py`, `--check` fails); lines read 0 or point into a header, a vector load with the wrong width, a shared-memory epilogue reported as staging | h2aprovenance |
 | gemm_plan in bf16 / fp16 / bf32 / fp32 (`GP_DTYPE`), float16 / float ports; `block dim 1 covers [2560, 2688) outside the tensor extent` after an `#if` chain in a shape macro; `A and B blocks must have the same row count`; `the K accumulator (16384 B) does not fit`; fp32 correct but ~0.3 % | gemmplandtypes |
 | gemm_plan / hip2aie on a mesh other than 4 x 4 (`GP_HW_ROWS/COLS`, `--mesh`): layout 1 vs 2, `cannot hold its copy (2 slots of 8192 B)` on 3 x 3, `Invalid Repeat Count: 360` + output `wait_io TIMEOUT` on 4 x 6, `facc` does not fit on a small mesh, 1 x 1 hangs | gemmplanmesh |
 | AEG IPC sim C++ headers | aeg-sim-cxx-headers |

@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import emit_aie, mapping, recognize, report, scalarbody, trace
+from . import emit_aie, mapping, provenance, recognize, report, scalarbody, trace
 
 REPO = Path(__file__).resolve().parents[3]
 PREFIX = {"hip2aie": "h2a", "cuda2aie": "c2a"}  # default output name prefix per front end
@@ -82,7 +82,10 @@ def translate(args, lang: str = "hip", tool: str = "hip2aie") -> tuple[Path, map
     mesh = tuple(int(x) for x in args.mesh.lower().replace("x", " ").split())
     if len(mesh) != 2:
         raise SystemExit(f"{tool}: --mesh R x C, e.g. 4x4 or 2x2; got `{args.mesh}`")
-    plan = mapping.plan(sem, org, real, kind, args.level, features, body, mesh=mesh)
+    fn = tgt.function.name if tgt.function else ""
+    smap = provenance.SourceMap(tr.sites, src, sem.a, sem.b, sem.c, fn, tgt.launch.line if tgt.launch else 0,
+                                    kind)
+    plan = mapping.plan(sem, org, real, kind, args.level, features, body, mesh=mesh, smap=smap)
     name = args.name or f"{PREFIX[tool]}_{args.level}"
     origin = f"{src.name}:{tgt.launch.line if tgt.launch else tgt.function.line} ({what})"
     path = emit_aie.emit(plan, out, name, origin, (sem.m, sem.n, sem.k), tool=tool)

@@ -30,10 +30,13 @@ static constexpr int warpSize = 32; // a built-in variable in CUDA (not a macro:
 // ---- the warp ------------------------------------------------------------------------------------------
 void hipemu_set_warp(int lanes);
 uint32_t hipemu_warp_exchange(uint32_t v, int src);
+// device primitives are always inlined so the trace's call sites (hipemu_rt.cpp "site" events) land on the
+// user's line, not on this header's
+#define CUDAEMU_INL static inline __attribute__((always_inline))
 int hipemu_lane();
 static int cudaemu_warp_init_ = (hipemu_set_warp(32), 0);
 
-template <class T> static inline T cudaemu_shfl_(T v, int src) {
+template <class T> CUDAEMU_INL T cudaemu_shfl_(T v, int src) {
     static_assert(sizeof(T) == 4, "cuda2aie: 32-bit shuffles only");
     uint32_t u;
     memcpy(&u, &v, 4);
@@ -42,26 +45,26 @@ template <class T> static inline T cudaemu_shfl_(T v, int src) {
     return v;
 }
 // lane arithmetic within a segment of `width` lanes (CUDA's rules: out-of-segment sources keep the own value)
-template <class T> static inline T __shfl_sync(unsigned, T v, int src, int width = warpSize) {
+template <class T> CUDAEMU_INL T __shfl_sync(unsigned, T v, int src, int width = warpSize) {
     const int l = hipemu_lane(), base = l / width * width;
     return cudaemu_shfl_(v, base + ((src % width) + width) % width);
 }
-template <class T> static inline T __shfl_up_sync(unsigned, T v, unsigned d, int width = warpSize) {
+template <class T> CUDAEMU_INL T __shfl_up_sync(unsigned, T v, unsigned d, int width = warpSize) {
     const int l = hipemu_lane(), base = l / width * width;
     return cudaemu_shfl_(v, l - (int)d >= base ? l - (int)d : l);
 }
-template <class T> static inline T __shfl_down_sync(unsigned, T v, unsigned d, int width = warpSize) {
+template <class T> CUDAEMU_INL T __shfl_down_sync(unsigned, T v, unsigned d, int width = warpSize) {
     const int l = hipemu_lane(), base = l / width * width;
     return cudaemu_shfl_(v, l + (int)d < base + width ? l + (int)d : l);
 }
-template <class T> static inline T __shfl_xor_sync(unsigned, T v, int m, int width = warpSize) {
+template <class T> CUDAEMU_INL T __shfl_xor_sync(unsigned, T v, int m, int width = warpSize) {
     const int l = hipemu_lane(), base = l / width * width, s = l ^ m;
     return cudaemu_shfl_(v, s >= base && s < base + width ? s : l);
 }
-static inline unsigned __ballot_sync(unsigned, int p) { return hipemu_warp_exchange(p != 0, -2); }
-static inline int __any_sync(unsigned m, int p) { return __ballot_sync(m, p) != 0; }
-static inline int __all_sync(unsigned m, int p) { return __ballot_sync(m, !p) == 0; }
-static inline void __syncwarp(unsigned = 0xffffffffu) { (void)hipemu_warp_exchange(0, -1); }
+CUDAEMU_INL unsigned __ballot_sync(unsigned, int p) { return hipemu_warp_exchange(p != 0, -2); }
+CUDAEMU_INL int __any_sync(unsigned m, int p) { return __ballot_sync(m, p) != 0; }
+CUDAEMU_INL int __all_sync(unsigned m, int p) { return __ballot_sync(m, !p) == 0; }
+CUDAEMU_INL void __syncwarp(unsigned = 0xffffffffu) { (void)hipemu_warp_exchange(0, -1); }
 static inline unsigned __activemask() { return 0xffffffffu; }
 
 // ---- vector types --------------------------------------------------------------------------------------
@@ -88,15 +91,15 @@ CUDAEMU_VEC4(float, float, 16)
 
 // ---- device intrinsics -----------------------------------------------------------------------------------
 int hipemu_dp4a(int a, int b, int c);
-static inline int __dp4a(int a, int b, int c) { return hipemu_dp4a(a, b, c); }
-static inline int __dp4a(char4 a, char4 b, int c) {
+CUDAEMU_INL int __dp4a(int a, int b, int c) { return hipemu_dp4a(a, b, c); }
+CUDAEMU_INL int __dp4a(char4 a, char4 b, int c) {
     int x, y;
     memcpy(&x, &a, 4);
     memcpy(&y, &b, 4);
     return hipemu_dp4a(x, y, c);
 }
-template <class T> static inline T __ldg(const T *p) { return *p; }
-template <class T> static inline T atomicAdd(T *p, T v) { // fibers never preempt: a plain add is atomic
+template <class T> CUDAEMU_INL T __ldg(const T *p) { return *p; }
+template <class T> CUDAEMU_INL T atomicAdd(T *p, T v) { // fibers never preempt: a plain add is atomic
     T o = *p;
     *p = o + v;
     return o;

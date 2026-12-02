@@ -10,6 +10,8 @@ an AIE construct.
 |---|---|
 | [1. CUDA -> AIE, line by line](01_cuda_to_aie.md) | the two execution models; the pipeline (rewrite `<<<>>>`, run on x86 with 32-lane warps, prove, read, map, emit); the naive kernel against its generated AIE kernel line by line; the 84 %-of-peak `__dp4a` kernel part by part against the plan it becomes; floats and wmma |
 | [2. Milestones](02_milestones.md) | every measured step: the CUDA ladder on a Quadro P2000 (0.40 % -> 88.5 %) and each version on the AIE (0.019 % scalar -> 87.06 % plan), floats on both |
+| [3. One kernel, source and target](03_source_to_target.md) | the CUDA kernel with every optimization (`gemm_dp<128, 2>`: `__shared__` + padding, `int4` loads, double buffer + prefetch lambdas, `__syncthreads`, `__dp4a` + 8 x 8 register blocking) and the wmma kernel in full, next to the full AIE code cuda2aie writes (`vector`, `plan` -- 87.1 % on palmyra-14 --, `scalar`); every generated construct cites the CUDA lines it stands for |
+| [4. Primitive by primitive](04_primitives.md) | each CUDA primitive -- `<<<>>>`, `blockIdx` / `threadIdx`, global loads and vector types, `__shared__`, `__syncthreads`, double buffering, padding, k4-major re-layout, `__dp4a`, register blocking, wmma, warp collectives, epilogue and conversions, L2 reuse, `__launch_bounds__`, atomics, host API -- its source form, what the trace records, the rule, and the AIE code |
 | [Op / construct support list](op_support.md) | which operations, element types, CUDA constructs (warps, shuffles, `__dp4a`, wmma, vector types, host API) and CUDA optimizations are converted, emulated or refused |
 
 ## Results (2026-11-30, every run `GOLDEN PASS`; GPU and AIE `out_crc` equal)
