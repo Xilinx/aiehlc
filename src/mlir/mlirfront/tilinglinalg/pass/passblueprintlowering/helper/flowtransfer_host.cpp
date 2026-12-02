@@ -1008,6 +1008,56 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
         coreStartIoEvents.push_back(coreStartIo.getEvent());
     }
 
+<<<<<<< HEAD
+=======
+    // One round's shim BD + start at `offset`; returns the start event.
+    auto emitRoundBd = [&](Value offset) -> Value {
+        auto loopPktConst =
+            rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
+        auto loopOooConst =
+            rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(-1));
+        auto loopBd =
+            rewriter.create<dfschedule::ConfigDmaBdOp>(loc, dfschedule::BdHandleType::get(rewriter.getContext()),
+                                                       c.ddrBuffer,                            // buffer
+                                                       c.shimTileOp.getTile(),                 // tile
+                                                       c.shimBdIdConst.getResult(),            // bd_id
+                                                       offset,                                 // offset (dynamic)
+                                                       loopPktConst.getResult(),               // packet_id
+                                                       loopOooConst.getResult(),               // out_of_order_bd_id
+                                                       rewriter.getI32IntegerAttr(p.loopLen),  // len
+                                                       rewriter.getBoolAttr(false),            // enable_packet
+                                                       rewriter.getI32IntegerAttr(4294967295), // next_bd = none
+                                                       rewriter.getI32IntegerAttr(0),          // acquire_lock_id
+                                                       rewriter.getI32IntegerAttr(0),          // acquire_lock_val
+                                                       rewriter.getI32IntegerAttr(0),          // release_lock_id
+                                                       rewriter.getI32IntegerAttr(0),          // release_lock_val
+                                                       rewriter.getI32IntegerAttr(dataId),     // data_id
+                                                       Value(),                                // linked_bd = none
+                                                       c.shimDimStrides, c.shimDimWraps,
+                                                       rewriter.getI32IntegerAttr(p.loopIterStep),  // iter_step_size
+                                                       rewriter.getI32IntegerAttr(p.loopIterWrap)); // iter_wrap
+        auto loopCreateIo = rewriter.create<dfschedule::ConfigCreateIoOp>(
+            loc, dfschedule::IoHandleType::get(rewriter.getContext()), loopBd.getBdHandle(), c.shimTileOp.getTile(),
+            rewriter.getI32IntegerAttr(c.shimChannel), rewriter.getStringAttr(c.dmaDirection),
+            rewriter.getStringAttr(c.ioOperation), rewriter.getBoolAttr(false));
+        auto loopGetBdId = rewriter.create<dfschedule::GetBdIdOp>(loc, rewriter.getI32Type(), c.shimTileOp.getTile());
+        auto loopStartIo = rewriter.create<dfschedule::StartIoOp>(
+            loc, dfschedule::EventType::get(rewriter.getContext()), loopCreateIo.getIoHandle(), loopGetBdId.getBdId(),
+            rewriter.getI32IntegerAttr(c.flowIndex), rewriter.getI32IntegerAttr(p.loopRepeat));
+        return loopStartIo.getEvent();
+    };
+
+    SmallVector<Value> finalEvents;
+    finalEvents.push_back(launchKernelGroupOp.getEvent());
+    if (p.oneBd) {
+        // 4'. ONE BD walks every round (computeMultipleInputShimBd): armed once, no loop.
+        auto zero = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), 0);
+        finalEvents.push_back(emitRoundBd(zero));
+        rewriter.create<dfschedule::ScheduleWaitOp>(loc, finalEvents);
+        return success();
+    }
+
+>>>>>>> b986eab2 (C++ for LLVM 24 MLIR/Clang APIs)
     // 4. Single scf.for from 0 to outerRounds (ALL iterations uniform)
     {
         auto lb = rewriter.create<arith::ConstantIndexOp>(loc, 0);

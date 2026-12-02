@@ -106,7 +106,7 @@ void DataPatternAnalysis(scf::ForallOp& forall, OpBuilder& builder,
         }
     }
     {
-        sv->print(llvm::errs());
+        sv->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
     if (missingpos.size()) {
@@ -136,7 +136,7 @@ void DataPatternAnalysis(scf::ForallOp& forall, OpBuilder& builder,
         }
     }
     {
-        parentsvop->print(llvm::errs());
+        parentsvop->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
     if (missingposouter.size()) {

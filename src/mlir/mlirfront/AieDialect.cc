@@ -439,17 +439,17 @@ void TestParserOperation(std::string file_path){
 		return;
 	}
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
     auto moduleOp = mlir::dyn_cast<mlir::ModuleOp>(module.get());
     if (!moduleOp) {
-		llvm::errs() << "Error when casting to ModuleOp\n";
+        llvm::errs() << "Error when casting to ModuleOp\n";
 		std::cout << "TestParserOperation fails " << file_path << ":[Error]\n";
 		return;
-	}
+    }
 
-	if (failed(moduleOp.verify())) {
+    if (failed(moduleOp.verify())) {
 		llvm::errs() << "Error when verifying the module\n";
 		std::cout << "TestParserOperation fails " << file_path << ":[Error]\n";
 		return;
@@ -495,7 +495,7 @@ void CreateLoadKernel(int x, int y, std::string name="")
 
 	builder.create<LoadKernel>(builder.getUnknownLoc(), nameAttr, _col, _row, arguments);
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
 }
@@ -546,7 +546,7 @@ void CreateWindowOperation(int arg_dir, int arg_size, long arg_pingaddr, long ar
 	builder.create<CreateWindowOp>(builder.getUnknownLoc(), typeinfo, attr_direction, attr_size, 
 		attr_pingaddr, attr_pongaddr, attr_pinglockid, attr_ponglockid, nameAttr);
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
 }
@@ -654,7 +654,7 @@ void CreateTileKernelObjectOperation(int row, int col, std::string kernel_src)
         builder.create<CreateTileKernelObjectOp>(builder.getUnknownLoc(), type_val, val_row, val_col, 
 		kernelsrcAttr);
         {
-            module->print(llvm::errs());
+            module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
             llvm::errs() << "\n";
         }
 }
@@ -679,7 +679,7 @@ void dumpmlir() {
 
 	builder.create<LoadKernelOp>(builder.getUnknownLoc(), value, value);
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
 }

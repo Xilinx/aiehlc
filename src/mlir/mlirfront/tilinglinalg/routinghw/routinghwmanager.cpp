@@ -43,7 +43,7 @@ ModuleOp routinghwmanager::ops_test(MLIRContext* ctx) {
     ModuleOp m = ModuleOp::create(builder.getUnknownLoc());
     m.push_back(func);
     {
-        m->print(llvm::errs());
+        m->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
 

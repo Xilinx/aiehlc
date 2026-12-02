@@ -3497,7 +3497,7 @@ public:
                  // llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
                  //*/
                  // std::ofstream fd("./new_t.c");
-				 RewriteBuf->write(llvm::outs());
+                 RewriteBuf->write(llvm::outs());
              }
              /*
 			 auto& sc = Rewrite.getSourceMgr();

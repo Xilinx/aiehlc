@@ -75,7 +75,7 @@ void tilinglinalg::creatematmul(int m, int k, int n) {
   
     module.push_back(func);
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
 
@@ -135,7 +135,7 @@ void tilinglinalg::creatematmul(int m, int k, int n) {
                     mlir::SymbolRefAttr::get(&context, "do_tiling"));
 
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
     //run pass
@@ -148,7 +148,7 @@ void tilinglinalg::creatematmul(int m, int k, int n) {
     pm.addPass(std::make_unique<TilingCodePass>());
     (void)pm.run(module);
     {
-        module->print(llvm::errs());
+        module->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
         llvm::errs() << "\n";
     }
     //*/

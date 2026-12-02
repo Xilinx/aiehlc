@@ -74,7 +74,7 @@ void RoutingDeadArgPass::runOnOperation()  {
             auto newFunc = builder.create<mlir::func::FuncOp>(
                 oldFunc.getLoc(), oldFunc.getName(), newFuncType);
             {
-                newFunc->print(llvm::errs());
+                newFunc->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
                 llvm::errs() << "\n";
             }
         // Copy all attributes (like linkage visibility) from the old function.
@@ -127,7 +127,7 @@ void RoutingDeadArgPass::runOnOperation()  {
             builder.clone(*oldEntryBlock->getTerminator(), mapping);
             //dFunc.getBody().cloneInto(&newFunc.getBody(), mapping);
             {
-                newFunc->print(llvm::errs());
+                newFunc->print(llvm::errs(), mlir::OpPrintingFlags().useLocalScope());
                 llvm::errs() << "\n";
             }
         // Step 2d: Update all call sites.
