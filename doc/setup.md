@@ -87,7 +87,7 @@ current directory.
 
 ### Step 4: run it
 
-**On the AIE simulator** (no board; the simulator examples avoid board-only headers such as
+**On the AIE simulator** (no board; needs the AIE tools license from step 2; the simulator examples avoid board-only headers such as
 `xil_cache.h`, so use one of them, e.g. `passthrough_sim.cc`):
 
 ```bash
@@ -167,7 +167,9 @@ kernel with llvm-aie`).
 ## 3. Developer setup
 
 For changing aiehlc itself (the compiler, the MLIR passes, the runtime). Requires Vitis: do
-[section 1](#1-user-setup-with-vitis) step 1 first, then:
+[section 1](#1-user-setup-with-vitis) step 1 first. Extra host packages (Ubuntu; `script/docker.sh`
+has them): `sudo apt-get install cmake ninja-build zlib1g-dev libzstd-dev liblzma-dev libxml2-dev`.
+Then:
 
 ```bash
 source script/setup.sh --dev      # also installs the git pre-commit hook
