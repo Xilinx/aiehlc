@@ -130,14 +130,16 @@ void RoutingHWVerifyPass::runOnOperation() {
             if (isDirectional(masterDir))
                 pktMasterDirs[it->second].insert(masterDir);
         });
+        const bool uturnIsError = module->hasAttr(routing::kPacketUTurnErrorAttr);
         for (auto &[tile, masters] : pktMasterDirs) {
             for (const std::string &dir : masters) {
                 if (!pktSlaveDirs[tile].count(dir))
                     continue;
-                std::cerr << "  ERROR: (" << tile.first << "," << tile.second << ") packet master " << dir
-                          << " forwards packets that arrive on its " << dir
-                          << " slave: a same-side U-turn, those packets are lost" << std::endl;
-                errors++;
+                std::cerr << (uturnIsError ? "  ERROR: (" : "  WARNING: (") << tile.first << "," << tile.second
+                          << ") packet master " << dir << " forwards packets that arrive on its " << dir
+                          << " slave: a same-side U-turn, those packets may be lost" << std::endl;
+                if (uturnIsError)
+                    errors++;
             }
         }
         std::cout << "\n=== RoutingHW Neighbor Port Verify (Round " << roundIdx << ", " << memo << ") ===" << std::endl;

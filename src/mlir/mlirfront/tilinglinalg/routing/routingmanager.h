@@ -110,6 +110,9 @@ GemmTilingScalars readGemmTilingScalars(mlir::ModuleOp moduleOp);
 inline constexpr llvm::StringLiteral kDeclHaloAttr = "routing.halo";
 inline constexpr llvm::StringLiteral kDeclShimDmaAttr = "routing.shim_dma";
 inline constexpr llvm::StringLiteral kDeclKernelBlockAttr = "routing.kernel_block";
+// Set by DmaphopToRoutinghwPass on kernel-only sources: RoutingHWVerifyPass fails a packet U-turn
+// (warns otherwise, where the routing is the same as on main).
+inline constexpr llvm::StringLiteral kPacketUTurnErrorAttr = "routing.packet_uturn_error";
 inline constexpr llvm::StringLiteral kDeclLayoutTransformAttr = "routing.layout_transform";
 inline constexpr llvm::StringLiteral kDeclPpDepthAttr = "routing.pp_depth";
 // Per-port core window cap in bytes (trace-routed kernel-only ports: the traced

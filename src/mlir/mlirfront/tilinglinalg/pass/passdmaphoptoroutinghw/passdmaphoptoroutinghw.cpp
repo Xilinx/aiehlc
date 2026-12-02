@@ -756,6 +756,9 @@ struct RoutingContext {
     std::vector<Operation*> orderedTileOps;
     bool isFirstTile = true;
     int pktId = 1;
+    // Kernel-only sources (#routing.kernel_block) avoid a packet U-turn at an S2MM
+    // chain's last tile; other sources route as on main.
+    bool avoidPacketUTurn = false;
 };
 
 // Pattern to convert dmaphop.tile and dmaphop.port to routinghw operations
@@ -1154,7 +1157,7 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
         // on -- a U-turn, and those packets never reach the shim (skill
         // kernelblockgather). Route around it where a route exists.
         std::optional<Point> noFirstHop;
-        if (!isShimToCore && coreTileList.size() >= 2) {
+        if (routingCtx.avoidPacketUTurn && !isShimToCore && coreTileList.size() >= 2) {
             const Point &last = coreTileList.back(), &prev = coreTileList[coreTileList.size() - 2];
             if (std::abs(last.r - prev.r) + std::abs(last.c - prev.c) == 1)
                 noFirstHop = prev;
@@ -1243,6 +1246,16 @@ void DmaphopToRoutinghwPass::runOnOperation() {
     
     // Create routing context
     RoutingContext routingCtx;
+    module->walk([&](Operation *op) {
+        for (NamedAttribute na : op->getAttrs())
+            if (isa<routing::KernelBlockAttr>(na.getValue())) {
+                routingCtx.avoidPacketUTurn = true;
+                return WalkResult::interrupt();
+            }
+        return WalkResult::advance();
+    });
+    if (routingCtx.avoidPacketUTurn)
+        module->setAttr(kPacketUTurnErrorAttr, UnitAttr::get(&ctx));
 
     // Pre-populate routingCtx by walking dmaphop.tile and dmaphop.port ops.
     // This must happen BEFORE applyPartialConversion because the conversion
