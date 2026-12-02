@@ -25,7 +25,7 @@ def AiehlcPublicSymbol : NativeOpTrait<"PublicSymbol"> { let cppNamespace = "::a
       dataflowmap.push %data, %broadcast_stream {cache_policy = "force_memtile" }
 */
 def dmap_FuncOp : dmapop<"func",[
-    SymbolTable, 
+    SymbolTable,
     SingleBlock,
     NoTerminator]>
 {

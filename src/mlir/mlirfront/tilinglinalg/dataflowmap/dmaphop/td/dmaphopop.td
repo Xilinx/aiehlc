@@ -201,12 +201,12 @@ include "mlir/IR/BuiltinTypes.td"  // Add this line for MemRefType
 include "dmaphoptype.td"
 include "dmaphopattr.td"
 
-
 #ifndef AIEHLC_PUBLIC_SYMBOL_TD
 #define AIEHLC_PUBLIC_SYMBOL_TD
 // every aiehlc symbol is public (tilinglinalg/aiehlcsymbol.h)
 def AiehlcPublicSymbol : NativeOpTrait<"PublicSymbol"> { let cppNamespace = "::aiehlc"; }
 #endif
+
 def dmaphop_FuncOp : dmaphopop<"func",[ IsolatedFromAbove,  
     SymbolTable,
     Symbol, SymbolName, AiehlcPublicSymbol,

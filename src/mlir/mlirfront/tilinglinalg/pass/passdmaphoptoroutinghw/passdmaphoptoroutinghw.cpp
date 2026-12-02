@@ -4,6 +4,7 @@
  ******************************************************************************/
 
 #include "aiehlcsymbol.h"
+#include "planroutes.h"
 #include "passdmaphoptoroutinghw.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

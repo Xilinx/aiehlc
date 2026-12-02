@@ -12,7 +12,10 @@
 |*                                                                            *|
 \*===----------------------------------------------------------------------===*/
 
+#include "mlir/IR/Dialect.h"
+
 namespace mlir {
+
 
 class AieADialect : public ::mlir::Dialect {
   explicit AieADialect(::mlir::MLIRContext *context);
@@ -25,5 +28,6 @@ public:
     return ::llvm::StringLiteral("aie");
   }
 };
+
 } // namespace mlir
 MLIR_DECLARE_EXPLICIT_TYPE_ID(::mlir::AieADialect)

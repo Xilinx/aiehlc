@@ -22,12 +22,12 @@ include "mlir/Interfaces/FunctionInterfaces.td"
 include "mlir/IR/BuiltinTypes.td"
 include "dfscheduletype.td"
 
-
 #ifndef AIEHLC_PUBLIC_SYMBOL_TD
 #define AIEHLC_PUBLIC_SYMBOL_TD
 // every aiehlc symbol is public (tilinglinalg/aiehlcsymbol.h)
 def AiehlcPublicSymbol : NativeOpTrait<"PublicSymbol"> { let cppNamespace = "::aiehlc"; }
 #endif
+
 // ============================================================================
 // TOP-LEVEL HOST BLOCK OPERATION
 // ============================================================================
@@ -378,7 +378,7 @@ def dfschedule_ScheduleWaitOp : dfscheduleop<"schedule.wait"> {
 
 // DSKernel Compute - defines a compute logic block
 def dfschedule_DSKernelComputeOp : dfscheduleop<"dskernel.compute", [
-    IsolatedFromAbove, 
+    IsolatedFromAbove,
     SingleBlock,
     NoTerminator]> {
   let summary = "Define a compute kernel logic that can be invoked from a receiver";
