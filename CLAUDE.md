@@ -536,11 +536,31 @@ launch put in the plan's DDR order by the compiler's generated `aiehlc_plan_arra
 changes; the engine refuses another version), put into
 **DDR_LOW1** (`0x8_0000_0000`, 6 GB on the 2026-11-25 PDI) by loader ELFs (`board/qwen_board.py loaders/load`,
 since netboot places segments in DDR_LOW0 only). Chat page `web/qwen_web.py` (port 8101), Markdown answers +
-AIE/A78/DDR panel. Farm palmyras (`-board palmyra-N -host <farm host>` in `apppaltest.py`); **VEK385 cannot
-hold the 9B** (A78 sees 2 + 2 GB). Goal 1 (the GEMM weights-streamed / activations-resident on Qwen shapes)
+AIE/A78/DDR panel. Farm palmyras (`-board palmyra-N -host <farm host>` in `apppaltest.py`); **VEK385 rev B
+runs it at 16.3-16.7 tok/s** on the LPDDR5X-6400 all-GMIO PDI (20 GiB in two controller groups; the blob loaded
+twice and half the shim columns reading the copy at `0x500_0000_0000`, `QW_ALT_BASE` / `QW_ALT_COLS`,
+`__Runtime_plan_ddr_alt`; skill **qwenvek385revb**). The same matmul on the seven A78 cores alone (`a78/qwen_gemv_a78.c`,
+`-D QW_A78`, NEON SDOT, bit-identical to the reference): 4.1 tok/s without speculation, 4.9-5.2 with it -- the
+A78s read DDR as fast as the AIE (27 vs 33 GB/s) but the unpack + products bound them. Goal 1 (the GEMM weights-streamed / activations-resident on Qwen shapes)
 reached 85–87 % of peak after `plandma.cpp` learned to load a held B > one MemTile BD as a BD chain.
 Traps: x/y cached + explicit flush (uncached A78 stores ~0.5 GB/s); a library from before the routing fix
 needs a rebuild (skill **aiehlclibraryrouting**).
+**Full attention on the AIE** (`-D QW_ATTN_AIE`, 2026-12-01): a second mode of the same persistent kernel
+(`QT_*` in `aie/qwen_gemv_kernel.cc`, host `engine/qwen_attn_aie.c`) computes `softmax(q . K) V` of the eight
+full-attention layers and the MTP layer from an int8 copy of the K / V cache, 512 cache slots per launch, once a
+pass reaches 192 slots. One layer at 2,048 slots: 2.16 ms against 15.9 ms on the seven A78 cores; decode after a
+945 / 1,551 / 3,131-token prompt 13.0 / 12.7 / 12.4 tok/s against 9.9 / 8.9 / 5.6 (+31 / +43 / +120 %); short
+prompts unchanged and bit-identical. Not exact (2.06 % rms against fp32; the exact switch keeps fp32). The core's
+16 KB program memory rules out fp32 multiplies and scalar float: power-of-two scales on the exponent bits, bf16
+polynomial. README "Full attention on the AIE"; skill **qwenattentionaie**.
+
+**Baremetal storage on VEK385** (`src/tool/nvme/`, `src/tool/ufs/`; skill **baremetalnvme**): the NVMe SSD and the
+UFS from a baremetal A78 app, no OS. NVMe = the BSP's `xdmapcie` root-port driver + `nvme.c` (admin + one I/O
+queue, PRP lists, 16 commands in flight, polled) + `nvme_map.c` (the ECAM sits above the BSP's 4 TB table):
+2.6 GB/s read, 2.8 GB/s write, verified on vek385-33 (WD Blue SN5000 500 GB). UFS = `ufs_store.c` over the BSP's
+`ufspsxc`: 1.0-1.3 GB/s read on vek385-25 (HS gear 4), 9 MB/s on palmyra-14 (no PHY calibration in the eFuse);
+its write path is not run yet. Both keep one named, checksummed blob at an LBA (`nv_blob_put/get`,
+`us_blob_put/get`) -- the Qwen weights would load in 2-5 s instead of ~2 minutes over netboot (not wired in yet).
 
 ### Dataflow options on kernel-only kernels (`.depth` / `.resident` / `.tile`)
 
@@ -948,7 +968,7 @@ apply, the latter going through `kernel_tm.h`'s `TM_W` — a plain pointer cast 
 reaches the processor bus). See
 **[doc/design/kernel_config_offload.md](doc/design/kernel_config_offload.md)** for that
 TM rule, the direction asymmetry, the cross-clone plan channel, and the BD-id reservation
-contract — each one deadlocks or silently corrupts registers if broken.
+contract — each one deadlocks or silently corrupts registers if broken. The per-tile MM2S values (packet id, ooo BD id) are a `_kco_tab` table read by ONE copy of the code (was one arm per tile: ~9 KB of a 32-core kernel's 16 KB program memory); skill **kcotiletable**.
 
 **Pass layout.** Both blueprint-lowering passes live under `pass/passblueprintlowering/`, with the shared `helper/` hoisted **above** them (`passblueprintlowering/helper/`) rather than nested inside the host pass. The two paths describe the same physical core tiles — one BD bank, one lock array per tile — so whoever programs it must agree with whoever doesn't. Anything both paths must agree on belongs in `helper/`. See `passblueprintlowering/README.md`.
 
@@ -1062,6 +1082,7 @@ Read the matching skill when the task fits:
 | netboot (`src/tool/netboot`, `apppaltest --netload`): `[netboot] ready` but `No route to host` / `Auto negotiation timeout` (PHY link down after bootstrap); supervisor dies on LOAD_RUN, uploads crawl, "app core busy" / PLM 0x7DB 0x7D2, watchdog fires at launch; board busy / how long to wait / max run time / forcing an overdue app (netload exit 3/4/5); `0x8_0000_0000` mirrors `0x0` on VEK385_2 | netbootsupervisor |
 | VEK385_2 hws (hw_server service) gone again: `[hws] status DOWN` / `3121 closed` every hour, hws session ends with no `hws_down` log, hw_server killed when another systest exits; does hws detect "service up but board gone" | hwsservicedrops |
 | VEK385 run via `apppaltest -board vek385 -host <farm host>` (JTAG or `--netload`): no output / nbspin never ends (system counter off), supervisor never answers ARP (GEM DMA in DDR_LOW0), `wake of app core FAILED` / #0.1 in Reset Catch (`rst -cores`), `APU core power request denied`, systest-client `User signal 1` | vek385netboot |
+| A KERNELCONFIGOFFLOAD kernel out of core program memory with `_main` ~9 KB (one `if (_col == ..)` arm per tile); `_kco_tab` / `AIEHLC_KCO_BRANCHES`; do two kernel.cc issue the same core register writes (`script/test/kco_regwrites.py`) | kcotiletable |
 | `KERNELCONFIGOFFLOAD` + partition start col ≠ 0 hangs; high core columns' MM2S never armed (`get_coreid()` absolute vs plan relative) | kcocoreidpartition |
 | Print values from an AIE kernel (`klog`); klog output never appears (`no log (write_index=0)`, e.g. a build run outside the repo root); `aie::print_log` (does not exist) | kernelklog |
 | Sim PS.so load segfault | aiesimloaddebug |
@@ -1099,6 +1120,9 @@ Read the matching skill when the task fits:
 | Mesh wider than 4 x 4: `bad_optional_access` abort after `Allocated DataIO` lines, `out of packet ids`, `too many tiles (24) for load_kernel_group`, gemm_autotile `packet ids free` | meshsizelimits |
 | Kernel-only GEMM with `output_tile_major` (bf16 C as `N x 2` bytes) GOLDEN FAILs ~everywhere with right values at wrong places; no `routing.tiling`; output BD `len=0` hang; bf16 output one ulp off (floor rounding) | kbtilemajoroutput |
 | A persistent dataflow-plan launch slower in the application than in its self-test, or slower when the tensor's DDR address moves between launches (whole shim BD rewrite, channel starts, go locks per launch); `AIEHLC_PLAN_AHEAD` / `__Runtime_plan_ahead`; `unterminated #ifdef` in the trace harness from a comment on an `#ifdef` line | planlaunchmmio |
+| Baremetal NVMe / UFS on VEK385 (`src/tool/nvme`, `src/tool/ufs`): `XDmaPcie_LookupConfig` NULL, fault on the first PCIe config access, NVMe identify timing out (Received Master Abort, `CSTS` fatal), create queue status 0x13, UFS at 0.6 / 9 MB/s or HS gear refused (0x424), a UFS read that never returns | baremetalnvme |
+| Qwen (or any netboot app) on a VEK385 rev B with the 6400 all-GMIO PDI: no console output though the app ran (`com1`), a loader hanging on `0x500_0000_0000` (BSP address space is 4 TB), the hold lost after a JTAG run powered the board off, one memory-controller group slower than VEK385_2, a second blob copy for half the shim columns (`QW_ALT_BASE`, `__Runtime_plan_ddr_alt`) | qwenvek385revb |
+| Qwen full attention on the AIE (`QW_ATTN_AIE`, the kernel's attention mode); `aiehlc_ctrlpkt: encode failed rc=-1` after a kernel grew (16 KB program memory); scalar float / fp32 multiply too big for the core; a vector load at an offset pointer reading the wrong rows; attention error large on real prompts only (MTP layer index -1) | qwenattentionaie |
 | Qwen engine speculative decoding accepts too few MTP drafts; draft vocabulary size / corpus (`QW_MTP_VOCAB`, `lm_order.npy`); a verify pass's spare token column as a branch token (`qw_commit_branch`); short list for the verify lm_head (no) | mtpdraftcoverage |
 | Dataflow plan through more shim columns / per DRAM channel (`AIEHLC_PLAN_DDR_ZONES`, `AIEHLC_PLAN_SHIM_COLS`, `AIEHLC_PALMYRA_COLS`); zoned build no faster (core-bound); `not a rearrangement of a launch` from qwen_convert.py; x copied once per mesh column | planddrzones |
 | Dataflow-plan GEMM at a new shape hangs on the B input shims or GOLDEN FAILs ~96 % of outputs; B exactly 512 KiB per MemTile; shim BD `iter_step_size=0`; a channel started > 256 times | planbdfieldlimits |
