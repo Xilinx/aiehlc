@@ -12,8 +12,15 @@ bash script/docker.sh                 # optional: Ubuntu 22.04 image with every 
 source script/setup.sh                # Vitis env + aie-rt (see below)
 source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
-python3 script/test/apppaltest.py -y --netload ./aout/main.elf
+# run it on a VEK385: USERNAME = your login on the board's host, VEK385IP = that host,
+# VEK385PDI = the board image the host can read (tutorial/hw/vek385-reva/vek385.pdi, copied there)
+USERNAME=<user> VEK385IP=<board host> VEK385PDI=<path on that host>/vek385.pdi \
+    python3 script/test/appvek385.py -y ./aout/main.elf
 ```
+
+`VEK385_VITIS_SETTINGS` names the Vitis `settings64.sh` on the board's host (for xsdb),
+`VEK385_REV=b` programs a rev B board's boot + PLD PDIs, `--netload` uses the resident netboot
+supervisor instead of a JTAG download.
 
 ## Develop aiehlc (build the compiler)
 
@@ -38,7 +45,7 @@ them with Vitis instead (`thirdparty/arch/<cpu>/workspace`, used when present);
 then `thirdparty/llvm-project/build` of the main checkout (shared by every git worktree), then the tree's own `thirdparty/llvm-project/build`, then `../llvm-project/build`, then `/usr/local`. If none has LLVM+Clang+MLIR,
 `cmake ..` runs `script/llvm/build.sh` itself (LLVM 19.1.4 into
 `thirdparty/llvm-project/build`, about an hour; `AIEHLC_LLVM_SRC_DIR=<dir>` (env or `-D`) to move it,
-`-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead). 
+`-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead).
 aie-rt: `setup.sh` clones `github.com/AMD-AECG-AIENGINE/aie-rt` branch `main-aie-next`, and when
 that fails `github.com/Xilinx/aie-rt` branch `xlnx_rel_v2026.2`. `AIE_RT_REPO` (+ `AIE_RT_BRANCH`)
 uses only that repo.
