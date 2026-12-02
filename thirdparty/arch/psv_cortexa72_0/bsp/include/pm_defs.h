@@ -1,8 +1,8 @@
 /******************************************************************************
-* Copyright (c) 2019 - 2020 Xilinx, Inc.  All rights reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
-
+ * Copyright (c) 2019 - 2020 Xilinx, Inc.  All rights reserved.
+ * Copyright (C) 2020 - 2024, Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 #ifndef PM_DEFS_H_
 #define PM_DEFS_H_
@@ -17,8 +17,8 @@ extern "C" {
 /** @cond xilpm_internal */
 /*
  * NOTE: All macros defined in this file is to just maintain the
- *       compatibility with existing ZynqMP application.
- *       This macros will be deprecated in future.
+ *	 compatibility with existing ZynqMP application.
+ *	 This macros will be deprecated in future.
  */
 #warning This file will be deprecated in future. Please use xpm_defs.h.
 

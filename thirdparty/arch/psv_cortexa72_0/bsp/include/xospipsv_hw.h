@@ -1,35 +1,42 @@
 /******************************************************************************
-* Copyright (C) 2018 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2018 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+#ifndef XOSPIPSV_HW_H_
+#define XOSPIPSV_HW_H_
 
 /*****************************************************************************/
 /**
-*
-* @file xospipsv_hw.h
-* @addtogroup ospipsv Overview
-* @{
-*
-* This file contains low level access functions using the base address
-* directly without an instance.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who Date     Changes
-* ----- --- -------- -----------------------------------------------.
-* 1.0   nsk  02/19/18 First release
-*       sk   02/04/19 Added support for SDR+PHY and DDR+PHY modes.
-* 1.6   sk   02/07/22 Replaced driver version in addtogroup with Overview.
-* 1.8   akm  01/03/23 Use Xil_WaitForEvent() API for register bit polling.
-*
-* </pre>
-*
-******************************************************************************/
+ *
+ * @file xospipsv_hw.h
+ * @brief Contains the low-level register definitions of the OSPIPSV device.
+ *
+ * The file contains low level access functions using the base address
+ * directly without an instance.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who Date     Changes
+ * ----- --- -------- -----------------------------------------------.
+ * 1.0   nsk  02/19/18 First release
+ *       sk   02/04/19 Added support for SDR+PHY and DDR+PHY modes.
+ * 1.6   sk   02/07/22 Replaced driver version in addtogroup with Overview.
+ * 1.8   akm  01/03/23 Use Xil_WaitForEvent() API for register bit polling.
+ * 1.11  ng  08/20/24 Add spartanup device support
+ * 1.15  tb  09/30/26 Align Doxygen comments with AMD documentation standards
+ *
+ * </pre>
+ *
+ ******************************************************************************/
+
+/**
+ * @addtogroup ospipsv_api OSPIPSV APIs
+ * @{
+ */
 /** @cond INTERNAL */
-#ifndef XOSPIPSV_HW_H_		/**< prevent circular inclusions */
-#define XOSPIPSV_HW_H_		/**< by using protection macros */
 
 #ifdef __cplusplus
 extern "C" {
@@ -275,7 +282,7 @@ extern "C" {
 
 /**
  * @name Octal-SPI Device Delay Register
- * This register is used to introduce relative delays
+ * This register introduces relative delays
  * into the generation of the master output signals.
  * All timings are defined in cycles of the SPI REFERENCE
  * CLOCK/ext_clk, defined in this table as SPI master ref clock.
@@ -346,6 +353,8 @@ extern "C" {
 #define XOSPIPSV_RD_DATA_CAPTURE_REG_BYPASS_FLD_SHIFT   0
 #define XOSPIPSV_RD_DATA_CAPTURE_REG_BYPASS_FLD_WIDTH   1
 #define XOSPIPSV_RD_DATA_CAPTURE_REG_BYPASS_FLD_MASK    0X00000001U
+
+#define XOSPIPSV_RD_DATA_CAPTURE_REG_4_CLK_CYCLES 1U
 /** @} */
 
 /**
@@ -416,7 +425,7 @@ extern "C" {
 /**
  * @name Indirect AHB Address Trigger Register
  * This register contains bits for configuring
- * base address that will be used by the AHB controller.
+ * base address that is used by the AHB controller.
  * @{
  */
 /**
@@ -575,7 +584,7 @@ extern "C" {
 /**
  * @name Write Completion Control Register
  * This register contains bits for configuring
- * how the controller will poll the device following
+ * how the controller polls the device following
  * a write transfer like Opcode, Polling count etc.
  * @{
  */
@@ -954,8 +963,8 @@ extern "C" {
 /**
  * @name Indirect Read Transfer Start Address Register
  * This register contains bits for configuring
- * start address from which the indirect access will
- * commence its READ operation.
+ * start address from which the indirect access
+ * commences its READ operation.
  * @{
  */
 /**
@@ -971,7 +980,7 @@ extern "C" {
 /**
  * @name Indirect Read Transfer Number Bytes Register
  * This register contains bits for configuring
- * number of bytes that the indirect access will consume.
+ * number of bytes that the indirect access consumes.
  * This can be bigger than the configured size of SRAM.
  * @{
  */
@@ -1050,8 +1059,8 @@ extern "C" {
 /**
  * @name Indirect Write Transfer Start Address Register
  * This register contains bits for configuring
- * start address from which the indirect access will
- * commence its WRITE operation.
+ * start address from which the indirect access
+ * commences its WRITE operation.
  * @{
  */
 /**
@@ -1067,7 +1076,7 @@ extern "C" {
 /**
  * @name Indirect Write Transfer Number Bytes Register
  * This register contains bits for configuring
- * number of bytes that the indirect access will consume.
+ * number of bytes that the indirect access consumes.
  * This can be bigger than the configured size of SRAM.
  * @{
  */
@@ -1903,7 +1912,7 @@ extern "C" {
 /**
  * @name DMA transfer payload for DMA stream-> memory data transfer
  * This register contains bits for configuring the
- * number of 4-byte words the DMA will transfer from stream to memory.
+ * number of 4-byte words the DMA transfers from stream to memory.
  * @{
  */
 /**
@@ -2242,6 +2251,20 @@ extern "C" {
 /** @} */
 
 /**
+ * Register: OSPI_AXI_MODE_SEL
+ */
+#define OSPI_AXI_MODE_SEL 0x00002004U
+#define OSPI_AXI_MODE_SEL_FULLMASK 0x00000001U
+#define OSPI_AXI_MODE_SEL_FULLRWMASK 0x00000001U
+#define OSPI_AXI_MODE_SEL_DEFVAL 0x0U
+
+/* access_type: rw */
+#define OSPI_AXI_MODE_SEL_AXIS_MODE_SEL_SHIFT 0U
+#define OSPI_AXI_MODE_SEL_AXIS_MODE_SEL_WIDTH 1U
+#define OSPI_AXI_MODE_SEL_AXIS_MODE_SEL_MASK 0x00000001U
+#define OSPI_AXI_MODE_SEL_AXIS_MODE_SEL_DEFVAL 0x0U
+
+/**
  * @name Macros for Default configurations
  * @{
  */
@@ -2281,10 +2304,24 @@ extern "C" {
 #define XPMC_MIO12_DATA_MASK_LSW	0xEFFFU
 /** @} */
 
+/**
+ * @name Ref-Clock Delay Control Register
+ * This register contains bits to control clock for
+ * first stage receiver flops in Non-Phy Mode.
+ * @{
+ */
+/**
+ * Register: XOSPIPSV_REFCLK_DLY_CTRL
+ */
+#define XOSPIPSV_REFCLK_DLY_CTRL_REG 0X00002014U
+
+#define XOSPIPSV_REFCLK_DLY_DEFAULT_VAL 0X00000013U
+/** @} */
+
 #ifdef __cplusplus
 }
 #endif
+/** @endcond */
 
 #endif /* XOSPIPSV_H_ */
-/** @endcond */
 /** @} */

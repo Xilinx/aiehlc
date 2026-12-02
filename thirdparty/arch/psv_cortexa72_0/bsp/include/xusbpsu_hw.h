@@ -1,38 +1,40 @@
 /******************************************************************************
-* Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2023 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /****************************************************************************/
 /**
-*
-* @file xusbpsu_hw.h
-* @addtogroup usbpsu Overview
-* @{
-*
-* <pre>
-*
-* MODIFICATION HISTORY:
-*
-* Ver   Who    Date     Changes
-* ----- -----  -------- -----------------------------------------------------
-* 1.0   sg    06/06/16 First release
-* 1.4   myk   12/01/18 Added support of hibernation
-* 1.6	pm    08/08/19 Added AXI-Cache bits masking for CCI feature is enable
-* 1.7	pm    02/20/20 Added Coherency Mode Register for CCI feature is enable
-* 1.8	pm    07/01/20 Add versal hibernation support
-*	pm    24/07/20 Fixed MISRA-C and Coverity warnings
-* 1.9	pm    15/03/21 Fixed doxygen warnings
-* 1.14	pm    21/06/23 Added support for system device-tree flow.
-*
-* </pre>
-*
-*****************************************************************************/
+ *
+ * @file xusbpsu_hw.h
+ * @addtogroup usbpsu_api USBPSU APIs
+ * @{
+ *
+ * <pre>
+ *
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who    Date     Changes
+ * ----- -----  -------- -----------------------------------------------------
+ * 1.0   sg    06/06/16 First release
+ * 1.4   myk   12/01/18 Added support of hibernation
+ * 1.6	pm    08/08/19 Added AXI-Cache bits masking for CCI feature is enable
+ * 1.7	pm    02/20/20 Added Coherency Mode Register for CCI feature is enable
+ * 1.8	pm    07/01/20 Add versal hibernation support
+ *	pm    24/07/20 Fixed MISRA-C and Coverity warnings
+ * 1.9	pm    15/03/21 Fixed doxygen warnings
+ * 1.14	pm    21/06/23 Added support for system device-tree flow.
+ * 1.15  np    26/03/24 Add doxygen and editorial fixes
+ * 1.20  ml   22/09/26 Fixed doxygen 1.15.0 and compliance checker warnings.
+ *
+ * </pre>
+ *
+ *****************************************************************************/
 
 /** @cond INTERNAL */
 #ifndef XUSBPSU_HW_H	/* Prevent circular inclusions */
-#define XUSBPSU_HW_H	/**< by using protection macros  */
+#define XUSBPSU_HW_H
 
 #include "xstatus.h"
 
@@ -353,145 +355,136 @@ extern "C" {
 
 /*****************************************************************************/
 /**
-*
-* Read a register of the USBPS8 device. This macro provides register
-* access to all registers using the register offsets defined above.
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance.
-* @param	Offset is the offset of the register to read.
-*
-* @return	The contents of the register.
-*
-* @note		C-style Signature:
-*		u32 XUsbPsu_ReadReg(struct XUsbPsu *InstancePtr, u32 Offset);
-*
-******************************************************************************/
+ *
+ * Reads a register of the USBPS8 device. This macro provides register
+ * access to all registers using the register offsets.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance.
+ * @param[in] Offset Offset of the register to read.
+ *
+ * @return	The contents of the register.
+ *
+ * @note		C-style Signature:
+ *		    u32 XUsbPsu_ReadReg(struct XUsbPsu *InstancePtr, u32 Offset);
+ *
+ ******************************************************************************/
 #define XUsbPsu_ReadReg(InstancePtr, Offset) \
 	Xil_In32((InstancePtr)->ConfigPtr->BaseAddress + (u32)(Offset))
 
 /*****************************************************************************/
 /**
-*
-* Write a register of the USBPS8 device. This macro provides
-* register access to all registers using the register offsets defined above.
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance.
-* @param	Offset is the offset of the register to write.
-* @param	Data is the value to write to the register.
-*
-* @return	None.
-*
-* @note 	C-style Signature:
-*		void XUsbPsu_WriteReg(struct XUsbPsu *InstancePtr,
-*								u32 Offset,u32 Data)
-*
-******************************************************************************/
+ *
+ * Writes a register of the USBPS8 device. This macro provides
+ * register access to all registers using the register offsets.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance.
+ * @param[in] Offset Offset of the register to write.
+ * @param[in] Data Value to write to the register.
+ *
+ * @note 	C-style Signature:
+ *		    void XUsbPsu_WriteReg(struct XUsbPsu *InstancePtr,
+ *								u32 Offset,u32 Data)
+ *
+ ******************************************************************************/
 #define XUsbPsu_WriteReg(InstancePtr, Offset, Data) \
 	Xil_Out32((InstancePtr)->ConfigPtr->BaseAddress + (u32)(Offset), (u32)(Data))
 
 /*****************************************************************************/
 /**
-*
-* Read a vendor register of the USBPS8 device.
-*
-* @param       Offset is the offset of the register to read.
-*
-* @return      The contents of the register.
-*
-* @note                C-style Signature:
-*              u32 XUsbPsu_ReadVendorReg(struct XUsbPsu *InstancePtr, u32 Offset);
-*
-******************************************************************************/
+ *
+ * Reads a vendor register of the USBPS8 device.
+ *
+ * @param[in] Offset Offset of the register to read.
+ *
+ * @return      The contents of the register.
+ *
+ * @note        C-style Signature:
+ *              u32 XUsbPsu_ReadVendorReg(struct XUsbPsu *InstancePtr, u32 Offset);
+ *
+ ******************************************************************************/
 #define XUsbPsu_ReadVendorReg(Offset) \
 	Xil_In32(VENDOR_BASE_ADDRESS + (u32)(Offset))
 
 /*****************************************************************************/
 /**
-*
-* Write a Vendor register of the USBPS8 device.
-*
-* @param       Offset is the offset of the register to write.
-* @param       Data is the value to write to the register.
-*
-* @return      None.
-*
-* @note        C-style Signature:
-*              void XUsbPsu_WriteVendorReg(struct XUsbPsu *InstancePtr,
-*                                                         u32 Offset,u32 Data);
-*
-******************************************************************************/
+ *
+ * Writes a Vendor register of the USBPS8 device.
+ *
+ * @param[in] Offset Offset of the register to write.
+ * @param[in] Data Value to write to the register.
+ *
+ * @note        C-style Signature:
+ *              void XUsbPsu_WriteVendorReg(struct XUsbPsu *InstancePtr,
+ *                                                         u32 Offset,u32 Data);
+ *
+ ******************************************************************************/
 #define XUsbPsu_WriteVendorReg(Offset, Data) \
 	Xil_Out32(VENDOR_BASE_ADDRESS + (u32)(Offset), (u32)(Data))
 
 #if defined (versal)
 /*****************************************************************************/
 /**
-*
-* Read a power state register of the USBPSU device.
-*
-* @param       Offset is the offset of the register to read.
-*
-* @return      The contents of the register.
-*
-* @note                C-style Signature:
-*              u32 XUsbPsu_ReadVslPwrStateReg(struct XUsbPsu *InstancePtr,
-*								u32 Offset);
-*
-******************************************************************************/
+ *
+ * Reads a power state register of the USBPSU device.
+ *
+ * @param[in] Offset Offset of the register to read.
+ *
+ * @return      The contents of the register.
+ *
+ * @note        C-style Signature:
+ *              u32 XUsbPsu_ReadVslPwrStateReg(struct XUsbPsu *InstancePtr,
+ *								u32 Offset);
+ *
+ ******************************************************************************/
 #define XUsbPsu_ReadVslPwrStateReg(Offset) \
 	Xil_In32(VSL_CUR_PWR_ST_REG + (u32)(Offset))
 
 /*****************************************************************************/
 /**
-*
-* Write a power state register of the USBPSU device.
-*
-* @param       Offset is the offset of the register to write.
-* @param       Data is the value to write to the register.
-*
-* @return      None.
-*
-* @note        C-style Signature:
-*              void XUsbPsu_WriteVslPwrStateReg(struct XUsbPsu *InstancePtr,
-*                                                         u32 Offset,u32 Data);
-*
-******************************************************************************/
+ *
+ * Writes a power state register of the USBPSU device.
+ *
+ * @param[in] Offset Offset of the register to write.
+ * @param[in] Data Value to write to the register.
+ *
+ * @note        C-style Signature:
+ *              void XUsbPsu_WriteVslPwrStateReg(struct XUsbPsu *InstancePtr,
+ *                                                         u32 Offset,u32 Data);
+ *
+ ******************************************************************************/
 #define XUsbPsu_WriteVslPwrStateReg(Offset, Data) \
 	Xil_Out32(VSL_CUR_PWR_ST_REG + (u32)(Offset), (u32)(Data))
 #endif
 
 /*****************************************************************************/
 /**
-*
-* Read a LPD register of the USBPS8 device.
-*
-*
-* @param       Offset is the offset of the register to read.
-*
-* @return      The contents of the register.
-*
-* @note                C-style Signature:
-*              u32 XUsbPsu_ReadLpdReg(struct XUsbPsu *InstancePtr, u32 Offset);
-*
-******************************************************************************/
+ *
+ * Reads a LPD register of the USBPS8 device.
+ *
+ * @param[in] Offset Offset of the register to read.
+ *
+ * @return      The contents of the register.
+ *
+ * @note        C-style Signature:
+ *              u32 XUsbPsu_ReadLpdReg(struct XUsbPsu *InstancePtr, u32 Offset);
+ *
+ ******************************************************************************/
 #define XUsbPsu_ReadLpdReg(Offset) \
 	Xil_In32(LPD_BASE_ADDRESS + (u32)(Offset))
 
 /*****************************************************************************/
 /**
-*
-* Write a LPD register of the USBPS8 device.
-*
-* @param       Offset is the offset of the register to write.
-* @param       Data is the value to write to the register.
-*
-* @return      None.
-*
-* @note        C-style Signature:
-*              void XUsbPsu_WriteLpdReg(struct XUsbPsu *InstancePtr,
-*                                                         u32 Offset,u32 Data);
-*
-******************************************************************************/
+ *
+ * Writes a LPD register of the USBPS8 device.
+ *
+ * @param[in] Offset Offset of the register to write.
+ * @param[in] Data Value to write to the register.
+ *
+ * @note        C-style Signature:
+ *              void XUsbPsu_WriteLpdReg(struct XUsbPsu *InstancePtr,
+ *                                                         u32 Offset,u32 Data);
+ *
+ ******************************************************************************/
 #define XUsbPsu_WriteLpdReg(Offset, Data) \
 	Xil_Out32(LPD_BASE_ADDRESS + (u32)(Offset), (u32)(Data))
 

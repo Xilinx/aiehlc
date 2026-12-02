@@ -1,36 +1,38 @@
 /******************************************************************************
-* Copyright (C) 2010 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (C) 2022 - 2023 Advanced Micro Devices, Inc. All rights reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2010 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (C) 2022 - 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+#ifndef XEMACPS_BDRING_H
+/** @brief Include guard for the EmacPs BD ring header. */
+#define XEMACPS_BDRING_H
 
 /*****************************************************************************/
 /**
-*
-* @file xemacps_bdring.h
-* @addtogroup emacps Overview
-* @{
-*
-* The Xiline EmacPs Buffer Descriptor ring driver. This is part of EmacPs
-* DMA functionalities.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who  Date     Changes
-* ----- ---- -------- -------------------------------------------------------
-* 1.00a wsy  01/10/10 First release
-* 2.1   srt  07/15/14 Add support for Zynq Ultrascale Mp architecture.
-* 3.0   kvn  02/13/15 Modified code for MISRA-C:2012 compliance.
-* 3.6   rb   09/08/17 HwCnt variable (in XEmacPs_BdRing structure) is
-*		      changed to volatile.
-*
-* </pre>
-*
-******************************************************************************/
-
-#ifndef XEMACPS_BDRING_H	/* prevent curcular inclusions */
-#define XEMACPS_BDRING_H	/* by using protection macros */
+ *
+ * @file xemacps_bdring.h
+ * @addtogroup emacps Overview
+ * @{
+ *
+ * @brief Defines buffer descriptor ring structures and APIs for EmacPs.
+ * The Xiline EmacPs Buffer Descriptor ring driver. This is part of EmacPs
+ * DMA functionalities.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who  Date     Changes
+ * ----- ---- -------- -------------------------------------------------------
+ * 1.00a wsy  01/10/10 First release
+ * 2.1   srt  07/15/14 Add support for Zynq Ultrascale Mp architecture.
+ * 3.0   kvn  02/13/15 Modified code for MISRA-C:2012 compliance.
+ * 3.6   rb   09/08/17 HwCnt variable (in XEmacPs_BdRing structure) is
+ *		      changed to volatile.
+ *
+ * </pre>
+ *
+ ******************************************************************************/
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,93 +72,93 @@ typedef struct {
 
 /*****************************************************************************/
 /**
-* Use this macro at initialization time to determine how many BDs will fit
-* in a BD list within the given memory constraints.
-*
-* The results of this macro can be provided to XEmacPs_BdRingCreate().
-*
-* @param Alignment specifies what byte alignment the BDs must fall on and
-*        must be a power of 2 to get an accurate calculation (32, 64, 128,...)
-* @param Bytes is the number of bytes to be used to store BDs.
-*
-* @return Number of BDs that can fit in the given memory area
-*
-* @note
-* C-style signature:
-*    u32 XEmacPs_BdRingCntCalc(u32 Alignment, u32 Bytes)
-*
-******************************************************************************/
+ * @brief Uses this macro at initialization time to determine how many BDs will fit.
+ * in a BD list within the given memory constraints.
+ *
+ * The results of this macro can be provided to XEmacPs_BdRingCreate().
+ *
+ * @param[in] Alignment specifies what byte alignment the BDs must fall on and
+ *        must be a power of 2 to get an accurate calculation (32, 64, 128,...)
+ * @param[in] Bytes is the number of bytes to be used to store BDs.
+ *
+ * @return Number of BDs that can fit in the given memory area
+ *
+ * @note
+ * C-style signature:
+ *    u32 XEmacPs_BdRingCntCalc(u32 Alignment, u32 Bytes)
+ *
+ ******************************************************************************/
 #define XEmacPs_BdRingCntCalc(Alignment, Bytes)                    \
     (u32)((Bytes) / (sizeof(XEmacPs_Bd)))
 
 /*****************************************************************************/
 /**
-* Use this macro at initialization time to determine how many bytes of memory
-* is required to contain a given number of BDs at a given alignment.
-*
-* @param Alignment specifies what byte alignment the BDs must fall on. This
-*        parameter must be a power of 2 to get an accurate calculation (32, 64,
-*        128,...)
-* @param NumBd is the number of BDs to calculate memory size requirements for
-*
-* @return The number of bytes of memory required to create a BD list with the
-*         given memory constraints.
-*
-* @note
-* C-style signature:
-*    u32 XEmacPs_BdRingMemCalc(u32 Alignment, u32 NumBd)
-*
-******************************************************************************/
+ * @brief Uses this macro at initialization time to determine how many bytes of memory.
+ * is required to contain a given number of BDs at a given alignment.
+ *
+ * @param[in] Alignment specifies what byte alignment the BDs must fall on. This
+ *        parameter must be a power of 2 to get an accurate calculation (32, 64,
+ *        128,...)
+ * @param[in] NumBd is the number of BDs to calculate memory size requirements for
+ *
+ * @return The number of bytes of memory required to create a BD list with the
+ *         given memory constraints.
+ *
+ * @note
+ * C-style signature:
+ *    u32 XEmacPs_BdRingMemCalc(u32 Alignment, u32 NumBd)
+ *
+ ******************************************************************************/
 #define XEmacPs_BdRingMemCalc(Alignment, NumBd)                    \
     (u32)(sizeof(XEmacPs_Bd) * (NumBd))
 
 /****************************************************************************/
 /**
-* Return the total number of BDs allocated by this channel with
-* XEmacPs_BdRingCreate().
-*
-* @param  RingPtr is the DMA channel to operate on.
-*
-* @return The total number of BDs allocated for this channel.
-*
-* @note
-* C-style signature:
-*    u32 XEmacPs_BdRingGetCnt(XEmacPs_BdRing* RingPtr)
-*
-*****************************************************************************/
+ * @brief Returns the total number of BDs allocated by this channel with.
+ * XEmacPs_BdRingCreate().
+ *
+ * @param[out] RingPtr is the DMA channel to operate on.
+ *
+ * @return The total number of BDs allocated for this channel.
+ *
+ * @note
+ * C-style signature:
+ *    u32 XEmacPs_BdRingGetCnt(XEmacPs_BdRing* RingPtr)
+ *
+ *****************************************************************************/
 #define XEmacPs_BdRingGetCnt(RingPtr) ((RingPtr)->AllCnt)
 
 /****************************************************************************/
 /**
-* Return the number of BDs allocatable with XEmacPs_BdRingAlloc() for pre-
-* processing.
-*
-* @param  RingPtr is the DMA channel to operate on.
-*
-* @return The number of BDs currently allocatable.
-*
-* @note
-* C-style signature:
-*    u32 XEmacPs_BdRingGetFreeCnt(XEmacPs_BdRing* RingPtr)
-*
-*****************************************************************************/
+ * @brief Returns the number of BDs allocatable with XEmacPs_BdRingAlloc() for pre-.
+ * processing.
+ *
+ * @param[out] RingPtr is the DMA channel to operate on.
+ *
+ * @return The number of BDs currently allocatable.
+ *
+ * @note
+ * C-style signature:
+ *    u32 XEmacPs_BdRingGetFreeCnt(XEmacPs_BdRing* RingPtr)
+ *
+ *****************************************************************************/
 #define XEmacPs_BdRingGetFreeCnt(RingPtr)   ((RingPtr)->FreeCnt)
 
 /****************************************************************************/
 /**
-* Return the next BD from BdPtr in a list.
-*
-* @param  RingPtr is the DMA channel to operate on.
-* @param  BdPtr is the BD to operate on.
-*
-* @return The next BD in the list relative to the BdPtr parameter.
-*
-* @note
-* C-style signature:
-*    XEmacPs_Bd *XEmacPs_BdRingNext(XEmacPs_BdRing* RingPtr,
-*                                      XEmacPs_Bd *BdPtr)
-*
-*****************************************************************************/
+ * @brief Returns the next BD from BdPtr in a list.
+ *
+ * @param[out] RingPtr is the DMA channel to operate on.
+ * @param[out] BdPtr is the BD to operate on.
+ *
+ * @return The next BD in the list relative to the BdPtr parameter.
+ *
+ * @note
+ * C-style signature:
+ *    XEmacPs_Bd *XEmacPs_BdRingNext(XEmacPs_BdRing* RingPtr,
+ *                                      XEmacPs_Bd *BdPtr)
+ *
+ *****************************************************************************/
 #define XEmacPs_BdRingNext(RingPtr, BdPtr)                           \
     (((UINTPTR)((void *)(BdPtr)) >= (RingPtr)->HighBdAddr) ?                     \
     (XEmacPs_Bd*)((void*)(RingPtr)->BaseBdAddr) :                              \
@@ -164,19 +166,19 @@ typedef struct {
 
 /****************************************************************************/
 /**
-* Return the previous BD from BdPtr in the list.
-*
-* @param  RingPtr is the DMA channel to operate on.
-* @param  BdPtr is the BD to operate on
-*
-* @return The previous BD in the list relative to the BdPtr parameter.
-*
-* @note
-* C-style signature:
-*    XEmacPs_Bd *XEmacPs_BdRingPrev(XEmacPs_BdRing* RingPtr,
-*                                      XEmacPs_Bd *BdPtr)
-*
-*****************************************************************************/
+ * @brief Returns the previous BD from BdPtr in the list.
+ *
+ * @param[out] RingPtr is the DMA channel to operate on.
+ * @param[out] BdPtr is the BD to operate on
+ *
+ * @return The previous BD in the list relative to the BdPtr parameter.
+ *
+ * @note
+ * C-style signature:
+ *    XEmacPs_Bd *XEmacPs_BdRingPrev(XEmacPs_BdRing* RingPtr,
+ *                                      XEmacPs_Bd *BdPtr)
+ *
+ *****************************************************************************/
 #define XEmacPs_BdRingPrev(RingPtr, BdPtr)                           \
     (((UINTPTR)(BdPtr) <= (RingPtr)->BaseBdAddr) ?                     \
     (XEmacPs_Bd*)(RingPtr)->HighBdAddr :                              \
@@ -211,6 +213,5 @@ void XEmacPs_BdRingPtrReset(XEmacPs_BdRing * RingPtr, void *virtaddrloc);
 }
 #endif
 
-
-#endif /* end of protection macros */
 /** @} */
+#endif /* end of protection macros */

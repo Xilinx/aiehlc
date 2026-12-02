@@ -1,75 +1,75 @@
 /******************************************************************************
-* Copyright (c) 2015 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All rights reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2015 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /*****************************************************************************/
 /**
-*
-* @file xil_exception.h
-*
-* This header file contains ARM Cortex A53,A9,R5 specific exception related APIs.
-* For exception related functions that can be used across all Xilinx supported
-* processors, please use xil_exception.h.
-*
-* @addtogroup arm_exception_apis ARM Processor Exception Handling
-* @{
-* ARM processors specific exception related APIs for cortex A53,A9 and R5 can
-* utilized for enabling/disabling IRQ, registering/removing handler for
-* exceptions or initializing exception vector table with null handler.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who      Date     Changes
-* ----- -------- -------- -----------------------------------------------
-* 5.2	pkp  	 28/05/15 First release
-* 6.0   mus      27/07/16 Consolidated file for a53,a9 and r5 processors
-* 6.7   mna      26/04/18 Add API Xil_GetExceptionRegisterHandler.
-* 6.7   asa      18/05/18 Update signature of API Xil_GetExceptionRegisterHandler.
-* 7.0   mus      01/03/19 Tweak Xil_ExceptionEnableMask and
-*                         Xil_ExceptionDisableMask macros to support legacy
-*                         examples for Cortexa72 EL3 exception level.
-* 7.3   mus      04/15/20 Added Xil_EnableNestedInterrupts and
-*                         Xil_DisableNestedInterrupts macros for ARMv8.
-*                         For Cortexa72, these macro's would not be supported
-*                         at EL3, as Cortexa72 is using GIC-500(GICv3),  which
-*                         triggeres only FIQ at EL3. Fix for CR#1062506
-* 7.6   mus      09/17/21 Updated flag checking to fix warning reported with
-*                         -Wundef compiler option CR#1110261
-* 7.7   mus      01/31/22 Few of the #defines in xil_exception.h in are treated
-*                         in different way based on "versal" flag. In existing
-*                         flow, this flag is defined only in xparameters.h and
-*                         BSP compiler flags, it is not defined in application
-*                         compiler flags. So, including xil_exception.h in
-*                         application source file, without including
-*                         xparameters.h results  in incorrect behavior.
-*                         Including xparameters.h in xil_exception.h to avoid
-*                         such issues. It fixes CR#1120498.
-* 8.0  mus       02/24/22 Updated few macros to support legacy driver examples
-*                         for CortexR52. This is needed, as by default scugic
-*                         driver configures interrupts as group0 and CortexR52
-*                         GIC triggers FIQ for group0 interrupts.
-* 8.0  sk	 03/02/22 Define XExc_VectorTableEntry structure to fix
-* 			  misra_c_2012_rule_5_6 violation.
-* 8.0  sk	 03/02/22 Add XExc_VectorTable as extern to fix misra_c_2012_
-* 			  rule_8_4 violation.
-* 8.1  asa       02/12/23 Updated data abort and prefetch abort fault
-*                         status reporting for ARMv7.
-*						  Updated Sync and SError fault status reporting
-*						  for ARMv8.
-* </pre>
-*
-******************************************************************************/
+ *
+ * @file xil_exception.h
+ *
+ * This header file contains ARM Cortex A53,A9,R5 specific exception related APIs.
+ * For exception related functions that can be used across all Xilinx supported
+ * processors, please use xil_exception.h.
+ *
+ * @addtogroup arm_exception_apis ARM Processor Exception Handling
+ * @{
+ * ARM processors specific exception related APIs for cortex A53,A9 and R5 can
+ * utilized for enabling/disabling IRQ, registering/removing handler for
+ * exceptions or initializing exception vector table with null handler.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who      Date     Changes
+ * ----- -------- -------- -----------------------------------------------
+ * 5.2	pkp  	 28/05/15 First release
+ * 6.0   mus      27/07/16 Consolidated file for a53,a9 and r5 processors
+ * 6.7   mna      26/04/18 Add API Xil_GetExceptionRegisterHandler.
+ * 6.7   asa      18/05/18 Update signature of API Xil_GetExceptionRegisterHandler.
+ * 7.0   mus      01/03/19 Tweak Xil_ExceptionEnableMask and
+ *                         Xil_ExceptionDisableMask macros to support legacy
+ *                         examples for Cortexa72 EL3 exception level.
+ * 7.3   mus      04/15/20 Added Xil_EnableNestedInterrupts and
+ *                         Xil_DisableNestedInterrupts macros for ARMv8.
+ *                         For Cortexa72, these macro's would not be supported
+ *                         at EL3, as Cortexa72 is using GIC-500(GICv3),  which
+ *                         triggers only FIQ at EL3. Fix for CR#1062506
+ * 7.6   mus      09/17/21 Updated flag checking to fix warning reported with
+ *                         -Wundef compiler option CR#1110261
+ * 7.7   mus      01/31/22 Few of the defines in xil_exception.h in are treated
+ *                         in different way based on "versal" flag. In existing
+ *                         flow, this flag is defined only in xparameters.h and
+ *                         BSP compiler flags, it is not defined in application
+ *                         compiler flags. So, including xil_exception.h in
+ *                         application source file, without including
+ *                         xparameters.h results  in incorrect behavior.
+ *                         Including xparameters.h in xil_exception.h to avoid
+ *                         such issues. It fixes CR#1120498.
+ * 8.0  mus       02/24/22 Updated few macros to support legacy driver examples
+ *                         for CortexR52. This is needed, as by default scugic
+ *                         driver configures interrupts as group0 and CortexR52
+ *                         GIC triggers FIQ for group0 interrupts.
+ * 8.0  sk	 03/02/22 Define XExc_VectorTableEntry structure to fix
+ * 			  misra_c_2012_rule_5_6 violation.
+ * 8.0  sk	 03/02/22 Add XExc_VectorTable as extern to fix misra_c_2012_
+ * 			  rule_8_4 violation.
+ * 8.1  asa       02/12/23 Updated data abort and prefetch abort fault
+ *                         status reporting for ARMv7.
+ *						  Updated Sync and SError fault status reporting
+ *						  for ARMv8.
+ * 9.6   ml   10/01/26 Fix doxygen 1.15.0 and compliance checker warnings
+ * </pre>
+ *
+ ******************************************************************************/
+
+#ifndef XIL_EXCEPTION_H
+#define XIL_EXCEPTION_H
 
 /**
  *@cond nocomments
  */
-
-#ifndef XIL_EXCEPTION_H /* prevent circular inclusions */
-#define XIL_EXCEPTION_H /* by using protection macros */
-
 /***************************** Include Files ********************************/
 
 #include "xil_types.h"
@@ -261,10 +261,9 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 /**
 * @brief	Enable Exceptions.
 *
-* @param	Mask: Value for enabling the exceptions.
+* @param[in]	Mask: Value for enabling the exceptions.
 *
-* @return	None.
-*
+
 * @note		If bit is 0, exception is enabled.
 *			C-Style signature: void Xil_ExceptionEnableMask(Mask)
 *
@@ -292,10 +291,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 /**
 * @brief	Enable the IRQ exception.
 *
-* @return   None.
-*
-* @note     None.
-*
+
 ******************************************************************************/
 #if (defined (versal) && !defined(ARMR5) && EL3)
 #define Xil_ExceptionEnable() \
@@ -309,10 +305,9 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 /**
 * @brief	Disable Exceptions.
 *
-* @param	Mask: Value for disabling the exceptions.
+* @param[in]	Mask: Value for disabling the exceptions.
 *
-* @return	None.
-*
+
 * @note		If bit is 1, exception is disabled.
 *			C-Style signature: Xil_ExceptionDisableMask(Mask)
 *
@@ -339,10 +334,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 /**
 * Disable the IRQ exception.
 *
-* @return   None.
-*
-* @note     None.
-*
+
 ******************************************************************************/
 #define Xil_ExceptionDisable() \
 		Xil_ExceptionDisableMask(XIL_EXCEPTION_IRQ)
@@ -356,8 +348,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 *			configured to run at EL3. Reason is, Cortex-A72 is coupled
 *			with GIC-500(GICv3 specifications) and it triggers only FIQ at EL3.
 *
-* @return   None.
-*
+
 * @note     This macro is supposed to be used from interrupt handlers. In the
 *			interrupt handler the interrupts are disabled by default (I bit
 *			is set as 1). To allow nesting of interrupts, this macro should be
@@ -384,8 +375,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 *			macro is defined for Cortex-A53 64 bit mode BSP configured to run
 *			at EL3.
 *
-* @return   None.
-*
+
 * @note     This macro is meant to be called in the interrupt service routines.
 *			This macro cannot be used independently. It can only be used when
 *			nesting of interrupts have been enabled by using the macro
@@ -410,8 +400,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 *			macro is defined for Cortex-A53 64 bit mode and Cortex-A72 64 bit
 *			BSP configured to run at EL1 NON SECURE
 *
-* @return   None.
-*
+
 * @note     This macro is supposed to be used from interrupt handlers. In the
 *			interrupt handler the interrupts are disabled by default (I bit
 *			is set as 1). To allow nesting of interrupts, this macro should be
@@ -438,8 +427,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 *			macro is defined for Cortex-A53 64 bit mode and Cortex-A72 64 bit
 *			BSP configured to run at EL1 NON SECURE
 *
-* @return   None.
-*
+
 * @note     This macro is meant to be called in the interrupt service routines.
 *			This macro cannot be used independently. It can only be used when
 *			nesting of interrupts have been enabled by using the macro
@@ -463,8 +451,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 * @brief	Enable nested interrupts by clearing the I and F bits in CPSR. This
 * 			API is defined for cortex-a9 and cortex-r5.
 *
-* @return   None.
-*
+
 * @note     This macro is supposed to be used from interrupt handlers. In the
 *			interrupt handler the interrupts are disabled by default (I and F
 *			are 1). To allow nesting of interrupts, this macro should be
@@ -489,8 +476,7 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 * @brief	Disable the nested interrupts by setting the I and F bits. This API
 *			is defined for cortex-a9 and cortex-r5.
 *
-* @return   None.
-*
+
 * @note     This macro is meant to be called in the interrupt service routines.
 *			This macro cannot be used independently. It can only be used when
 *			nesting of interrupts have been enabled by using the macro
@@ -512,10 +498,20 @@ extern XExc_VectorTableEntry XExc_VectorTable[];
 
 /************************** Function Prototypes *****************************/
 
+/**
+ * @brief Register a handler for a specific exception.
+ * @param[in] Exception_id Exception vector identifier.
+ * @param[in] Handler      Pointer to the exception handler function.
+ * @param[in] Data         Pointer to data passed to the handler.
+ */
 extern void Xil_ExceptionRegisterHandler(u32 Exception_id,
 					 Xil_ExceptionHandler Handler,
 					 void *Data);
 
+/**
+ * @brief Remove the handler for a specific exception (restores stub handler).
+ * @param[in] Exception_id Exception vector identifier.
+ */
 extern void Xil_ExceptionRemoveHandler(u32 Exception_id);
 extern void Xil_GetExceptionRegisterHandler(u32 Exception_id,
 					Xil_ExceptionHandler *Handler, void **Data);
@@ -526,7 +522,7 @@ extern void Xil_ExceptionInit(void);
 }
 #endif /* __cplusplus */
 
-#endif /* XIL_EXCEPTION_H */
 /**
 * @} End of "addtogroup arm_exception_apis".
 */
+#endif /* XIL_EXCEPTION_H */

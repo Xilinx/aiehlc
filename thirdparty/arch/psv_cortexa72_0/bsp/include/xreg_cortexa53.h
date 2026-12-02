@@ -1,30 +1,31 @@
 /******************************************************************************
-* Copyright (c) 2014 - 2021 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2014 - 2021 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2023 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /*****************************************************************************/
 /**
-*
-* @file xreg_cortexa53.h
-*
-* This header file contains definitions for using inline assembler code. It is
-* written specifically for the GNU compiler.
-*
-* All of the ARM Cortex A53 GPRs, SPRs, and Debug Registers are defined along
-* with the positions of the bits within the registers.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who      Date     Changes
-* ----- -------- -------- -----------------------------------------------
-* 5.00 	pkp  05/29/14 First release
-* 8.1   mus  02/20/23 Added #defines related to CPU affinity.
-* </pre>
-*
-******************************************************************************/
+ *
+ * @file xreg_cortexa53.h
+ *
+ * This header file contains definitions for using inline assembler code. It is
+ * written specifically for the GNU compiler.
+ *
+ * All of the ARM Cortex A53 GPRs, SPRs, and Debug Registers are defined along
+ * with the positions of the bits within the registers.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who      Date     Changes
+ * ----- -------- -------- -----------------------------------------------
+ * 5.00 	pkp  05/29/14 First release
+ * 8.1   mus  02/20/23 Added defines related to CPU affinity.
+ * 9.6   ml   10/01/26 Fix doxygen 1.15.0 and compliance checker warnings
+ * </pre>
+ *
+ ******************************************************************************/
 #ifndef XREG_CORTEXA53_H
 #define XREG_CORTEXA53_H
 

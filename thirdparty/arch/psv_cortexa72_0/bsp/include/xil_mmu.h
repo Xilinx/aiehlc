@@ -1,32 +1,35 @@
 /******************************************************************************
-* Copyright (c) 2014 - 2021 Xilinx, Inc.  All rights reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2014 - 2021 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /*****************************************************************************/
 /**
-* @file xil_mmu.h
-*
-* @addtogroup a53_64_mmu_apis Cortex A53 64bit Processor MMU Handling
-*
-* MMU function equip users to modify default memory attributes of MMU table as
-* per the need.
-*
-* @{
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who  Date     Changes
-* ----- ---- -------- ---------------------------------------------------
-* 5.00 	pkp  05/29/14 First release
-* </pre>
-*
-* @note
-*
-* None.
-*
-******************************************************************************/
+ * @file xil_mmu.h
+ *
+ * @addtogroup a53_64_mmu_apis Cortex A53 64bit Processor MMU Handling
+ *
+ * MMU function equip users to modify default memory attributes of MMU table as
+ * per the need.
+ *
+ * @{
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who  Date     Changes
+ * ----- ---- -------- ---------------------------------------------------
+ * 5.00 	pkp  05/29/14 First release
+ * 9.01  bl   10/11/23 Add API Xil_MemMap
+ * 9.6   ml   10/01/26 Fix doxygen 1.15.0 and compliance checker warnings
+ * </pre>
+ *
+ * @note
+ *
+ * None.
+ *
+ ******************************************************************************/
 
 #ifndef XIL_MMU_H
 #define XIL_MMU_H
@@ -82,7 +85,14 @@ extern "C" {
  *@endcond
  */
 
+/**
+ * @brief Set TLB attributes for a given address.
+ * @param[in] Addr   Virtual address for which TLB attributes are to be set.
+ * @param[in] attrib Attribute bits to configure for the address.
+ */
 void Xil_SetTlbAttributes(UINTPTR Addr, u64 attrib);
+/** @brief Map a physical address range to virtual address space. */
+void *Xil_MemMap(UINTPTR PhysAddr, size_t size, u32 flags);
 
 #ifdef __cplusplus
 }

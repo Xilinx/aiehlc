@@ -1,43 +1,43 @@
 /******************************************************************************
-* Copyright (c) 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All rights reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /*****************************************************************************/
 /**
-*
-* @file xpm_counter.h
-*
-* @addtogroup armv8_event_counter_apis ARMv8-A Event Counters Functions
-*
-* ARMv8 event counter functions can be utilized to configure and control
-* the ARMv8-A based processor's performance monitor events.
-* ARMv8-A Performance Monitor has 6 event counters which can be used to
-* count a variety of events described in ARMv8-A TRM. The xpm_counter.h file
-* defines configurations XPM_CNTRCFGx which can be used to program the event
-* counters to count a set of events.
-*
-*
-* @{
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who  Date     Changes
-* ----- ---- -------- -----------------------------------------------
-* 8.0   mus  06/13/22 Initial version
-* 8.2   asa  02/23/23 Add PMU macros for A53, A72 and A78.
-* 9.0   ml   03/03/23 Added description to fix doxygen warnings.
-* </pre>
-*
-******************************************************************************/
+ *
+ * @file xpm_counter.h
+ *
+ * @addtogroup armv8_event_counter_apis ARMv8-A Event Counters Functions
+ *
+ * ARMv8 event counter functions can be utilized to configure and control
+ * the ARMv8-A based processor's performance monitor events.
+ * ARMv8-A Performance Monitor has 6 event counters which can be used to
+ * count a variety of events described in ARMv8-A TRM. The xpm_counter.h file
+ * defines configurations XPM_CNTRCFGx which can be used to program the event
+ * counters to count a set of events.
+ *
+ * @{
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who  Date     Changes
+ * ----- ---- -------- -----------------------------------------------
+ * 8.0   mus  06/13/22 Initial version
+ * 8.2   asa  02/23/23 Add PMU macros for A53, A72 and A78.
+ * 9.0   ml   03/03/23 Added description to fix doxygen warnings.
+ * 9.6   ml   10/01/26 Fix doxygen 1.15.0 and compliance checker warnings
+ * </pre>
+ *
+ ******************************************************************************/
+
+#ifndef XPMCOUNTER_H
+#define XPMCOUNTER_H
 
 /**
  *@cond nocomments
  */
-
-#ifndef XPMCOUNTER_H /**< prevent circular inclusions */
-#define XPMCOUNTER_H /**< by using protection macros */
 
 /***************************** Include Files ********************************/
 
@@ -280,8 +280,7 @@ void Xpm_SleepPerfCounter(u32 delay, u64 frequency);
 }
 #endif
 
-#endif
-
 /**
 * @} End of "addtogroup armv8_event_counter_apis".
 */
+#endif

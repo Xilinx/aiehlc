@@ -1,105 +1,64 @@
 /******************************************************************************
-* Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2023 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /****************************************************************************/
 /**
-*
-* @file xusbpsu.h
-* @addtogroup usbpsu Overview
-* @{
-* @details
-*
-* This section explains the implementation of functions of USBPSU driver.
-* This driver supports both USB high-speed and super-speed features for USB
-* peripheral mode.
-*
-* The definitions for endpoints is included by the xusbps_endpoint.c, which
-* is implementing the endpoint functions and by xusbps_intr.c.
-*
-* <b>Initialization & Configuration</b>
-*
-* The XUsbPsu_Config structure is used by the driver to configure itself.
-* Fields inside this structure are properties of XUsbPsu based on its hardware
-* build.
-*
-* To support multiple runtime loading and initialization strategies employed
-* by various operating systems, the driver instance can be initialized in the
-* following way:
-*
-*   - XUsbPsu_CfgInitialize(InstancePtr, CfgPtr, EffectiveAddr) - Uses a
-*	 configuration structure provided by the caller. If running in a system
-*	 with address translation, the parameter EffectiveAddr should be the
-* 	 virtual address.
-*
-* <b>Endpoint Support</b>
-*
-* This driver supports control, bulk, interrupt and ISO endpoint and its
-* applications like mass-storage, HID, audio and composite, etc. Based on
-* user application configuration set by the application.
-*
-* <b>Interrupts</b>
-*
-* The driver defaults to no interrupts at initialization such that interrupts
-* must be enabled if desired. An interrupt is generated for one of the
-* following conditions.
-*
-* - Disconnect Detected Event Enable
-* - USB Reset Enable
-* - Connection Done Enable
-* - Link State Change Event Enable
-* - Wakeup Event Enable
-*
-* The SetupInterruptSystem function setups the interrupt system such that
-* interrupts can occur. This function is application specific since the actual
-* system may or may not have an interrupt controller.
-*
-* <pre>
-*
-* MODIFICATION HISTORY:
-*
-* Ver   Who    Date     Changes
-* ----- -----  -------- -----------------------------------------------------
-* 1.0   sg    06/06/16 First release
-* 1.1   sg    10/24/16 Update for backward compatibility
-*                      Added XUsbPsu_IsSuperSpeed function in xusbpsu.c
-* 1.2   mn    01/20/17 removed unnecessary declaration of
-*                      XUsbPsu_SetConfiguration in xusbpsu.h
-* 1.2   mn    01/30/17 Corrected InstancePtr->UnalignedTx with
-*                      Ept->UnalignedTx in xusbpsu_controltransfers.c
-* 1.2   mus   02/10/17 Updated data structures to fix compilation errors for IAR
-*                      compiler
-*       ms    03/17/17 Added readme.txt file in examples folder for doxygen
-*                      generation.
-*       ms    04/10/17 Modified filename tag to include the file in doxygen
-*                      examples.
-* 1.4	bk    12/01/18 Modify USBPSU driver code to fit USB common example code
-*		       for all USB IPs.
-*	myk   12/01/18 Added hibernation support for device mode
-*	vak   22/01/18 Added changes for supporting microblaze platform
-*	vak   13/03/18 Moved the setup interrupt system calls from driver to
-*		       example.
-*	vak   24/09/18 Added EnableSuperSpeed in XUsbPsu_Config for speed
-*	               negotiation at the time of connection to Host
-* 1.5	vak   02/06/19 Added "xusbpsu_endpoint.h" header
-* 1.5	vak   03/25/19 Fixed incorrect data_alignment pragma directive for IAR
-* 1.6	pm    22/07/19 Removed coverity warnings
-* 1.7	pm    14/11/19 Updated number of TRB to improve performance
-* 	pm    03/23/20 Restructured the code for more readability and modularity
-*	pm    03/14/20 Added clocking support
-* 1.8	pm    24/07/20 Fixed MISRA-C and Coverity warnings
-* 1.9	pm    03/21/21 Fixed doxygen warnings
-* 1.10	pm    08/30/21 Update MACRO to fix plm compilation warnings
-* 1.13	pm    01/05/23 Added "xil_util.h" header to use polling logic API
-* 1.14	pm    21/06/23 Added support for system device-tree flow.
-*
-* </pre>
-*
-*****************************************************************************/
+ *
+ * @file xusbpsu.h
+ * @addtogroup usbpsu_api USBPSU APIs
+ * @{
+ * @details
+ *
+ * <pre>
+ *
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who    Date     Changes
+ * ----- -----  -------- -----------------------------------------------------
+ * 1.0   sg    06/06/16 First release
+ * 1.1   sg    10/24/16 Update for backward compatibility
+ *                      Added XUsbPsu_IsSuperSpeed function in xusbpsu.c
+ * 1.2   mn    01/20/17 removed unnecessary declaration of
+ *                      XUsbPsu_SetConfiguration in xusbpsu.h
+ * 1.2   mn    01/30/17 Corrected InstancePtr->UnalignedTx with
+ *                      Ept->UnalignedTx in xusbpsu_controltransfers.c
+ * 1.2   mus   02/10/17 Updated data structures to fix compilation errors for IAR
+ *                      compiler
+ *       ms    03/17/17 Added readme.txt file in examples folder for doxygen
+ *                      generation.
+ *       ms    04/10/17 Modified filename tag to include the file in doxygen
+ *                      examples.
+ * 1.4	bk    12/01/18 Modify USBPSU driver code to fit USB common example code
+ *		       for all USB IPs.
+ *	myk   12/01/18 Added hibernation support for device mode
+ *	vak   22/01/18 Added changes for supporting microblaze platform
+ *	vak   13/03/18 Moved the setup interrupt system calls from driver to
+ *		       example.
+ *	vak   24/09/18 Added EnableSuperSpeed in XUsbPsu_Config for speed
+ *	               negotiation at the time of connection to Host
+ * 1.5	vak   02/06/19 Added "xusbpsu_endpoint.h" header
+ * 1.5	vak   03/25/19 Fixed incorrect data_alignment pragma directive for IAR
+ * 1.6	pm    22/07/19 Removed coverity warnings
+ * 1.7	pm    14/11/19 Updated number of TRB to improve performance
+ * 	pm    03/23/20 Restructured the code for more readability and modularity
+ *	pm    03/14/20 Added clocking support
+ * 1.8	pm    24/07/20 Fixed MISRA-C and Coverity warnings
+ * 1.9	pm    03/21/21 Fixed doxygen warnings
+ * 1.10	pm    08/30/21 Update MACRO to fix plm compilation warnings
+ * 1.13	pm    01/05/23 Added "xil_util.h" header to use polling logic API
+ * 1.14	pm    21/06/23 Added support for system device-tree flow.
+ * 1.15  ml    11/16/23 Fix compilation errors reported with -std=c2x compiler flag
+ * 1.15  np    26/03/24 Add doxygen and editorial fixes
+ * 1.16   dn    17/05/24 Fix compilation error
+ * 1.20  ml   22/09/26 Fixed doxygen 1.15.0 and compliance checker warnings.
+ * </pre>
+ *
+ *****************************************************************************/
 #ifndef XUSBPSU_H  /* Prevent circular inclusions */
-#define XUSBPSU_H  /**< by using protection macros  */
+#define XUSBPSU_H
 
 #ifdef __cplusplus
 extern "C" {
@@ -130,7 +89,7 @@ extern "C" {
 #endif
 
 #ifndef SDT
-#ifdef __MICROBLAZE__
+#if defined(__MICROBLAZE__) && !defined(XPAR_XILTIMER_ENABLED)
 #include "microblaze_sleep.h"
 #endif
 #endif
@@ -209,10 +168,9 @@ extern "C" {
 /* HWPARAMS3 */
 #define XUSBPSU_NUM_IN_EPS_MASK		((u32)0x0000001FU << (u32)18U) /**< Number of Device Mode Active IN Endpoints mask */
 #define XUSBPSU_NUM_EPS_MASK		((u32)0x0000003FU << (u32)12U) /**< Number of Device Mode Endpoints mask */
-#define XUSBPSU_NUM_EPS(p)		(((u32)(p) &		\
-		(XUSBPSU_NUM_EPS_MASK)) >> (u32)12) /**< Number of Device Mode EP */
-#define XUSBPSU_NUM_IN_EPS(p)		(((u32)(p) &		\
-		(XUSBPSU_NUM_IN_EPS_MASK)) >> (u32)18) /**< Number of Device Mode Active IN Endpoints */
+#define XUSBPSU_NUM_EPS(p) (((u32)(p) & (XUSBPSU_NUM_EPS_MASK)) >> (u32)12) /**< Number of Device Mode EP */
+#define XUSBPSU_NUM_IN_EPS(p)                                                                                          \
+    (((u32)(p) & (XUSBPSU_NUM_IN_EPS_MASK)) >> (u32)18) /**< Number of Device Mode Active IN Endpoints */
 
 /* HWPARAMS7 */
 #define XUSBPSU_RAM1_DEPTH(n)		((n) & 0xFFFFU) /**< depth of RAM1 */
@@ -283,7 +241,7 @@ extern "C" {
 /** @endcond */
 
 /**
- * @param XusbPsuLinkState This typedef defines link state.
+ * @param[in] XusbPsuLinkState This typedef defines link state.
  *
  */
 typedef enum {
@@ -304,7 +262,7 @@ typedef enum {
 } XusbPsuLinkState;	/**< defines link state */
 
 /**
- * @param XusbPsuLinkStateChange This typedef defines link state change.
+ * @param[in] XusbPsuLinkStateChange This typedef defines link state change.
  *
  */
 typedef enum {
@@ -349,10 +307,10 @@ typedef enum {
 
 /**
  * struct XUsbPsu_EvtBuffer - Software Event buffer representation
- * @param BuffAddr: Event Buffer address
- * @param Offset: Event Buffer offset
- * @param Count: Event Buffer count
- * @param Flags: Event Buffer Flag - PENDING /NOT PENDING
+ * @param[in] BuffAddr: Event Buffer address
+ * @param[in] Offset: Event Buffer offset
+ * @param[in] Count: Event Buffer count
+ * @param[in] Flags: Event Buffer Flag - PENDING /NOT PENDING
  */
 struct XUsbPsu_EvtBuffer {
 	void	*BuffAddr;	/**< Event Buffer address */
@@ -363,10 +321,10 @@ struct XUsbPsu_EvtBuffer {
 
 /**
  * struct XUsbPsu_Trb - Transfer Request Block - Hardware format
- * @param BufferPtrLow: Data buffer pointer to low 32 bits
- * @param BufferPtrHigh: Data buffer pointer to high 32-bits
- * @param Size: Buffer Size
- * @param Ctrl: Transfer Request Block Control parameter
+ * @param[in] BufferPtrLow: Data buffer pointer to low 32 bits
+ * @param[in] BufferPtrHigh: Data buffer pointer to high 32-bits
+ * @param[in] Size: Buffer Size
+ * @param[in] Ctrl: Transfer Request Block Control parameter
  */
 #if defined (__ICCARM__)
 #pragma pack(push, 1)
@@ -386,9 +344,9 @@ __attribute__((packed)); /**< Transfer Request Block - Hardware format */
 
 /**
  * struct XUsbPsu_EpParams - Endpoint Parameters
- * @param Param2: Parameter 2
- * @param Param1: Parameter 1
- * @param Param0: Parameter 0
+ * @param[in] Param2: Parameter 2
+ * @param[in] Param1: Parameter 1
+ * @param[in] Param0: Parameter 0
  */
 struct XUsbPsu_EpParams {
 	u32	Param2;		/**< Parameter 2 */
@@ -398,11 +356,11 @@ struct XUsbPsu_EpParams {
 
 /**
  * struct SetupPacket - USB Standard Control Request
- * @param bRequestType: Characteristics of request
- * @param bRequest: Type of request
- * @param wValue: Word-sized field that varies according to request
- * @param wIndex: Used to pass an index or offset
- * @param wLength: Number of bytes to transfer if there is a Data stage
+ * @param[in] bRequestType: Characteristics of request
+ * @param[in] bRequest: Type of request
+ * @param[in] wValue: Word-sized field that varies according to request
+ * @param[in] wIndex: Used to pass an index or offset
+ * @param[in] wLength: Number of bytes to transfer if there is a Data stage
  */
 #if defined (__ICCARM__)
 #pragma pack(push, 1)
@@ -422,24 +380,24 @@ typedef struct {
 
 /**
  * struct XUsbPsu_Ep - Endpoint representation
- * @param Handler: User handler
- * @param EpTrb: TRB used by endpoint
- * @param EpStatus: Flags to represent Endpoint status
- * @param EpSavedState: Endpoint status saved at the time of hibernation
- * @param RequestedBytes: RequestedBytes for transfer
- * @param BytesTxed: Actual Bytes transferred
- * @param Interval: Data transfer service interval
- * @param TrbEnqueue: number of TRB enqueue
- * @param TrbDequeue: number of TRB dequeue
- * @param MaxSize: Size of endpoint
- * @param CurUf: current microframe
- * @param BufferPtr: Buffer location
- * @param ResourceIndex: Resource Index assigned to Endpoint by core
- * @param PhyEpNum: Physical Endpoint Number in core
- * @param UsbEpNum: USB Endpoint Number
- * @param Type: Type of Endpoint - Control/BULK/INTERRUPT/ISOC
- * @param Direction: Direction - EP_DIR_OUT/EP_DIR_IN
- * @param UnalignedTx: Unaligned Tx flag - 0/1
+ * @param[in] Handler: User handler
+ * @param[in] EpTrb: TRB used by endpoint
+ * @param[in] EpStatus: Flags to represent Endpoint status
+ * @param[in] EpSavedState: Endpoint status saved at the time of hibernation
+ * @param[in] RequestedBytes: RequestedBytes for transfer
+ * @param[in] BytesTxed: Actual Bytes transferred
+ * @param[in] Interval: Data transfer service interval
+ * @param[in] TrbEnqueue: number of TRB enqueue
+ * @param[in] TrbDequeue: number of TRB dequeue
+ * @param[in] MaxSize: Size of endpoint
+ * @param[in] CurUf: current microframe
+ * @param[in] BufferPtr: Buffer location
+ * @param[in] ResourceIndex: Resource Index assigned to Endpoint by core
+ * @param[in] PhyEpNum: Physical Endpoint Number in core
+ * @param[in] UsbEpNum: USB Endpoint Number
+ * @param[in] Type: Type of Endpoint - Control/BULK/INTERRUPT/ISOC
+ * @param[in] Direction: Direction - EP_DIR_OUT/EP_DIR_IN
+ * @param[in] UnalignedTx: Unaligned Tx flag - 0/1
  */
 struct XUsbPsu_Ep {
 	void (*Handler)(void *, u32, u32);
@@ -448,10 +406,9 @@ struct XUsbPsu_Ep {
 	 *   and received for OUT Ep
 	 */
 #if defined (__ICCARM__)
-#pragma data_alignment = 64
-	struct XUsbPsu_Trb EpTrb[NO_OF_TRB_PER_EP + 1U]; /**< One extra Trb is
-							  * for Link Trb
-							  */
+    struct XUsbPsu_Trb EpTrb[NO_OF_TRB_PER_EP + 1U] __attribute__((aligned(64))); /**< One extra Trb is
+                                                                                   * for Link Trb
+                                                                                   */
 #else
 	struct XUsbPsu_Trb EpTrb[NO_OF_TRB_PER_EP + 1U] ALIGNMENT_CACHELINE;
 	/**< TRB used by endpoint
@@ -484,25 +441,24 @@ struct XUsbPsu_Ep {
 
 /**
  * struct XUsbPsu_Config - Configuration information for the USB
- * @param DeviceId: Unique ID of controller
- * @param BaseAddress: Core register base address
- * @param IsCacheCoherent: Describes whether Cache Coherent or not
- * @param EnableSuperSpeed: Set to enable super speed support
- * @param RefClk: Input clocks
+ * @param[in] DeviceId: Unique ID of controller
+ * @param[in] BaseAddress: Core register base address
+ * @param[in] IsCacheCoherent: Describes whether Cache Coherent or not
+ * @param[in] EnableSuperSpeed: Set to enable super speed support
+ * @param[in] RefClk: Input clocks
  */
 typedef struct {
 #ifndef SDT
 	u16 DeviceId;		/**< Unique ID of controller */
 #else
-	char *Name;
+    char *Name; /**< Unique name of controller. */
 #endif
 	UINTPTR BaseAddress;	/**< Core register base address */
 	u8 IsCacheCoherent;	/**< Describes whether Cache Coherent or not */
 	u8 EnableSuperSpeed;	/**< Set to enable super speed support */
 #ifdef SDT
-	u16 IntrId[3];	/** Bits[11:0] Interrupt-id Bits[15:12] trigger type */
-	/** level flags */
-	UINTPTR IntrParent; /** Bit[0] Interrupt parent type Bit[64/32:1] */
+    u16 IntrId[3];      /**< Bits[11:0] Interrupt-id Bits[15:12] trigger type */
+    UINTPTR IntrParent; /**< Bit[0] Interrupt parent type Bit[64/32:1] */
 #endif
 #if defined (XCLOCKING)
 	u32 RefClk;		/**< Input clocks */
@@ -513,9 +469,9 @@ typedef XUsbPsu_Config Usb_Config; /**< typedef configuration structure */
 
 /**
  * struct Usb_DevData - Application device data
- * @param Speed: device speed - full/low/high/super
- * @param State: device state
- * @param PrivateData: USB device application data
+ * @param[in] Speed: device speed - full/low/high/super
+ * @param[in] State: device state
+ * @param[in] PrivateData: USB device application data
  */
 struct Usb_DevData {
 	u8 Speed; /**< USB device data speed */
@@ -529,49 +485,47 @@ struct Usb_DevData {
  */
 /**
  * struct XUsbPsu - USB Device Controller representation
- * @param SetupData: Setup data packet
- * @param Ep0_Trb: TRB for control transfers
- * @param ConfigPtr: Configuration info pointer
- * @param eps: Endpoints array
- * @param Evt: Usb event buffer
- * @param EpParams: Endpoint Parameters
- * @param BaseAddress: Core register base address
- * @param DevDescSize: Device descriptor size
- * @param ConfigDescSize: Config descriptor size
- * @param AppData: Application data
- * @param *Chapter9: USB Chapter9 function handler
- * @param *ResetIntrHandler: Reset function handler
- * @param *DisconnectIntrHandler: Disconnect function handler
- * @param *DevDesc: Device descriptor pointer
- * @param *ConfigDesc: Config descriptor pointer
- * @param EventBuffer: Event buffer array
- * @param NumOutEps: Number of out endpoints
- * @param NumInEps: Number of in endpoint
- * @param ControlDir: Control endpoint direction
- * @param IsInTestMode: USB test mode flag
- * @param TestMode:  Test Mode
- * @param Ep0State: Control EP state
- * @param LinkState: USB link state
- * @param UnalignedTx: Unaligned transfer flag
- * @param IsConfigDone: Flag - Check config is done or not
- * @param IsThreeStage: USB three stage communication
- * @param IsHibernated: Flag - Hibernated state
- * @param HasHibernation: Has hibernation support
- * @param *data_ptr: pointer for storing applications data
+ * @param[in] SetupData: Setup data packet
+ * @param[in] Ep0_Trb: TRB for control transfers
+ * @param[in] ConfigPtr: Configuration info pointer
+ * @param[in] eps: Endpoints array
+ * @param[in] Evt: Usb event buffer
+ * @param[in] EpParams: Endpoint Parameters
+ * @param[in] BaseAddress: Core register base address
+ * @param[in] DevDescSize: Device descriptor size
+ * @param[in] ConfigDescSize: Config descriptor size
+ * @param[in] AppData: Application data
+ * @param[in] *Chapter9: USB Chapter9 function handler
+ * @param[in] *ResetIntrHandler: Reset function handler
+ * @param[in] *DisconnectIntrHandler: Disconnect function handler
+ * @param[in] *DevDesc: Device descriptor pointer
+ * @param[in] *ConfigDesc: Config descriptor pointer
+ * @param[in] EventBuffer: Event buffer array
+ * @param[in] NumOutEps: Number of out endpoints
+ * @param[in] NumInEps: Number of in endpoint
+ * @param[in] ControlDir: Control endpoint direction
+ * @param[in] IsInTestMode: USB test mode flag
+ * @param[in] TestMode:  Test Mode
+ * @param[in] Ep0State: Control EP state
+ * @param[in] LinkState: USB link state
+ * @param[in] UnalignedTx: Unaligned transfer flag
+ * @param[in] IsConfigDone: Flag - Check config is done or not
+ * @param[in] IsThreeStage: USB three stage communication
+ * @param[in] IsHibernated: Flag - Hibernated state
+ * @param[in] HasHibernation: Has hibernation support
+ * @param[in] *data_ptr: pointer for storing applications data
  */
 struct XUsbPsu {
 #if defined (__ICCARM__)
-#pragma data_alignment = 64
-	SetupPacket SetupData;	/**< Setup data packet */
-#pragma data_alignment = 64
-	struct XUsbPsu_Trb Ep0_Trb;	/**< TRB for control transfers */
+    SetupPacket SetupData __attribute__((aligned(64)));      /**< Setup Packet buffer */
+    struct XUsbPsu_Trb Ep0_Trb __attribute__((aligned(64))); /**< TRB for control transfers */
 #else
 	SetupPacket SetupData ALIGNMENT_CACHELINE;
 	/**< Setup Packet buffer */
-	struct XUsbPsu_Trb Ep0_Trb ALIGNMENT_CACHELINE;
+    struct XUsbPsu_Trb Ep0_Trb ALIGNMENT_CACHELINE;
+    /**< TRB for control transfers */
 #endif
-	/**< TRB for control transfers */
-	XUsbPsu_Config *ConfigPtr;	/**< Configuration info pointer */
+    XUsbPsu_Config *ConfigPtr;	/**< Configuration info pointer */
 	struct XUsbPsu_Ep eps[XUSBPSU_ENDPOINTS_NUM]; /**< Endpoints */
 	struct XUsbPsu_EvtBuffer Evt;	/**< Usb event buffer */
 	struct XUsbPsu_EpParams EpParams; /**< Endpoint Parameters */
@@ -588,8 +542,8 @@ struct XUsbPsu {
 	void *DevDesc;		/**< Device descriptor pointer */
 	void *ConfigDesc;	/**< Config descriptor pointer */
 #if defined(__ICCARM__)
-#pragma data_alignment = XUSBPSU_EVENT_BUFFERS_SIZE
-	u8 EventBuffer[XUSBPSU_EVENT_BUFFERS_SIZE]; /**< Event buffer array */
+    u8 EventBuffer[XUSBPSU_EVENT_BUFFERS_SIZE]
+        __attribute__((aligned(XUSBPSU_EVENT_BUFFERS_SIZE))); /**< Event buffer array */
 #else
 	u8 EventBuffer[XUSBPSU_EVENT_BUFFERS_SIZE]
 	__attribute__((aligned(XUSBPSU_EVENT_BUFFERS_SIZE)));
@@ -612,9 +566,9 @@ struct XUsbPsu {
 
 /**
  * struct XUsbPsu_Event_Type - Device Endpoint Events type
- * @param : Device specific event
- * @param : Event types
- * @param : Reserved, not used
+ * @param[in] : Device specific event
+ * @param[in] : Event types
+ * @param[in] : Reserved, not used
  */
 #if defined (__ICCARM__)
 #pragma pack(push, 1)
@@ -631,9 +585,9 @@ struct XUsbPsu_Event_Type {
 #endif
 /**
  * struct XUsbPsu_event_depvt - Device Endpoint Events
- * @param Is_EpEvt: indicates this is an endpoint event
- * @param endpoint_number: number of the endpoint
- * @param endpoint_event: The event we have:
+ * @param[in] Is_EpEvt: indicates this is an endpoint event
+ * @param[in] endpoint_number: number of the endpoint
+ * @param[in] endpoint_event: The event we have:
  *	0x00	- Reserved
  *	0x01	- XferComplete
  *	0x02	- XferInProgress
@@ -642,10 +596,10 @@ struct XUsbPsu_Event_Type {
  *	0x05	- Reserved
  *	0x06	- StreamEvt
  *	0x07	- EPCmdCmplt
- * @param Reserved11_10: Reserved, don't use.
- * @param Status: Indicates the status of the event. Refer to databook for
+ * @param[in] Reserved11_10: Reserved, don't use.
+ * @param[in] Status: Indicates the status of the event. Refer to databook for
  *	more information.
- * @param Parameters: Parameters of the current event. Refer to databook for
+ * @param[in] Parameters: Parameters of the current event. Refer to databook for
  *	more information.
  */
 #if defined (__ICCARM__)
@@ -666,9 +620,9 @@ struct XUsbPsu_Event_Epevt {
 #endif
 /**
  * struct XUsbPsu_event_devt - Device Events
- * @param Is_DevEvt: indicates this is a non-endpoint event
- * @param Device_Event: indicates it's a device event. Should read as 0x00
- * @param Type: indicates the type of device event.
+ * @param[in] Is_DevEvt: indicates this is a non-endpoint event
+ * @param[in] Device_Event: indicates it's a device event. Should read as 0x00
+ * @param[in] Type: indicates the type of device event.
  *	0	- DisconnEvt
  *	1	- USBRst
  *	2	- ConnectDone
@@ -682,9 +636,9 @@ struct XUsbPsu_Event_Epevt {
  *	10	- CmdCmplt
  *	11	- EvntOverflow
  *	12	- VndrDevTstRcved
- * @param Reserved15_12: Reserved, not used
- * @param Event_Info: Information about this event
- * @param Reserved31_25: Reserved, not used
+ * @param[in] Reserved15_12: Reserved, not used
+ * @param[in] Event_Info: Information about this event
+ * @param[in] Reserved31_25: Reserved, not used
  */
 #if defined (__ICCARM__)
 #pragma pack(push, 1)
@@ -704,10 +658,10 @@ struct XUsbPsu_Event_Devt {
 #endif
 /**
  * struct XUsbPsu_event_gevt - Other Core Events
- * @param one_bit: indicates this is a non-endpoint event (not used)
- * @param device_event: indicates it's (0x03) Carkit or (0x04) I2C event.
- * @param phy_port_number: self-explanatory
- * @param reserved31_12: Reserved, not used.
+ * @param[in] one_bit: indicates this is a non-endpoint event (not used)
+ * @param[in] device_event: indicates it's (0x03) Carkit or (0x04) I2C event.
+ * @param[in] phy_port_number: self-explanatory
+ * @param[in] reserved31_12: Reserved, not used.
  */
 #if defined (__ICCARM__)
 #pragma pack(push, 1)
@@ -725,11 +679,11 @@ struct XUsbPsu_Event_Gevt {
 #endif
 /**
  * union XUsbPsu_event - representation of Event Buffer contents
- * @param Raw: raw 32-bit event
- * @param Type: type of the event
- * @param Epevt: Device Endpoint Event
- * @param Devt: Device Event
- * @param Gevt: Global Event
+ * @param[in] Raw: raw 32-bit event
+ * @param[in] Type: type of the event
+ * @param[in] Epevt: Device Endpoint Event
+ * @param[in] Devt: Device Event
+ * @param[in] Gevt: Global Event
  */
 union XUsbPsu_Event {
 	u32				Raw;	/**< raw 32-bit event */
@@ -749,7 +703,7 @@ extern XUsbPsu_Config XUsbPsu_ConfigTable[]; /**< Configuration table */
 								 * aligned
 								 */
 #else
-#define IS_ALIGNED(x, a)	(((x) & ((typeof(x))(a) - 1U)) == 0U)
+#define IS_ALIGNED(x, a) (((x) & ((__typeof__(x))(a) - 1U)) == 0U)
 /**< parameter aligned */
 #endif
 
@@ -760,11 +714,9 @@ extern XUsbPsu_Config XUsbPsu_ConfigTable[]; /**< Configuration table */
  */
 
 #else
-#define roundup(x, y) (                                 \
-		(((x) + (u32)((typeof(y))(y) - 1U)) / \
-		 (u32)((typeof(y))(y))) * \
-		(u32)((typeof(y))(y))               \
-		      )	/**< roundup value based on input parameter */
+#define roundup(x, y)                                                                                                  \
+    ((((x) + (u32)((__typeof__(y))(y) - 1U)) / (u32)((__typeof__(y))(y))) *                                            \
+     (u32)((__typeof__(y))(y))) /**< roundup value based on input parameter */
 #endif
 #define DECLARE_DEV_DESC(Instance, desc)			\
 	(Instance).DevDesc = &(desc); 					\
@@ -777,18 +729,16 @@ extern XUsbPsu_Config XUsbPsu_ConfigTable[]; /**< Configuration table */
 
 /*****************************************************************************/
 /**
-* @brief
-*
-* This function returns the data pointer of driver instance.
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance to be
-*		worked on.
-*
-* @return	data pointer of driver instance.
-*
-* @note		None.
-*
-******************************************************************************/
+ * @brief
+ *
+ * Returns the data pointer of driver instance.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance to be
+ *		worked on.
+ *
+ * @return	data pointer of driver instance.
+ *
+ ******************************************************************************/
 static inline void *XUsbPsu_get_drvdata(struct XUsbPsu *InstancePtr)
 {
 	return InstancePtr->data_ptr;
@@ -796,19 +746,15 @@ static inline void *XUsbPsu_get_drvdata(struct XUsbPsu *InstancePtr)
 
 /*****************************************************************************/
 /**
-* @brief
-*
-* This function set driver data from driver like speed/state..
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance to be
-*		worked on.
-* @param	data is a void pointer
-*
-* @return	None.
-*
-* @note		None.
-*
-******************************************************************************/
+ * @brief
+ *
+ * Sets driver data from driver like speed/state.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance to be
+ *		worked on.
+ * @param[in] data Void pointer
+ *
+ ******************************************************************************/
 static inline void XUsbPsu_set_drvdata(struct XUsbPsu *InstancePtr,
 				       void *data)
 {
@@ -817,19 +763,15 @@ static inline void XUsbPsu_set_drvdata(struct XUsbPsu *InstancePtr,
 
 /*****************************************************************************/
 /**
-* @brief
-*
-* This function is used as chapter 9 interrupt handler.
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance to be
-*		worked on.
-* @param	func USB Chapter9 function handler
-*
-* @return	None.
-*
-* @note		None.
-*
-******************************************************************************/
+ * @brief
+ *
+ * This function is used as chapter 9 interrupt handler.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance to be
+ *		worked on.
+ * @param[in] func USB Chapter9 function handler
+ *
+ ******************************************************************************/
 static inline void XUsbPsu_set_ch9handler(
 	struct XUsbPsu *InstancePtr,
 	void (*func)(struct Usb_DevData *, SetupPacket *))
@@ -839,19 +781,15 @@ static inline void XUsbPsu_set_ch9handler(
 
 /*****************************************************************************/
 /**
-* @brief
-*
-* This function handles USB resets.
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance to be
-*		worked on.
-* @param	func USB Reset function handler
-*
-* @return	None.
-*
-* @note		None.
-*
-******************************************************************************/
+ * @brief
+ *
+ * Handles USB resets.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance to be
+ *		worked on.
+ * @param[in] func USB Reset function handler.
+ *
+ ******************************************************************************/
 static inline void XUsbPsu_set_rsthandler(
 	struct XUsbPsu *InstancePtr,
 	void (*func)(struct Usb_DevData *))
@@ -861,19 +799,15 @@ static inline void XUsbPsu_set_rsthandler(
 
 /*****************************************************************************/
 /**
-* @brief
-*
-* This function is used as disconnect interrupt handler.
-*
-* @param	InstancePtr is a pointer to the XUsbPsu instance to be
-*		worked on.
-* @param	func USB Disconnect function handler
-*
-* @return	None.
-*
-* @note		None.
-*
-******************************************************************************/
+ * @brief
+ *
+ * This function is used as disconnect interrupt handler.
+ *
+ * @param[in] InstancePtr Pointer to the XUsbPsu instance to be
+ *		worked on.
+ * @param[in] func USB disconnect function handler
+ *
+ ******************************************************************************/
 static inline void XUsbPsu_set_disconnect(
 	struct XUsbPsu *InstancePtr,
 	void (*func)(struct Usb_DevData *))

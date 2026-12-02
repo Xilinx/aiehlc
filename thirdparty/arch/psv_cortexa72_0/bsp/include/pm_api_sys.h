@@ -1,8 +1,8 @@
 /******************************************************************************
-* Copyright (c) 2018 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023, Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2018 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (C) 2022 - 2026, Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /**
  * @file pm_api_sys.h
@@ -63,8 +63,8 @@ typedef struct XPm_Ntfier {
 	 *  event-driven notifications)
 	 */
 	void (*const callback)(struct XPm_Ntfier* const notifier);
-	u32 node; /**< Node argument (the node to receive notifications about) */
-	u32 event;	/**< Event argument (the event type to receive notifications about) */
+    const u32 node; /**< Node argument (the node to receive notifications about) */
+    u32 event;	/**< Event argument (the event type to receive notifications about) */
 	u32 received_event;	/**< Event received from PLM) */
 	u32 flags;	/**< Flags */
 	/**
@@ -94,6 +94,7 @@ extern struct pm_acknowledge pm_ack;
 XStatus XPm_InitXilpm(XIpiPsu *IpiInst);
 enum XPmBootStatus XPm_GetBootStatus(void);
 XStatus XPm_GetChipID(u32* IDCode, u32 *Version);
+XStatus XPm_GetVidPowerState(const u32 RailId, u32 *PowerState);
 XStatus XPm_GetApiVersion(u32 *Version);
 XStatus XPm_RequestNode(const u32 DeviceId, const u32 Capabilities,
 			const u32 QoS, const u32 Ack);
@@ -135,8 +136,6 @@ XStatus XPm_SelfSuspend(const u32 DeviceId, const u32 Latency, const u8 State,
 XStatus XPm_RequestWakeUp(const u32 TargetDevId, const u8 SetAddress,
 			  const u64 Address, const u32 Ack);
 void XPm_SuspendFinalize(void);
-XStatus XPm_RequestSuspend(const u32 TargetSubsystemId, const u32 Ack,
-			   const u32 Latency, const u32 State);
 XStatus XPm_AbortSuspend(const enum XPmAbortReason Reason);
 XStatus XPm_ForcePowerDown(const u32 TargetDevId, const u32 Ack);
 XStatus XPm_SystemShutdown(const u32 Type, const u32 SubType);
@@ -152,6 +151,12 @@ XStatus XPm_InitFinalize(void);
 XStatus XPm_RegisterNotifier(XPm_Notifier* const Notifier);
 XStatus XPm_UnregisterNotifier(XPm_Notifier* const Notifier);
 void XPm_NotifyCb(const u32 Node, const u32 Event, const u32 Oppoint);
+
+#if defined(XPM_SUPPORT) && (__aarch64__) && (EL1_NONSECURE == 1)
+void XPm_HandlePmNotification(void);
+XStatus XPm_RegisterSgi(u32 SgiNum);
+XStatus XPm_UnregisterSgi(void);
+#endif
 
 void XPm_InitSuspendCb(const enum XPmSuspendReason Reason,
 		       const u32 Latency, const u32 State, const u32 Timeout);

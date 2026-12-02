@@ -1,176 +1,118 @@
 /******************************************************************************
-* Copyright (C) 2013 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
-
-/*****************************************************************************/
-/**
-*
-* @file xsdps.h
-* @addtogroup sdps Overview
-* @{
-* @details
-*
-* This section explains the implementation of the XSdPs driver.
-* See xsdps.h for a detailed description of the device and driver.
-*
-* This driver is used initialize read from and write to the SD card.
-* Features such as switching bus width to 4-bit and switching to high speed,
-* changing clock frequency, block size etc. are supported.
-* SD 2.0 uses 1/4 bus width and speeds of 25/50KHz. Initialization, however
-* is done using 1-bit bus width and 400KHz clock frequency.
-* SD commands are classified as broadcast and addressed. Commands can be
-* those with response only (using only command line) or
-* response + data (using command and data lines).
-* Only one command can be sent at a time. During a data transfer however,
-* when dsta lines are in use, certain commands (which use only the command
-* line) can be sent, most often to obtain status.
-* This driver does not support multi card slots at present.
-*
-* <b>Initialization & Configuration</b>
-*
-* This includes initialization on the host controller side to select
-* clock frequency, bus power and default transfer related parameters.
-* The default voltage is 3.3V.
-* On the SD card side, the initialization and identification state diagram is
-* implemented. This resets the card, gives it a unique address/ID and
-* identifies key card related specifications.
-*
-* <b>Data transfer</b>
-*
-* The SD card is put in transfer state to read from or write to it.
-* The default block size is 512 bytes and if supported,
-* default bus width is 4-bit and bus speed is High speed.
-* The read and write functions are implemented in polled mode using ADMA2.
-*
-* At any point, when key parameters such as block size or
-* clock/speed or bus width are modified, this driver takes care of
-* maintaining the same selection on host and card.
-* All error bits in host controller are monitored by the driver and in the
-* event one of them is set, driver will clear the interrupt status and
-* communicate failure to the upper layer.
-*
-* <b>File system use</b>
-*
-* This driver can be used with xilffs library to read and write files to SD.
-* (Please refer to procedure in diskio.c). The file system read/write example
-* in polled mode can used for reference.
-*
-* There is no example for using SD driver without file system at present.
-* However, the driver can be used without the file system. The glue layer
-* in filesystem can be used as reference for the same. The block count
-* passed to the read/write function in one call is limited by the ADMA2
-* descriptor table and hence care will have to be taken to call read/write
-* API's in a loop for large file sizes.
-*
-* Interrupt mode is not supported because it offers no improvement when used
-* with file system.
-*
-* <b>eMMC support</b>
-*
-* SD driver supports SD and eMMC based on the "enable MMC" parameter in SDK.
-* The features of eMMC supported by the driver will depend on those supported
-* by the host controller. The current driver supports read/write on eMMC card
-* using 4-bit and high speed mode currently.
-*
-* Features not supported include - card write protect, password setting,
-* lock/unlock, interrupts, SDMA mode, programmed I/O mode and
-* 64-bit addressed ADMA2, erase/pre-erase commands.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who    Date     Changes
-* ----- ---    -------- -----------------------------------------------
-* 1.00a hk/sg  10/17/13 Initial release
-* 2.0   hk      03/07/14 Version number revised.
-* 2.1   hk     04/18/14 Increase sleep for eMMC switch command.
-*                       Add sleep for microblaze designs. CR# 781117.
-* 2.2   hk     07/28/14 Make changes to enable use of data cache.
-* 2.3   sk     09/23/14 Send command for relative card address
-*                       when re-initialization is done.CR# 819614.
-*						Use XSdPs_Change_ClkFreq API whenever changing
-*						clock.CR# 816586.
-* 2.4	sk	   12/04/14 Added support for micro SD without
-* 						WP/CD. CR# 810655.
-*						Checked for DAT Inhibit mask instead of CMD
-* 						Inhibit mask in Cmd Transfer API.
-*						Added Support for SD Card v1.0
-* 2.5 	sg		07/09/15 Added SD 3.0 features
-*       kvn     07/15/15 Modified the code according to MISRAC-2012.
-* 2.6   sk     10/12/15 Added support for SD card v1.0 CR# 840601.
-* 2.7   sk     11/24/15 Considered the slot type befoe checking CD/WP pins.
-*       sk     12/10/15 Added support for MMC cards.
-*              01/08/16 Added workaround for issue in auto tuning mode
-*                       of SDR50, SDR104 and HS200.
-*       sk     02/16/16 Corrected the Tuning logic.
-*       sk     03/01/16 Removed Bus Width check for eMMC. CR# 938311.
-* 2.8   sk     04/20/16 Added new workaround for auto tuning.
-*              05/03/16 Standard Speed for SD to 19MHz in ZynqMPSoC. CR#951024
-* 3.0   sk     06/09/16 Added support for mkfs to calculate sector count.
-*       sk     07/16/16 Added support for UHS modes.
-*       sk     07/07/16 Used usleep API for both arm and microblaze.
-*       sk     07/16/16 Added Tap delays accordingly to different SD/eMMC
-*                       operating modes.
-*       sk     08/13/16 Removed sleep.h from xsdps.h as a temporary fix for
-*                       CR#956899.
-* 3.1   mi     09/07/16 Removed compilation warnings with extra compiler flags.
-*       sk     10/13/16 Reduced the delay during power cycle to 1ms as per spec
-*       sk     10/19/16 Used emmc_hwreset pin to reset eMMC.
-*       sk     11/07/16 Enable Rst_n bit in ext_csd reg if not enabled.
-*       sk     11/16/16 Issue DLL reset at 31 iteration to load new zero value.
-* 3.2   sk     11/30/16 Modified the voltage switching sequence as per spec.
-*       sk     02/01/17 Added HSD and DDR mode support for eMMC.
-*       sk     02/01/17 Consider bus width parameter from design for switching
-*       vns    02/09/17 Added ARMA53_32 support for ZynqMP CR#968397
-*       sk     03/20/17 Add support for EL1 non-secure mode.
-* 3.3   mn     05/17/17 Add support for 64bit DMA addressing
-* 	mn     08/07/17 Modify driver to support 64-bit DMA in arm64 only
-*       mn     08/17/17 Enabled CCI support for A53 by adding cache coherency
-*                       information.
-*       mn     09/06/17 Resolved compilation errors with IAR toolchain
-* 3.6   mn     08/01/18 Add support for using 64Bit DMA with 32-Bit Processor
-* 3.7   mn     02/01/19 Add support for idling of SDIO
-* 3.8   mn     04/12/19 Modified TapDelay code for supporting ZynqMP and Versal
-*       mn     09/17/19 Modified ADMA handling API for 32bit and 64bit addresses
-* 3.9   mn     03/03/20 Restructured the code for more readability and modularity
-*       mn     03/16/20 Move XSdPs_Select_Card API to User APIs
-* 3.10  mn     06/05/20 Check Transfer completion separately from XSdPs_Read and
-*                       XSdPs_Write APIs
-*       mn     06/05/20 Modified code for SD Non-Blocking Read support
-* 3.11  sk     12/01/20 Tap programming sequence updates like disable OTAPEN
-*                       always, write zero to tap register for zero tap value.
-*       sk     12/07/20 Fix eMMC DDR52 mode write/read issue.
-*       sk     12/17/20 Removed checking platform specific SD macros and used
-*                       Baseaddress instead.
-* 3.12  sk     01/28/21 Added support for non-blocking write.
-*       sk     02/12/21 Fix the issue in reading CID and CSD.
-*       sk     04/08/21 Fixed doxygen warnings in all source files.
-*       sk     05/25/21 Fix the compilation issue in Cortex-A72 + EL1_NS by
-*                       removing the DLL reset logic (Dead code for Versal).
-* 3.13  sk     08/10/21 Limit the SD operating frequency to 19MHz for Versal.
-* 3.14  sk     10/22/21 Add support for Erase feature.
-*       sk     11/29/21 Fix compilation warnings reported with "-Wundef" flag.
-*       sk     01/10/22 Add support to read slot_type parameter.
-* 4.0   sk     02/25/22 Add support for eMMC5.1.
-*       sk     04/07/22 Add support to read custom tap delay values from design
-*                       for SD/eMMC.
-*       sk     06/03/22 Fix issue in internal clock divider calculation logic.
-* 4.1   sk     11/10/22 Add SD/eMMC Tap delay support for Versal Net.
-* 4.1   sa     01/03/23 Report error if Transfer size is greater than 2MB.
-* 4.1	sa     12/19/22 Enable eMMC HS400 mode for Versal Net.
-* 	sa     01/25/23	Use instance structure to store DMA descriptor tables.
-* 4.2   ro     06/12/23 Added support for system device-tree flow.
-* 4.2   ap     08/09/23 Reordered XSdPs_FrameCmd XSdPs_Identify_UhsMode functions
-*
-* </pre>
-*
-******************************************************************************/
-
+ * Copyright (C) 2013 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 #ifndef SDPS_H_
 #define SDPS_H_
+
+/*****************************************************************************/
+/**
+ *
+ * @file xsdps.h
+ * @addtogroup sdps Overview
+ * @{
+ * @brief Provides the interface of the XSdPs SD/eMMC host controller driver.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who    Date     Changes
+ * ----- ---    -------- -----------------------------------------------
+ * 1.00a hk/sg  10/17/13 Initial release
+ * 2.0   hk      03/07/14 Version number revised.
+ * 2.1   hk     04/18/14 Increase sleep for eMMC switch command.
+ *                       Add sleep for microblaze designs. CR# 781117.
+ * 2.2   hk     07/28/14 Make changes to enable use of data cache.
+ * 2.3   sk     09/23/14 Send command for relative card address
+ *                       when re-initialization is done.CR# 819614.
+ *						Use XSdPs_Change_ClkFreq API whenever changing
+ *						clock.CR# 816586.
+ * 2.4	sk	   12/04/14 Added support for micro SD without
+ * 						WP/CD. CR# 810655.
+ *						Checked for DAT Inhibit mask instead of CMD
+ * 						Inhibit mask in Cmd Transfer API.
+ *						Added Support for SD Card v1.0
+ * 2.5 	sg		07/09/15 Added SD 3.0 features
+ *       kvn     07/15/15 Modified the code according to MISRAC-2012.
+ * 2.6   sk     10/12/15 Added support for SD card v1.0 CR# 840601.
+ * 2.7   sk     11/24/15 Considered the slot type befoe checking CD/WP pins.
+ *       sk     12/10/15 Added support for MMC cards.
+ *              01/08/16 Added workaround for issue in auto tuning mode
+ *                       of SDR50, SDR104 and HS200.
+ *       sk     02/16/16 Corrected the Tuning logic.
+ *       sk     03/01/16 Removed Bus Width check for eMMC. CR# 938311.
+ * 2.8   sk     04/20/16 Added new workaround for auto tuning.
+ *              05/03/16 Standard Speed for SD to 19MHz in ZynqMPSoC. CR#951024
+ * 3.0   sk     06/09/16 Added support for mkfs to calculate sector count.
+ *       sk     07/16/16 Added support for UHS modes.
+ *       sk     07/07/16 Used usleep API for both arm and microblaze.
+ *       sk     07/16/16 Added Tap delays accordingly to different SD/eMMC
+ *                       operating modes.
+ *       sk     08/13/16 Removed sleep.h from xsdps.h as a temporary fix for
+ *                       CR#956899.
+ * 3.1   mi     09/07/16 Removed compilation warnings with extra compiler flags.
+ *       sk     10/13/16 Reduced the delay during power cycle to 1ms as per spec
+ *       sk     10/19/16 Used emmc_hwreset pin to reset eMMC.
+ *       sk     11/07/16 Enable Rst_n bit in ext_csd reg if not enabled.
+ *       sk     11/16/16 Issue DLL reset at 31 iteration to load new zero value.
+ * 3.2   sk     11/30/16 Modified the voltage switching sequence as per spec.
+ *       sk     02/01/17 Added HSD and DDR mode support for eMMC.
+ *       sk     02/01/17 Consider bus width parameter from design for switching
+ *       vns    02/09/17 Added ARMA53_32 support for ZynqMP CR#968397
+ *       sk     03/20/17 Add support for EL1 non-secure mode.
+ * 3.3   mn     05/17/17 Add support for 64bit DMA addressing
+ * 	mn     08/07/17 Modify driver to support 64-bit DMA in arm64 only
+ *       mn     08/17/17 Enabled CCI support for A53 by adding cache coherency
+ *                       information.
+ *       mn     09/06/17 Resolved compilation errors with IAR toolchain
+ * 3.6   mn     08/01/18 Add support for using 64Bit DMA with 32-Bit Processor
+ * 3.7   mn     02/01/19 Add support for idling of SDIO
+ * 3.8   mn     04/12/19 Modified TapDelay code for supporting ZynqMP and Versal
+ *       mn     09/17/19 Modified ADMA handling API for 32bit and 64bit addresses
+ * 3.9   mn     03/03/20 Restructured the code for more readability and modularity
+ *       mn     03/16/20 Move XSdPs_Select_Card API to User APIs
+ * 3.10  mn     06/05/20 Check Transfer completion separately from XSdPs_Read and
+ *                       XSdPs_Write APIs
+ *       mn     06/05/20 Modified code for SD Non-Blocking Read support
+ * 3.11  sk     12/01/20 Tap programming sequence updates like disable OTAPEN
+ *                       always, write zero to tap register for zero tap value.
+ *       sk     12/07/20 Fix eMMC DDR52 mode write/read issue.
+ *       sk     12/17/20 Removed checking platform specific SD macros and used
+ *                       Baseaddress instead.
+ * 3.12  sk     01/28/21 Added support for non-blocking write.
+ *       sk     02/12/21 Fix the issue in reading CID and CSD.
+ *       sk     04/08/21 Fixed doxygen warnings in all source files.
+ *       sk     05/25/21 Fix the compilation issue in Cortex-A72 + EL1_NS by
+ *                       removing the DLL reset logic (Dead code for Versal).
+ * 3.13  sk     08/10/21 Limit the SD operating frequency to 19MHz for Versal.
+ * 3.14  sk     10/22/21 Add support for Erase feature.
+ *       sk     11/29/21 Fix compilation warnings reported with "-Wundef" flag.
+ *       sk     01/10/22 Add support to read slot_type parameter.
+ * 4.0   sk     02/25/22 Add support for eMMC5.1.
+ *       sk     04/07/22 Add support to read custom tap delay values from design
+ *                       for SD/eMMC.
+ *       sk     06/03/22 Fix issue in internal clock divider calculation logic.
+ * 4.1   sk     11/10/22 Add SD/eMMC Tap delay support for Versal Net.
+ * 4.1   sa     01/03/23 Report error if Transfer size is greater than 2MB.
+ * 4.1	sa     12/19/22 Enable eMMC HS400 mode for Versal Net.
+ * 	sa     01/25/23	Use instance structure to store DMA descriptor tables.
+ * 4.2   ro     06/12/23 Added support for system device-tree flow.
+ * 4.2   ap     08/09/23 Reordered XSdPs_FrameCmd XSdPs_Identify_UhsMode functions
+ * 4.3   ap     10/11/23 Resolved compilation errors with Microblaze RISC-V
+ * 4.3   ap     11/29/23 Add support for Sanitize feature.
+ * 4.3   ap     12/22/23 Add support to read custom HS400 tap delay value from design for eMMC.
+ * 4.4   ht     09/30/24 Fix IAR warnings.
+ * 4.5   sk     10/28/25 Update IsCacheCoherent logic to include EL1_NS mode.
+ * 4.6   vlt    12/30/25 Update Doxygen comments to include SDT flow details.
+ * 4.6   vlt    03/14/26 Updated BaseAddress type from u32 to UINTPTR
+ *                       to support 64-bit addressing.
+ * 4.7   tb     10/01/26 Align Doxygen comments with AMD documentation standards
+ *
+ * </pre>
+ *
+ ******************************************************************************/
 
 #ifdef __cplusplus
 extern "C" {
@@ -242,13 +184,13 @@ extern "C" {
 /**************************** Type Definitions *******************************/
 
 /**
- * This typedef contains configuration information for the device.
+ * @brief Holds the configuration information for the device.
  */
 typedef struct {
 #ifndef SDT
 	u16 DeviceId;			/**< Unique ID  of device */
 #else
-	char *Name;
+    char *Name; /**< Name of the device */
 #endif
 	UINTPTR BaseAddress;		/**< Base address of the device */
 	u32 InputClockHz;		/**< Input clock frequency */
@@ -268,41 +210,50 @@ typedef struct {
 	u32 OTapDly_DDR_Clk50;	/**< Output Tap delay for DDR50 modes */
 	u32 OTapDly_SDR_Clk100;	/**< Input Tap delay for SDR50 modes */
 	u32 OTapDly_SDR_Clk200;	/**< Input Tap delay for SDR104/HS200 modes */
+    u32 OTapDly_DDR_Clk200; /**< Input Tap delay for HS400 modes */
 } XSdPs_Config;
 
 /**
- * ADMA2 32-Bit descriptor table
+ * @brief Describes an entry of the ADMA2 32-bit descriptor table.
  */
+#ifdef __ICCARM__
+#pragma pack(push, 1)
+#endif
 typedef struct {
 	u16 Attribute;		/**< Attributes of descriptor */
 	u16 Length;		/**< Length of current dma transfer */
 	u32 Address;		/**< Address of current dma transfer */
 #ifdef __ICCARM__
-#pragma data_alignment = 32
 } XSdPs_Adma2Descriptor32;
+#pragma pack(pop)
 #else
 }
 __attribute__((__packed__))XSdPs_Adma2Descriptor32;
 #endif
 
 /**
- * ADMA2 64-Bit descriptor table
+ * @brief Describes an entry of the ADMA2 64-bit descriptor table.
  */
+#ifdef __ICCARM__
+#pragma pack(push, 1)
+#endif
 typedef struct {
 	u16 Attribute;		/**< Attributes of descriptor */
 	u16 Length;		/**< Length of current dma transfer */
 	u64 Address;		/**< Address of current dma transfer */
 #ifdef __ICCARM__
-#pragma data_alignment = 32
 } XSdPs_Adma2Descriptor64;
+#pragma pack(pop)
 #else
 }  __attribute__((__packed__))XSdPs_Adma2Descriptor64;
 #endif
 
 /**
- * The XSdPs driver instance data. The user is required to allocate a
- * variable of this type for every SD device in the system. A pointer
- * to a variable of this type is then passed to the driver API functions.
+ * @brief Holds the XSdPs driver instance data.
+ *
+ * The user is required to allocate a variable of this type for every SD
+ * device in the system. A pointer to a variable of this type is then passed
+ * to the driver API functions.
  */
 typedef struct {
 	XSdPs_Config Config;	/**< Configuration structure */
@@ -326,18 +277,12 @@ typedef struct {
 	u32 ITapDelay;		/**< Input Tap Delay */
 	u64 Dma64BitAddr;	/**< 64 Bit DMA Address */
 	u16 TransferMode;	/**< Transfer Mode */
-	u32 SlcrBaseAddr;	/**< SLCR base address*/
-	u8  IsBusy;			/**< Busy Flag*/
-	u32 BlkSize;		/**< Block Size*/
-	u8  IsTuningDone;	/**< Flag to indicate HS200 tuning complete */
-#ifdef __ICCARM__
-#pragma data_alignment = 32
-	XSdPs_Adma2Descriptor32 Adma2_DescrTbl32[32];		/**< ADMA descriptor table 32 Bit */
-	XSdPs_Adma2Descriptor64 Adma2_DescrTbl64[32];		/**< ADMA descriptor table 64 Bit */
-#else
-	XSdPs_Adma2Descriptor32 Adma2_DescrTbl32[32] __attribute__ ((aligned(32)));	/**< ADMA descriptor table 32 Bit */
-	XSdPs_Adma2Descriptor64 Adma2_DescrTbl64[32] __attribute__ ((aligned(32)));	/**< ADMA descriptor table 64 Bit */
-#endif
+    u32 SlcrBaseAddr;   /**< SLCR base address. */
+    u8 IsBusy;          /**< Busy flag. */
+    u32 BlkSize;        /**< Block size. */
+    u8 IsTuningDone;    /**< Flag to indicate HS200 tuning complete */
+    XSdPs_Adma2Descriptor32 Adma2_DescrTbl32[32] __attribute__ ((aligned(32)));	/**< ADMA descriptor table 32 Bit */
+    XSdPs_Adma2Descriptor64 Adma2_DescrTbl64[32] __attribute__((aligned(32)));  /**< ADMA descriptor table 64 Bit */
 } XSdPs;
 
 /***************** Macros (Inline Functions) Definitions *********************/
@@ -351,20 +296,20 @@ typedef struct {
  * other platforms.
  */
 #ifdef versal
-#define SD_HS_MODE_ENABLE	0
+#define SD_HS_MODE_ENABLE 0 /**< SD HS mode disabled for Versal. */
 #else
-#define SD_HS_MODE_ENABLE	1
+#define SD_HS_MODE_ENABLE 1 /**< SD HS mode enabled. */
 #endif
 /** @} */
 
 /**
- * Enable eMMC HS400 mode for Versal Net platform
+ * Enables eMMC HS400 mode for the Versal Net platform.
  */
 #define ENABLE_HS400_MODE
 
 /************************** Variable Definitions *****************************/
 /**
- * XSdPs Configuration Table
+ * @brief Holds the configuration table for each SDPS instance.
  */
 #ifndef SDT
 extern XSdPs_Config XSdPs_ConfigTable[XPAR_XSDPS_NUM_INSTANCES];
@@ -376,7 +321,7 @@ extern XSdPs_Config XSdPs_ConfigTable[];
 #ifndef SDT
 XSdPs_Config *XSdPs_LookupConfig(u16 DeviceId);
 #else
-XSdPs_Config *XSdPs_LookupConfig(u32 BaseAddress);
+XSdPs_Config *XSdPs_LookupConfig(UINTPTR BaseAddress);
 #endif
 s32 XSdPs_CfgInitialize(XSdPs *InstancePtr, XSdPs_Config *ConfigPtr,
 			UINTPTR EffectiveAddr);
@@ -401,10 +346,11 @@ s32 XSdPs_CheckReadTransfer(XSdPs *InstancePtr);
 s32 XSdPs_StartWriteTransfer(XSdPs *InstancePtr, u32 Arg, u32 BlkCnt, u8 *Buff);
 s32 XSdPs_CheckWriteTransfer(XSdPs *InstancePtr);
 s32 XSdPs_Erase(XSdPs *InstancePtr, u32 StartAddr, u32 EndAddr);
+s32 XSdPs_Sanitize(XSdPs *InstancePtr);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* SD_H_ */
+#endif /* SDPS_H_ */
 /** @} */

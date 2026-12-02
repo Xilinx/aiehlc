@@ -1,128 +1,53 @@
 /******************************************************************************
-* Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (C) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (C) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+#ifndef XSYSMONPSV_H_
+#define XSYSMONPSV_H_
 
 /*****************************************************************************/
 /**
-* @file xsysmonpsv.h
-* @addtogroup Overview
-* @{
-*
-* The XSysMon driver supports the Xilinx System Monitor device on Versal
-*
-* The System Monitor device has the following features:
-*               - Measure and monitor up to 160 voltages across the chip
-*               - Automatic alarms based on user defined limis for the
-*                 on-chip supply voltages and temperature.
-*               - Optional interrupt request generation
-*
-*
-* The user should refer to the hardware device specification for detailed
-* information about the device.
-*
-* This header file contains the prototypes of driver functions that can
-* be used to access the System Monitor device.
-*
-*
-* <b> Initialization and Configuration </b>
-*
-* The device driver enables higher layer software (e.g., an application) to
-* communicate to the System Monitor device.
-*
-* XSysMonPsv_CfgInitialize() API is used to initialize the System Monitor
-* device. The user needs to first call the XSysMonPsv_LookupConfig() API which
-* returns the Configuration structure pointer which is passed as a parameter to
-* the XSysMonPsv_CfgInitialize() API.
-*
-*
-* <b>Interrupts</b>
-*
-* The System Monitor device supports interrupt driven mode and the default
-* operation mode is polling mode.
-*
-* This driver does not provide a Interrupt Service Routine (ISR) for the device.
-* It is the responsibility of the application to provide one if needed. Refer to
-* the interrupt example provided with this driver for details on using the
-* device in interrupt mode.
-*
-*
-* <b> Virtual Memory </b>
-*
-* This driver supports Virtual Memory. The RTOS is responsible for calculating
-* the correct device base address in Virtual Memory space.
-*
-*
-* <b> Threads </b>
-*
-* This driver is not thread safe. Any needs for threads or thread mutual
-* exclusion must be satisfied by the layer above this driver.
-*
-*
-* <b> Asserts </b>
-*
-* Asserts are used within all Xilinx drivers to enforce constraints on argument
-* values. Asserts can be turned off on a system-wide basis by defining, at
-* compile time, the NDEBUG identifier. By default, asserts are turned on and it
-* is recommended that users leave asserts on during development.
-*
-*
-* <b> Building the driver </b>
-*
-* The XSysMonPsv driver is composed of several source files. This allows the user
-* to build and link only those parts of the driver that are necessary.
-*
-*
-* <b> Limitations of the driver </b>
-*
-* System Monitor device can be accessed through the JTAG port and the AXI
-* interface. The driver implementation does not support the simultaneous access
-* of the device by both these interfaces. The user has to take care of this
-* situation in the user application code.
-*
-*  <b> Note </b>
-*  For ES1 silicon the temperature alarms are based on comparison of
-*  XSYSMONPSV_DEVICE_TEMP_MAX/MIN with XSYSMONPSV_DEVICE_TEMP_TH_UPPER/LOWER
-*  respectively.
-*  For Production silicon, only supports a single temperature measurement which
-*  is compared with XSYSMONPSV_DEVICE_TEMP_TH_UPPER/LOWER to generate temperature
-*  based alarms.
-*
-*
-*
-* <br><br>
-*
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who    Date     Changes
-* ----- -----  -------- -----------------------------------------------
-* 1.0   aad    02/08/18 First release
-* 1.2   aad    06/14/20 Fixed temperature calculation for negative temp
-* 2.0   aad    07/31/20 Added new APIs to set threshold values, alarm
-*                       config and modes for temperature and voltages.
-*                       Added new interrupt handling structure.
-*       aad    10/12/20 Fixed MISRAC violations
-* 2.1   aad    02/24/21 Added additional documentation to support production
-*                       silicon.
-* 2.2   aad    03/29/21 Added an array that contains the supply names in
-*                       strings.
-* 2.3   aad    04/30/21 Size optimization for PLM code.
-* 2.3   aad    07/26/21 Added doxygen comments.
-* 2.3   aad    09/01/21 Fixed compilation warning.
-* 3.0   cog    03/25/21 Driver Restructure
-* 3.1   cog    04/09/22 Remove GIC standalone related functionality for
-*                       arch64 architecture
-* 4.0   se     10/04/22 Update return value definitions
-*
-* </pre>
-*
-******************************************************************************/
-
-#ifndef XSYSMONPSV_H_ /**< prevent circular inclusions */
-#define XSYSMONPSV_H_ /**< by using protection macros */
+ * @file xsysmonpsv.h
+ * @addtogroup sysmonpsv_api SYSMONPSV APIs
+ * @{
+ *
+ * @brief Declares the System Monitor driver API for AMD Versal devices.
+ *
+ * <br><br>
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who    Date     Changes
+ * ----- -----  -------- -----------------------------------------------
+ * 1.0   aad    02/08/18 First release
+ * 1.2   aad    06/14/20 Fixed temperature calculation for negative temp
+ * 2.0   aad    07/31/20 Added new APIs to set threshold values, alarm
+ *                       config and modes for temperature and voltages.
+ *                       Added new interrupt handling structure.
+ *       aad    10/12/20 Fixed MISRAC violations
+ * 2.1   aad    02/24/21 Added additional documentation to support production
+ *                       silicon.
+ * 2.2   aad    03/29/21 Added an array that contains the supply names in
+ *                       strings.
+ * 2.3   aad    04/30/21 Size optimization for PLM code.
+ * 2.3   aad    07/26/21 Added doxygen comments.
+ * 2.3   aad    09/01/21 Fixed compilation warning.
+ * 3.0   cog    03/25/21 Driver Restructure
+ * 3.1   cog    04/09/22 Remove GIC standalone related functionality for
+ *                       arch64 architecture
+ * 4.0   se     10/04/22 Update return value definitions
+ * 5.0   se     08/01/24 Added new APIs to enable, set and get averaging for
+ *                       voltage supplies and temperature satellites.
+ * 5.2   se     08/24/25 Microblaze support added
+ * 5.4   vn     07/30/26 Fix Doxygen warnings
+ * 5.4   vn     09/29/26 Align Doxygen comments with AMD standards
+ *
+ * </pre>
+ *
+ ******************************************************************************/
 
 #ifdef __cplusplus
 extern "C" {
@@ -138,92 +63,84 @@ extern "C" {
 #if defined (ARMR5) || defined (__aarch64__)
 #include "xscugic.h"
 #endif
+#if defined(PLATFORM_MB) && defined(XIL_INTERRUPT) && defined(SDT)
+#include "xinterrupt_wrap.h"
+#endif
 /**************************** Type Definitions *******************************/
 
-/*@}*/
-
 /**
- * @brief This typedef defines Threshold types.
- * @{
+ * @brief Defines the temperature and supply threshold types.
  */
 typedef enum {
-	XSYSMONPSV_TH_LOWER, /**< Lower Threshold */
-	XSYSMONPSV_TH_UPPER, /**< Upper Threshold */
+    XSYSMONPSV_TH_LOWER, /**< Lower threshold. */
+    XSYSMONPSV_TH_UPPER, /**< Upper threshold. */
 } XSysMonPsv_Threshold;
 
-/*@}*/
-
 /**
- * @name This array contains the names of the supplies
+ * @name Supply name strings
+ *
+ * Holds the names of the supplies enabled in the design.
  * @{
  */
 extern const char *XSysMonPsv_Supply_Arr[]; /**< Names of the supplies
-                                                enabled in the design */
-/*@}*/
+                                             *   enabled in the design. */
+/** @} */
 
 /**
- * @brief This typedef defines value types for voltage readings.
- * @{
+ * @brief Defines the value types for voltage and temperature readings.
  */
 typedef enum {
-	XSYSMONPSV_VAL, /**< Current Value for temperature
-                                         (for production silicon only)
-                                          and supply */
-	XSYSMONPSV_VAL_MIN, /**< Minimum Value reached since
-                                          reset */
-	XSYSMONPSV_VAL_MAX, /**< Maximum Value reached since
-                                          reset */
-	XSYSMONPSV_VAL_VREF_MIN, /**< Minimum value reached for a
-                                          temperature since last VRef */
-	XSYSMONPSV_VAL_VREF_MAX, /**< Maximum value reached for a
-                                          temperature since last VRef */
+    XSYSMONPSV_VAL,          /**< Current value for temperature
+                              *   (production silicon only) and supply. */
+    XSYSMONPSV_VAL_MIN,      /**< Minimum value reached since reset. */
+    XSYSMONPSV_VAL_MAX,      /**< Maximum value reached since reset. */
+    XSYSMONPSV_VAL_VREF_MIN, /**< Minimum value reached for a
+                              *   temperature since last VRef. */
+    XSYSMONPSV_VAL_VREF_MAX, /**< Maximum value reached for a
+                              *   temperature since last VRef. */
 } XSysMonPsv_Val;
 
-/*@}*/
-
 /**
- * @brief This typedef defines types of supply values.
- * @{
+ * @brief Defines the supply value formats.
  */
 typedef enum {
-	XSYSMONPSV_1V_UNIPOLAR, /**< 1V unipolar fmt */
-	XSYSMONPSV_2V_UNIPOLAR, /**< 2V unipolar fmt */
-	XSYSMONPSV_4V_UNIPOLAR, /**< 4V unipolar fmt */
-	XSYSMONPSV_1V_BIPOLAR, /**< 1V bipolar fmt */
+    XSYSMONPSV_1V_UNIPOLAR, /**< 1V unipolar format. */
+    XSYSMONPSV_2V_UNIPOLAR, /**< 2V unipolar format. */
+    XSYSMONPSV_4V_UNIPOLAR, /**< 4V unipolar format. */
+    XSYSMONPSV_1V_BIPOLAR,  /**< 1V bipolar format. */
 } XSysMonPsv_VoltageScale;
-/*@}*/
 
 /************************* Variable Definitions ******************************/
 
 /***************** Macros (Inline Functions) Definitions *********************/
 /****************************************************************************/
 /**
-*
-* This macro returns the XSYSMONPSV_NEW_ALARMn_MASK for a configured supply.
-*
-* @param        InstancePtr is the instance of sysmon driver
-* @param        Supply is a type enum of supply enabled
-*
-* @return       A 32 bit mask to be used for configuring interrupts
-*
-* @note         None
-*
-*****************************************************************************/
+ *
+ * @brief Returns the XSYSMONPSV_NEW_ALARMn_MASK for a configured supply.
+ *
+ * @param[in]   InstancePtr Instance of the SysMon driver.
+ * @param[in]   Supply Enum of the enabled supply.
+ *
+ * @return      A 32-bit mask used for configuring interrupts.
+ *
+ * @note        C-style signature:
+ *              void XSysMonPsv_GetAlarmMask(XSysMonPsv *InstancePtr,
+ *              XSysMonPsv_Supply Supply);
+ *
+ *****************************************************************************/
 #define XSysMonPsv_GetAlarmMask(InstancePtr, Supply)                           \
 	Mask = 1U << (InstancePtr->Supply_List[Supply] / 32U)
 
 /****************************************************************************/
 /**
-*
-* This function converts raw AdcData into Voltage value.
-*
-* @param        AdcData is the System Monitor ADC Raw Data.
-*
-* @return       The Voltage in volts.
-*
-* @note         None.
-*
-*****************************************************************************/
+ *
+ * @brief Converts raw ADC data into a voltage value.
+ *
+ * @param[in]   AdcData System Monitor ADC raw data.
+ *
+ * @return      The voltage in volts.
+ *
+ *****************************************************************************/
 static inline float XSysMonPsv_RawToVoltage(u32 AdcData)
 {
 	u32 Mantissa, Scale, Format, Exponent;
@@ -247,19 +164,17 @@ static inline float XSysMonPsv_RawToVoltage(u32 AdcData)
 
 /****************************************************************************/
 /**
-*
-* This function converts raw AdcData into Voltage value.
-*
-* @param        Volts is the voltage value to be converted
-* @param        Type is the type of supply,
-*               Type = 0, Unipolar
-*               Type = 1, Bipolar
-*
-* @return       The Voltage in Raw ADC format.
-*
-* @note         None.
-*
-*****************************************************************************/
+ *
+ * @brief Converts a voltage value into raw ADC format.
+ *
+ * @param[in]   Volts Voltage value to be converted.
+ * @param[in]   Type Type of supply:
+ *              Type = 0, Unipolar
+ *              Type = 1, Bipolar.
+ *
+ * @return      The voltage in raw ADC format.
+ *
+ *****************************************************************************/
 static inline u16 XSysMonPsv_VoltageToRaw(float Volts,
 					  XSysMonPsv_VoltageScale Type)
 {
@@ -299,16 +214,14 @@ static inline u16 XSysMonPsv_VoltageToRaw(float Volts,
 
 /****************************************************************************/
 /**
-*
-* This function converts the fixed point to degree celsius
-*
-* @param        FixedQFmt is Q8.7 representation of temperature value.
-*
-* @return       The Temperature in degree celsisus
-*
-* @note         None.
-*
-*****************************************************************************/
+ *
+ * @brief Converts a fixed-point value to degrees Celsius.
+ *
+ * @param[in]   FixedQFmt Q8.7 representation of the temperature value.
+ *
+ * @return      The temperature in degrees Celsius.
+ *
+ *****************************************************************************/
 static inline float XSysMonPsv_FixedToFloat(u32 FixedQFmt)
 {
 	u32 TwosComp;
@@ -326,16 +239,14 @@ static inline float XSysMonPsv_FixedToFloat(u32 FixedQFmt)
 
 /****************************************************************************/
 /**
-*
-* This function converts the floating point to Fixed Q8.7 format
-*
-* @param        Temp is temperature value in Deg Celsius
-*
-* @return       temperature value in fixed Q8.7 format.
-*
-* @note         None.
-*
-*****************************************************************************/
+ *
+ * @brief Converts a floating-point value to fixed Q8.7 format.
+ *
+ * @param[in]   Temp Temperature value in degrees Celsius.
+ *
+ * @return      Temperature value in fixed Q8.7 format.
+ *
+ *****************************************************************************/
 static inline u16 XSysMonPsv_FloatToFixed(float Temp)
 {
 	float ScaledDown;
@@ -415,8 +326,14 @@ int XSysMonPsv_GetSupplyThresholdUpper(XSysMonPsv *InstancePtr, u32 Supply,
 				       u32 *Val);
 int XSysMonPsv_GetSupplyThresholdLower(XSysMonPsv *InstancePtr, u32 Supply,
 				       u32 *Val);
+void XSysMonPsv_EnableTempAverage(XSysMonPsv *InstancePtr, int SatId, u8 Enable);
+void XSysMonPsv_SetTempAverageRate(XSysMonPsv *InstancePtr, u8 AverageRate);
+int XSysMonPsv_GetTempAverageRate(XSysMonPsv *InstancePtr, u8 *AverageRate);
+int XSysMonPsv_EnableSupplyAverage(XSysMonPsv *InstancePtr, XSysMonPsv_Supply Supply, u8 Enable);
+void XSysMonPsv_SetSupplyAverageRate(XSysMonPsv *InstancePtr, u8 AverageRate);
+int XSysMonPsv_GetSupplyAverageRate(XSysMonPsv *InstancePtr, u8 *AverageRate);
 
-#if defined (ARMR5) || defined (__aarch64__)
+#if defined(ARMR5) || defined(__aarch64__) || defined(PLATFORM_MB)
 int XSysMonPsv_RegisterDeviceTempOps(XSysMonPsv *InstancePtr,
 				     XSysMonPsv_Handler CallbackFunc,
 				     void *CallbackRef);
@@ -432,7 +349,7 @@ int XSysMonPsv_RegisterSupplyOps(XSysMonPsv *InstancePtr,
 int XSysMonPsv_UnregisterSupplyOps(XSysMonPsv *InstancePtr,
 				   XSysMonPsv_Supply Supply);
 
-int XSysMonPsv_Init(XSysMonPsv *InstancePtr, XScuGic *IntcInst);
+int XSysMonPsv_Init(XSysMonPsv *InstancePtr, void *IntcInst);
 #endif
 
 /* Interrupt functions in xsysmonpsv_intr.c */
@@ -444,7 +361,7 @@ void XSysMonPsv_IntrClear(XSysMonPsv *InstancePtr, u32 Mask);
 void XSysMonPsv_SetNewDataIntSrc(XSysMonPsv *InstancePtr,
 				 XSysMonPsv_Supply Supply, u32 Mask);
 
-#if defined (ARMR5) || defined (__aarch64__)
+#if defined(ARMR5) || defined(__aarch64__) || defined(PLATFORM_MB)
 void XSysMonPsv_SetTempEventHandler(XSysMonPsv *InstancePtr,
 				    XSysMonPsv_Handler CallbackFunc,
 				    void *CallbackRef);
@@ -464,5 +381,6 @@ XSysMonPsv_Config *XSysMonPsv_LookupConfig(void);
 }
 #endif
 
+/** @} */
+
 #endif /* XSYSMONPSV_H_ */
-/** @}*/

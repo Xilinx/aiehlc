@@ -1,8 +1,8 @@
 /******************************************************************************
-* Copyright (c) 2018 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023, Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2018 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026, Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /**
  * @file xpm_defs.h
@@ -32,7 +32,7 @@ extern "C" {
  */
 #define PM_VERSION_MAJOR    1UL
 #define PM_VERSION_MINOR    0UL
-#define PM_VERSION      ((PM_VERSION_MAJOR << 16) | PM_VERSION_MINOR)
+#define PM_VERSION ((PM_VERSION_MAJOR << 16) | PM_VERSION_MINOR)
 /** @} */
 
 /**
@@ -179,23 +179,34 @@ typedef struct XPm_DeviceStatus {
  * Query IDs
  */
 enum pm_query_id {
-	XPM_QID_INVALID,				/**< Invalid Query ID */
-	XPM_QID_CLOCK_GET_NAME,				/**< Get clock name */
-	XPM_QID_CLOCK_GET_TOPOLOGY,			/**< Get clock topology */
-	XPM_QID_CLOCK_GET_FIXEDFACTOR_PARAMS,		/**< Get clock fixedfactor parameter */
-	XPM_QID_CLOCK_GET_MUXSOURCES,			/**< Get clock mux sources */
-	XPM_QID_CLOCK_GET_ATTRIBUTES,			/**< Get clock attributes */
-	XPM_QID_PINCTRL_GET_NUM_PINS,			/**< Get total pins */
-	XPM_QID_PINCTRL_GET_NUM_FUNCTIONS,		/**< Get total pin functions */
-	XPM_QID_PINCTRL_GET_NUM_FUNCTION_GROUPS,	/**< Get total pin function groups */
-	XPM_QID_PINCTRL_GET_FUNCTION_NAME,		/**< Get pin function name */
-	XPM_QID_PINCTRL_GET_FUNCTION_GROUPS,		/**< Get pin function groups */
-	XPM_QID_PINCTRL_GET_PIN_GROUPS,			/**< Get pin groups */
-	XPM_QID_CLOCK_GET_NUM_CLOCKS,			/**< Get number of clocks */
-	XPM_QID_CLOCK_GET_MAX_DIVISOR,			/**< Get max clock divisor */
-	XPM_QID_PLD_GET_PARENT,				/**< Get PLD parent */
-	XPM_QID_PINCTRL_GET_ATTRIBUTES,			/**< Get pin attributes */
+    XPM_QID_INVALID,                         /**< Invalid Query ID */
+    XPM_QID_CLOCK_GET_NAME,                  /**< Get clock name */
+    XPM_QID_CLOCK_GET_TOPOLOGY,              /**< Get clock topology */
+    XPM_QID_CLOCK_GET_FIXEDFACTOR_PARAMS,    /**< Get clock fixedfactor parameter */
+    XPM_QID_CLOCK_GET_MUXSOURCES,            /**< Get clock mux sources */
+    XPM_QID_CLOCK_GET_ATTRIBUTES,            /**< Get clock attributes */
+    XPM_QID_PINCTRL_GET_NUM_PINS,            /**< Get total pins */
+    XPM_QID_PINCTRL_GET_NUM_FUNCTIONS,       /**< Get total pin functions */
+    XPM_QID_PINCTRL_GET_NUM_FUNCTION_GROUPS, /**< Get total pin function groups */
+    XPM_QID_PINCTRL_GET_FUNCTION_NAME,       /**< Get pin function name */
+    XPM_QID_PINCTRL_GET_FUNCTION_GROUPS,     /**< Get pin function groups */
+    XPM_QID_PINCTRL_GET_PIN_GROUPS,          /**< Get pin groups */
+    XPM_QID_CLOCK_GET_NUM_CLOCKS,            /**< Get number of clocks */
+    XPM_QID_CLOCK_GET_MAX_DIVISOR,           /**< Get max clock divisor */
+    XPM_QID_PLD_GET_PARENT,                  /**< Get PLD parent */
+    XPM_QID_PINCTRL_GET_ATTRIBUTES,          /**< Get pin attributes */
+    XPM_QID_GET_NODE_NAME,                   /**< Get node name */
+    XPM_QID_GET_NODE_COUNT,                  /**< Get node count */
+    XPM_QID_GET_VID_POWER_STATE,             /**< Get the rail mode VID picked */
 };
+
+/**
+ * Invalid VID power state
+ *
+ * The power state is a rail mode number, not an XPM_POWER_STATE_* value.
+ * Modes 0 and 1 already mean OFF and ON, so 0xFF means "none".
+ */
+#define XPM_VID_POWER_STATE_INVALID (0xFFU)
 /** @endcond */
 
 /**
@@ -330,57 +341,55 @@ enum pm_pinctrl_tri_state {
  * IOCTL IDs
  */
 typedef enum {
-	IOCTL_GET_RPU_OPER_MODE,			/**< Get RPU mode */
-	IOCTL_SET_RPU_OPER_MODE,			/**< Set RPU mode */
-	IOCTL_RPU_BOOT_ADDR_CONFIG,			/**< RPU boot address config */
-	IOCTL_TCM_COMB_CONFIG,				/**< TCM config */
-	IOCTL_SET_TAPDELAY_BYPASS,			/**< TAP delay bypass */
-	IOCTL_SET_SGMII_MODE,				/**< SGMII mode */
-	IOCTL_SD_DLL_RESET,				/**< SD DLL reset */
-	IOCTL_SET_SD_TAPDELAY,				/**< SD TAP delay */
-	/* Ioctl for clock driver */
-	IOCTL_SET_PLL_FRAC_MODE,			/**< Set PLL frac mode */
-	IOCTL_GET_PLL_FRAC_MODE,			/**< Get PLL frac mode */
-	IOCTL_SET_PLL_FRAC_DATA,			/**< Set PLL frac data */
-	IOCTL_GET_PLL_FRAC_DATA,			/**< Get PLL frac data */
-	IOCTL_WRITE_GGS,				/**< Write GGS */
-	IOCTL_READ_GGS,					/**< Read GGS */
-	IOCTL_WRITE_PGGS,				/**< Write PGGS */
-	IOCTL_READ_PGGS,				/**< Read PGGS */
-	/* IOCTL for ULPI reset */
-	IOCTL_ULPI_RESET,				/**< ULPI reset */
-	/* Set healthy bit value */
-	IOCTL_SET_BOOT_HEALTH_STATUS,			/**< Set boot status */
-	IOCTL_AFI,					/**< AFI */
-	/* Probe counter read/write */
-	IOCTL_PROBE_COUNTER_READ,			/**< Probe counter read */
-	IOCTL_PROBE_COUNTER_WRITE,			/**< Probe counter write */
-	/* Ospi mux select */
-	IOCTL_OSPI_MUX_SELECT,				/**< OSPI mux select */
-	/* USB PMU state req */
-	IOCTL_USB_SET_STATE,				/**< USB set state */
-	IOCTL_GET_LAST_RESET_REASON,			/**< Get last reset reason */
-	/* AIE ISR Clear */
-	IOCTL_AIE_ISR_CLEAR,				/**< AIE ISR clear */
-	/* Register SGI to ATF */
-	IOCTL_REGISTER_SGI,				/**< Register SGI to ATF */
-	/* Runtime feature configuration */
-	IOCTL_SET_FEATURE_CONFIG,			/**< Set runtime feature config */
-	IOCTL_GET_FEATURE_CONFIG,			/**< Get runtime feature config */
-	/* Generic IOCTL Read/Write */
-	IOCTL_READ_REG,					/**< Read a 32-bit register */
-	IOCTL_MASK_WRITE_REG,				/**< RMW a 32-bit register */
-	/* Dynamic MIO config */
-	IOCTL_SET_SD_CONFIG,				/**< Set SD config register value */
-	IOCTL_SET_GEM_CONFIG,				/**< Set GEM config register value */
-	IOCTL_SET_USB_CONFIG,				/**< Set USB config register value */
-	/* AIE1/AIEML Run Time Operations */
-	IOCTL_AIE_OPS,                                  /**< AIE1/AIEML Run Time Operations */
-	IOCTL_GET_QOS,					/**< Get Device QoS value */
-	IOCTL_GET_APU_OPER_MODE,			/**< Get APU operation mode */
-	IOCTL_SET_APU_OPER_MODE,			/**< Set APU operation mode */
-	IOCTL_PREPARE_DDR_SHUTDOWN,			/**< Prepare DDR for shut down */
-	IOCTL_GET_SSIT_TEMP,				/**< Read secondary SLR temperature */
+    IOCTL_GET_RPU_OPER_MODE = 0,    /**< Get RPU mode */
+    IOCTL_SET_RPU_OPER_MODE = 1,    /**< Set RPU mode */
+    IOCTL_RPU_BOOT_ADDR_CONFIG = 2, /**< RPU boot address config */
+    IOCTL_TCM_COMB_CONFIG = 3,      /**< TCM config */
+    IOCTL_SET_TAPDELAY_BYPASS = 4,  /**< TAP delay bypass */
+    IOCTL_SD_DLL_RESET = 6,         /**< SD DLL reset */
+    IOCTL_SET_SD_TAPDELAY = 7,      /**< SD TAP delay */
+    /* Ioctl for clock driver */
+    IOCTL_SET_PLL_FRAC_MODE = 8,  /**< Set PLL frac mode */
+    IOCTL_GET_PLL_FRAC_MODE = 9,  /**< Get PLL frac mode */
+    IOCTL_SET_PLL_FRAC_DATA = 10, /**< Set PLL frac data */
+    IOCTL_GET_PLL_FRAC_DATA = 11, /**< Get PLL frac data */
+    IOCTL_WRITE_GGS = 12,         /**< Write GGS */
+    IOCTL_READ_GGS = 13,          /**< Read GGS */
+    IOCTL_WRITE_PGGS = 14,        /**< Write PGGS */
+    IOCTL_READ_PGGS = 15,         /**< Read PGGS */
+    /* IOCTL for ULPI reset */
+    IOCTL_ULPI_RESET = 16, /**< ULPI reset */
+    /* Set healthy bit value */
+    IOCTL_SET_BOOT_HEALTH_STATUS = 17, /**< Set boot status */
+    IOCTL_AFI = 18,                    /**< AFI */
+    /* Ospi mux select */
+    IOCTL_OSPI_MUX_SELECT = 21, /**< OSPI mux select */
+    /* USB PMU state req */
+    IOCTL_USB_SET_STATE = 22,         /**< USB set state */
+    IOCTL_GET_LAST_RESET_REASON = 23, /**< Get last reset reason */
+    /* AIE ISR Clear */
+    IOCTL_AIE_ISR_CLEAR = 24, /**< AIE ISR clear */
+    /* Register SGI to ATF */
+    IOCTL_REGISTER_SGI = 25, /**< Register SGI to ATF */
+    /* Runtime feature configuration */
+    IOCTL_SET_FEATURE_CONFIG = 26, /**< Set runtime feature config */
+    IOCTL_GET_FEATURE_CONFIG = 27, /**< Get runtime feature config */
+    /* Generic IOCTL Read/Write */
+    IOCTL_READ_REG = 28,       /**< Read a 32-bit register */
+    IOCTL_MASK_WRITE_REG = 29, /**< RMW a 32-bit register */
+    /* Dynamic MIO config */
+    IOCTL_SET_SD_CONFIG = 30,  /**< Set SD config register value */
+    IOCTL_SET_GEM_CONFIG = 31, /**< Set GEM config register value */
+    IOCTL_SET_USB_CONFIG = 32, /**< Set USB config register value */
+    /* AIE1/AIEML Run Time Operations */
+    IOCTL_AIE_OPS = 33,              /**< AIE1/AIEML Run Time Operations */
+    IOCTL_GET_QOS = 34,              /**< Get Device QoS value */
+    IOCTL_GET_APU_OPER_MODE = 35,    /**< Get APU operation mode */
+    IOCTL_SET_APU_OPER_MODE = 36,    /**< Set APU operation mode */
+    IOCTL_PREPARE_DDR_SHUTDOWN = 37, /**< Prepare DDR for shut down */
+    IOCTL_GET_SSIT_TEMP = 38,        /**< Read secondary SLR temperature */
+    IOCTL_AIE2PS_OPS = 39,           /**< AIE2PS Operations */
+    IOCTL_SET_AIE_CLK_DIV = 40,      /**< Set AIE clock divider */
 } pm_ioctl_id;
 /** @endcond */
 
@@ -445,9 +454,9 @@ enum XPmOpCharType {
  * PM notify events
  */
 enum XPmNotifyEvent {
-        EVENT_STATE_CHANGE = 1,				/**< State change event */
-        EVENT_ZERO_USERS = 2,				/**< Zero user event */
-	EVENT_CPU_IDLE_FORCE_PWRDWN = 4,		/**< CPU idle event during force power down */
+    EVENT_STATE_CHANGE = 1,          /**< State change event */
+    EVENT_ZERO_USERS = 2,            /**< Zero user event */
+    EVENT_CPU_IDLE_FORCE_PWRDWN = 4, /**< CPU idle event during force power down */
 };
 
 /**
@@ -473,6 +482,7 @@ enum XPmNotifyEvent {
  * State arguments of the self suspend
  */
 #define PM_SUSPEND_STATE_CPU_IDLE		0x0U
+#define PM_SUSPEND_STATE_CPU_OFF 0x1U
 #define PM_SUSPEND_STATE_SUSPEND_TO_RAM		0xFU
 /** @} */
 
@@ -594,22 +604,6 @@ enum XPmNotifyEvent {
 /** @} */
 
 /**
- * @name Probe Counter Type
- * @{
- */
-/**
- * Probe Counter Type
- */
-#define XPM_PROBE_COUNTER_TYPE_LAR_LSR		(0U)
-#define XPM_PROBE_COUNTER_TYPE_MAIN_CTL		(1U)
-#define XPM_PROBE_COUNTER_TYPE_CFG_CTL		(2U)
-#define XPM_PROBE_COUNTER_TYPE_STATE_PERIOD	(3U)
-#define XPM_PROBE_COUNTER_TYPE_PORT_SEL		(4U)
-#define XPM_PROBE_COUNTER_TYPE_SRC		(5U)
-#define XPM_PROBE_COUNTER_TYPE_VAL		(6U)
-/** @} */
-
-/**
  * @name PM API versions
  * @{
  */
@@ -618,26 +612,48 @@ enum XPmNotifyEvent {
  */
 #define XST_API_BASE_VERSION			(1U)
 #define XST_API_QUERY_DATA_VERSION		(2U)
+/*
+ * Version 3 supports unregistering all notifiers at once if the
+ * node ID is PM_ALL_NOTIFIER (0xFFFFFFFF).
+ */
+#ifdef ENABLE_UNREGISTER_ALL_NOTIFIER_SUPPORT
+#define XST_API_REG_NOTIFIER_VERSION (3U)
+#else
 #define XST_API_REG_NOTIFIER_VERSION		(2U)
+#endif
 /* Version 3 supports zeroization of AIE data and program memory separately */
 #define XST_API_PM_IOCTL_VERSION		(3U)
 #define XST_API_PM_FEATURE_CHECK_VERSION	(2U)
 
-/* Version 2 supports the CPU idling feature during force power down */
-#define XST_API_SELF_SUSPEND_VERSION		(2U)
+/* Version 3 supports the CPU idling feature during force power down */
+#define XST_API_SELF_SUSPEND_VERSION (3U)
 #define XST_API_FORCE_POWERDOWN_VERSION		(2U)
-/*
+/**
  * Version 2 supports some extra security checks for REQ_ACCESS_SECURE
  * and REQ_ACCESS_SECURE_NONSECURE policies.
+ * Version 3 supports requesting all devices in the subsystem that match
+ * the subclass and type of the specified device ID and are preallocated.
  */
-#define XST_API_REQUEST_NODE_VERSION		(2U)
+#define XST_API_REQUEST_NODE_VERSION (3U)
+/*
+ * Version 3 supports bulk device release when the node index is
+ * XPM_NODEIDX_DEV_ALL (0xFFF).
+ */
+#ifdef ENABLE_BULK_DEV_RELEASE_SUPPORT
+#define XST_API_RELEASE_NODE_VERSION (3U)
+#else
 #define XST_API_RELEASE_NODE_VERSION		(2U)
+#endif
 /*
  * Version 2 supports the bitmask functionality of GET_OP_CHAR IDs
  * where the user can check whether the ID is supported or not in
  * the firmware
  */
 #define XST_API_GET_OP_CHAR_VERSION		(2U)
+/**
+ * @brief Version 2 supports halt state(12) in addition to standard states
+ */
+#define XST_API_GET_NODE_STATUS_VERSION (2U)
 /** @} */
 
 /**

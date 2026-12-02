@@ -1,33 +1,38 @@
 /******************************************************************************
-* Copyright (C) 2021 Xilinx, Inc.  All rights reserved.
-* Copyright (C) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2021 Xilinx, Inc.  All rights reserved.
+ * Copyright (C) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+#ifndef XIICPS_XFER_H
+#define XIICPS_XFER_H
 
 /*****************************************************************************/
 /**
-*
-* @file xiicps_xfer.h
-* @addtogroup iicps Overview
-* @{
-*
-* The xiicps_xfer.h file contains implementation of required helper functions
-* for the XIicPs driver.
-*
-* <pre> MODIFICATION HISTORY:
-*
-* Ver   Who     Date     Changes
-* ----- ------  -------- --------------------------------------------
-* 3.11  rna     12/10/19 First release
-* 3.18  gm      08/25/23 Added function prototypes for XIicPs_MasterPolledRead,
-* 			 XIicPs_MasterIntrSend, XIicPs_MasterIntrRead and
-* 			 XIicPs_MasterRead.
-* </pre>
-*
-******************************************************************************/
+ *
+ * @file xiicps_xfer.h
+ * @brief Declares the internal data transfer helpers of the XIicPs driver.
+ *
+ * The xiicps_xfer.h file contains implementation of required helper functions
+ * for the XIicPs driver.
+ *
+ * <pre> MODIFICATION HISTORY:
+ *
+ * Ver   Who     Date     Changes
+ * ----- ------  -------- --------------------------------------------
+ * 3.11  rna     12/10/19 First release
+ * 3.18  gm      08/25/23 Added function prototypes for XIicPs_MasterPolledRead,
+ * 			 XIicPs_MasterIntrSend, XIicPs_MasterIntrRead and
+ * 			 XIicPs_MasterRead.
+ * 3.24  tb      09/30/26 Align Doxygen comments with AMD standards
+ * </pre>
+ *
+ ******************************************************************************/
+
+/** @addtogroup iicps_api IICPS APIs
+ * @{
+ */
 /** @cond INTERNAL */
-#ifndef XIICPS_XFER_H             /* prevent circular inclusions */
-#define XIICPS_XFER_H             /**< by using protection macros */
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,16 +50,14 @@ extern "C" {
 
 /*****************************************************************************/
 /**
-*
-* This function is to check if Rx data is valid or not.
-*
-* @param        InstancePtr is a pointer to the XIicPs instance.
-*
-* @return       The return value is '1' if Rx data is valid, '0' otherwise.
-*
-* @note         None.
-*
-******************************************************************************/
+ *
+ * @brief Checks if Rx data is valid.
+ *
+ * @param[in]    InstancePtr Pointer to the XIicPs instance.
+ *
+ * @return       The return value is '1' if Rx data is valid, '0' otherwise.
+ *
+ ******************************************************************************/
 static INLINE u32 XIicPs_RxDataValid(XIicPs *InstancePtr)
 {
 	return ((XIicPs_ReadReg(InstancePtr->Config.BaseAddress, XIICPS_SR_OFFSET))
@@ -63,17 +66,15 @@ static INLINE u32 XIicPs_RxDataValid(XIicPs *InstancePtr)
 
 /*****************************************************************************/
 /**
-*
-* This function is to check if Rx FIFO is full or not.
-*
-* @param        InstancePtr is a pointer to the XIicPs instance.
-* @param        ByteCountVar is the number of bytes to be received.
-*
-* @return       The return value is '0' if Rx FIFO is full, '1' otherwise.
-*
-* @note         None.
-*
-******************************************************************************/
+ *
+ * @brief Checks if the Rx FIFO is full.
+ *
+ * @param[in]    InstancePtr Pointer to the XIicPs instance.
+ * @param[in]    ByteCountVar Number of bytes to be received.
+ *
+ * @return       The return value is '0' if Rx FIFO is full, '1' otherwise.
+ *
+ ******************************************************************************/
 static INLINE u32 XIicPs_RxFIFOFull(XIicPs *InstancePtr, s32 ByteCountVar)
 {
 	u32 Status = 0;
@@ -125,6 +126,6 @@ s32 SlaveRecvData(XIicPs *InstancePtr);
 }
 #endif
 
-#endif /* end of protection macro */
 /** @endcond */
 /** @} */
+#endif /* end of protection macro */

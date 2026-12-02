@@ -1,0 +1,444 @@
+CIPS_0_pspmc_0_psv_acpu_gic:
+- psv_acpu_gic
+- scugic
+CIPS_0_pspmc_0_psv_adma_0:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_1:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_2:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_3:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_4:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_5:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_6:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_adma_7:
+- psv_adma
+- zdma
+CIPS_0_pspmc_0_psv_apu_0:
+- psv_apu
+- None
+CIPS_0_pspmc_0_psv_canfd_0:
+- psv_canfd
+- canfd
+CIPS_0_pspmc_0_psv_canfd_1:
+- psv_canfd
+- canfd
+CIPS_0_pspmc_0_psv_coresight_0:
+- psv_coresight
+- coresightps_dcc
+CIPS_0_pspmc_0_psv_coresight_a720_cti:
+- psv_coresight_a720_cti
+- None
+CIPS_0_pspmc_0_psv_coresight_a720_dbg:
+- psv_coresight_a720_dbg
+- None
+CIPS_0_pspmc_0_psv_coresight_a720_etm:
+- psv_coresight_a720_etm
+- None
+CIPS_0_pspmc_0_psv_coresight_a720_pmu:
+- psv_coresight_a720_pmu
+- None
+CIPS_0_pspmc_0_psv_coresight_a721_cti:
+- psv_coresight_a721_cti
+- None
+CIPS_0_pspmc_0_psv_coresight_a721_dbg:
+- psv_coresight_a721_dbg
+- None
+CIPS_0_pspmc_0_psv_coresight_a721_etm:
+- psv_coresight_a721_etm
+- None
+CIPS_0_pspmc_0_psv_coresight_a721_pmu:
+- psv_coresight_a721_pmu
+- None
+CIPS_0_pspmc_0_psv_coresight_apu_cti:
+- psv_coresight_apu_cti
+- None
+CIPS_0_pspmc_0_psv_coresight_apu_ela:
+- psv_coresight_apu_ela
+- None
+CIPS_0_pspmc_0_psv_coresight_apu_etf:
+- psv_coresight_apu_etf
+- None
+CIPS_0_pspmc_0_psv_coresight_apu_fun:
+- psv_coresight_apu_fun
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_atm:
+- psv_coresight_cpm_atm
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_cti2a:
+- psv_coresight_cpm_cti2a
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_cti2d:
+- psv_coresight_cpm_cti2d
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_ela2a:
+- psv_coresight_cpm_ela2a
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_ela2b:
+- psv_coresight_cpm_ela2b
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_ela2c:
+- psv_coresight_cpm_ela2c
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_ela2d:
+- psv_coresight_cpm_ela2d
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_fun:
+- psv_coresight_cpm_fun
+- None
+CIPS_0_pspmc_0_psv_coresight_cpm_rom:
+- psv_coresight_cpm_rom
+- None
+CIPS_0_pspmc_0_psv_coresight_fpd_atm:
+- psv_coresight_fpd_atm
+- None
+CIPS_0_pspmc_0_psv_coresight_fpd_cti1b:
+- psv_coresight_fpd_cti1b
+- None
+CIPS_0_pspmc_0_psv_coresight_fpd_cti1c:
+- psv_coresight_fpd_cti1c
+- None
+CIPS_0_pspmc_0_psv_coresight_fpd_cti1d:
+- psv_coresight_fpd_cti1d
+- None
+CIPS_0_pspmc_0_psv_coresight_fpd_stm:
+- psv_coresight_fpd_stm
+- None
+CIPS_0_pspmc_0_psv_coresight_lpd_atm:
+- psv_coresight_lpd_atm
+- None
+CIPS_0_pspmc_0_psv_coresight_lpd_cti:
+- psv_coresight_lpd_cti
+- None
+CIPS_0_pspmc_0_psv_coresight_pmc_cti:
+- psv_coresight_pmc_cti
+- None
+CIPS_0_pspmc_0_psv_coresight_r50_cti:
+- psv_coresight_r50_cti
+- None
+CIPS_0_pspmc_0_psv_coresight_r51_cti:
+- psv_coresight_r51_cti
+- None
+CIPS_0_pspmc_0_psv_cpm:
+- psv_cpm
+- None
+CIPS_0_pspmc_0_psv_crf_0:
+- psv_crf
+- None
+CIPS_0_pspmc_0_psv_crl_0:
+- psv_crl
+- None
+CIPS_0_pspmc_0_psv_crp_0:
+- psv_crp
+- None
+CIPS_0_pspmc_0_psv_ethernet_0:
+- psv_ethernet
+- emacps
+CIPS_0_pspmc_0_psv_fpd_afi_0:
+- psv_fpd_afi
+- None
+CIPS_0_pspmc_0_psv_fpd_afi_2:
+- psv_fpd_afi
+- None
+CIPS_0_pspmc_0_psv_fpd_cci_0:
+- psv_fpd_cci
+- None
+CIPS_0_pspmc_0_psv_fpd_gpv_0:
+- psv_fpd_gpv
+- None
+CIPS_0_pspmc_0_psv_fpd_maincci_0:
+- psv_fpd_maincci
+- None
+CIPS_0_pspmc_0_psv_fpd_slave_xmpu_0:
+- psv_fpd_slave_xmpu
+- None
+CIPS_0_pspmc_0_psv_fpd_slcr_0:
+- psv_fpd_slcr
+- None
+CIPS_0_pspmc_0_psv_fpd_slcr_secure_0:
+- psv_fpd_slcr_secure
+- None
+CIPS_0_pspmc_0_psv_fpd_smmu_0:
+- psv_fpd_smmu
+- None
+CIPS_0_pspmc_0_psv_fpd_smmutcu_0:
+- psv_fpd_smmutcu
+- None
+CIPS_0_pspmc_0_psv_i2c_0:
+- psv_i2c
+- iicps
+CIPS_0_pspmc_0_psv_i2c_1:
+- psv_i2c
+- iicps
+CIPS_0_pspmc_0_psv_ipi_0:
+- psv_ipi
+- ipipsu
+CIPS_0_pspmc_0_psv_ipi_3:
+- psv_ipi
+- ipipsu
+CIPS_0_pspmc_0_psv_ipi_4:
+- psv_ipi
+- ipipsu
+CIPS_0_pspmc_0_psv_ipi_5:
+- psv_ipi
+- ipipsu
+CIPS_0_pspmc_0_psv_ipi_6:
+- psv_ipi
+- ipipsu
+CIPS_0_pspmc_0_psv_lpd_afi_0:
+- psv_lpd_afi
+- None
+CIPS_0_pspmc_0_psv_lpd_iou_secure_slcr_0:
+- psv_lpd_iou_secure_slcr
+- None
+CIPS_0_pspmc_0_psv_lpd_iou_slcr_0:
+- psv_lpd_iou_slcr
+- None
+CIPS_0_pspmc_0_psv_lpd_slcr_0:
+- psv_lpd_slcr
+- None
+CIPS_0_pspmc_0_psv_lpd_slcr_secure_0:
+- psv_lpd_slcr_secure
+- None
+CIPS_0_pspmc_0_psv_lpd_xppu_0:
+- psv_lpd_xppu
+- None
+CIPS_0_pspmc_0_psv_ocm_ctrl:
+- psv_ocm
+- None
+CIPS_0_pspmc_0_psv_ocm_xmpu_0:
+- psv_ocm_xmpu
+- None
+CIPS_0_pspmc_0_psv_pmc_aes:
+- psv_pmc_aes
+- None
+CIPS_0_pspmc_0_psv_pmc_analog_0:
+- psv_pmc_analog
+- None
+CIPS_0_pspmc_0_psv_pmc_bbram_ctrl:
+- psv_pmc_bbram_ctrl
+- None
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_0:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_1:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_10:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_11:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_12:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_13:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_14:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_2:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_3:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_4:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_5:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_6:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_7:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_8:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_9:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfi_cframe_bcast:
+- psv_pmc_cfi_cframe
+- cframe
+CIPS_0_pspmc_0_psv_pmc_cfu_apb_0:
+- psv_pmc_cfu_apb
+- cfupmc
+CIPS_0_pspmc_0_psv_pmc_dma_0:
+- psv_pmc_dma
+- csudma
+CIPS_0_pspmc_0_psv_pmc_dma_1:
+- psv_pmc_dma
+- csudma
+CIPS_0_pspmc_0_psv_pmc_efuse_cache:
+- psv_pmc_efuse_cache
+- None
+CIPS_0_pspmc_0_psv_pmc_efuse_ctrl:
+- psv_pmc_efuse_ctrl
+- None
+CIPS_0_pspmc_0_psv_pmc_global_0:
+- psv_pmc_global
+- None
+CIPS_0_pspmc_0_psv_pmc_gpio_0:
+- psv_pmc_gpio
+- gpiops
+CIPS_0_pspmc_0_psv_pmc_iou_slcr_0:
+- psv_pmc_iou_slcr
+- None
+CIPS_0_pspmc_0_psv_pmc_ospi_0:
+- psv_pmc_ospi
+- ospipsv
+CIPS_0_pspmc_0_psv_pmc_ppu1_mdm_0:
+- psv_pmc_ppu1_mdm
+- uartlite
+CIPS_0_pspmc_0_psv_pmc_ram_npi:
+- psv_pmc_ram_npi
+- None
+CIPS_0_pspmc_0_psv_pmc_rsa:
+- psv_pmc_rsa
+- None
+CIPS_0_pspmc_0_psv_pmc_rtc_0:
+- psv_pmc_rtc
+- rtcpsu
+CIPS_0_pspmc_0_psv_pmc_sd_1:
+- psv_pmc_sd
+- sdps
+CIPS_0_pspmc_0_psv_pmc_sha:
+- psv_pmc_sha
+- None
+CIPS_0_pspmc_0_psv_pmc_slave_boot:
+- psv_pmc_slave_boot
+- None
+CIPS_0_pspmc_0_psv_pmc_slave_boot_stream:
+- psv_pmc_slave_boot_stream
+- None
+CIPS_0_pspmc_0_psv_pmc_sysmon_0:
+- psv_pmc_sysmon
+- sysmonpsv
+CIPS_0_pspmc_0_psv_pmc_tap:
+- psv_pmc_tap
+- None
+CIPS_0_pspmc_0_psv_pmc_trng:
+- psv_pmc_trng
+- trngpsv
+CIPS_0_pspmc_0_psv_pmc_xmpu_0:
+- psv_pmc_xmpu
+- None
+CIPS_0_pspmc_0_psv_pmc_xppu_0:
+- psv_pmc_xppu
+- None
+CIPS_0_pspmc_0_psv_pmc_xppu_npi_0:
+- psv_pmc_xppu_npi
+- None
+CIPS_0_pspmc_0_psv_psm_global_reg:
+- psv_psm_global_reg
+- None
+CIPS_0_pspmc_0_psv_r5_0_atcm:
+- psv_r5_tcm
+- None
+CIPS_0_pspmc_0_psv_r5_0_atcm_global:
+- psv_tcm_global
+- None
+CIPS_0_pspmc_0_psv_r5_0_atcm_lockstep:
+- psv_r5_0_atcm_lockstep
+- None
+CIPS_0_pspmc_0_psv_r5_0_btcm:
+- psv_r5_tcm
+- None
+CIPS_0_pspmc_0_psv_r5_0_btcm_global:
+- psv_tcm_global
+- None
+CIPS_0_pspmc_0_psv_r5_0_btcm_lockstep:
+- psv_r5_0_btcm_lockstep
+- None
+CIPS_0_pspmc_0_psv_r5_1_atcm:
+- psv_r5_tcm
+- None
+CIPS_0_pspmc_0_psv_r5_1_atcm_global:
+- psv_tcm_global
+- None
+CIPS_0_pspmc_0_psv_r5_1_btcm:
+- psv_r5_tcm
+- None
+CIPS_0_pspmc_0_psv_r5_1_btcm_global:
+- psv_tcm_global
+- None
+CIPS_0_pspmc_0_psv_r5_tcm_ram_0:
+- psv_r5_tcm
+- None
+CIPS_0_pspmc_0_psv_rpu_0:
+- psv_rpu
+- None
+CIPS_0_pspmc_0_psv_sbsauart_0:
+- psv_sbsauart
+- uartpsv
+CIPS_0_pspmc_0_psv_scntr_0:
+- psv_scntr
+- None
+CIPS_0_pspmc_0_psv_scntrs_0:
+- psv_scntrs
+- None
+CIPS_0_pspmc_0_psv_ttc_0:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_1:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_10:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_11:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_2:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_3:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_4:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_5:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_6:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_7:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_8:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_ttc_9:
+- psv_ttc
+- ttcps
+CIPS_0_pspmc_0_psv_usb_0:
+- psv_usb
+- None
+CIPS_0_pspmc_0_psv_usb_xhci_0:
+- psv_usb_xhci
+- usbpsu
+ai_engine_0:
+- ai_engine
+- aienginev2
+axi_intc_0:
+- axi_intc
+- intc

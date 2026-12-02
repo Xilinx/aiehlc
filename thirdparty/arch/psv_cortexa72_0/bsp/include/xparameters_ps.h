@@ -1,34 +1,36 @@
 /******************************************************************************
-* Copyright (c) 2018 - 2021 Xilinx, Inc.  All rights reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (c) 2018 - 2021 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2023 - 2025 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
 
 /*****************************************************************************/
 /**
-* @file xparameters_ps.h
-*
-* This file contains the address definitions for the hard peripherals
-* attached to the ARM Cortex A72 core.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who     Date     Changes
-* ----- ------- -------- ---------------------------------------------------
-* 7.00 	mus     01/11/18 First release
-*       mn      03/26/18 Change Interrupt IDs for versal
-*       mn      03/26/18 Update SLCR base address
-*	 ap	02/14/19 Add Interrupt Id for usbpsu controller
-*	sne	03/26/20 Add Interrupt Id's for WWDT.
-* 7.2	pm      03/24/20 Add wakeup Interrupt Id for usbpsu controller
-*
-* </pre>
-*
-* @note
-*
-* None.
-*
-******************************************************************************/
+ * @file xparameters_ps.h
+ *
+ * This file contains the address definitions for the hard peripherals
+ * attached to the ARM Cortex A72 core.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who     Date     Changes
+ * ----- ------- -------- ---------------------------------------------------
+ * 7.00 	mus     01/11/18 First release
+ *       mn      03/26/18 Change Interrupt IDs for versal
+ *       mn      03/26/18 Update SLCR base address
+ *	 ap	02/14/19 Add Interrupt Id for usbpsu controller
+ *	sne	03/26/20 Add Interrupt Id's for WWDT.
+ * 7.2	pm      03/24/20 Add wakeup Interrupt Id for usbpsu controller
+ * 9.1 dp 01/12/24 Update GIC base address
+ *
+ * </pre>
+ *
+ * @note
+ *
+ * None.
+ *
+ ******************************************************************************/
 
 #ifndef _XPARAMETERS_PS_H_
 #define _XPARAMETERS_PS_H_
@@ -132,8 +134,12 @@ extern "C" {
 /* Canonical definitions for SCU GIC */
 #define XPAR_SCUGIC_NUM_INSTANCES	1U
 #define XPAR_SCUGIC_SINGLE_DEVICE_ID	0U
-#define XPAR_SCUGIC_CPU_BASEADDR	(XPS_SCU_PERIPH_BASE + 0x00001000U)
-#define XPAR_SCUGIC_DIST_BASEADDR	(XPS_SCU_PERIPH_BASE + 0x00002000U)
+#if defined(__aarch64__)
+#define XPAR_SCUGIC_DIST_BASEADDR XPS_SCU_PERIPH_BASE
+#else
+#define XPAR_SCUGIC_DIST_BASEADDR XPS_SCU_PERIPH_BASE
+#define XPAR_SCUGIC_CPU_BASEADDR (XPS_SCU_PERIPH_BASE + 0x1000U)
+#endif
 #define XPAR_SCUGIC_ACK_BEFORE		0U
 
 #define XPAR_CPU_CORTEXA72_CORE_CLOCK_FREQ_HZ	XPAR_CPU_CORTEXA72_0_CPU_CLK_FREQ_HZ
@@ -167,6 +173,23 @@ extern "C" {
 #define XPS_FPGA13_INT_ID		141U
 #define XPS_FPGA14_INT_ID		142U
 #define XPS_FPGA15_INT_ID		143U
+
+#define XPAR_FPGA0_INTERRUPT_ID 0x4059U
+#define XPAR_FPGA1_INTERRUPT_ID 0x405AU
+#define XPAR_FPGA2_INTERRUPT_ID 0x405BU
+#define XPAR_FPGA3_INTERRUPT_ID 0x405CU
+#define XPAR_FPGA4_INTERRUPT_ID 0x405DU
+#define XPAR_FPGA5_INTERRUPT_ID 0x405EU
+#define XPAR_FPGA6_INTERRUPT_ID 0x405FU
+#define XPAR_FPGA7_INTERRUPT_ID 0x4060U
+#define XPAR_FPGA8_INTERRUPT_ID 0x4068U
+#define XPAR_FPGA9_INTERRUPT_ID 0x4069U
+#define XPAR_FPGA10_INTERRUPT_ID 0x406AU
+#define XPAR_FPGA11_INTERRUPT_ID 0x406BU
+#define XPAR_FPGA12_INTERRUPT_ID 0x406CU
+#define XPAR_FPGA13_INTERRUPT_ID 0x406DU
+#define XPAR_FPGA14_INTERRUPT_ID 0x406EU
+#define XPAR_FPGA15_INTERRUPT_ID 0x406FU
 
 /* Updated Interrupt-IDs */
 #define XPS_OCMINTR_INT_ID		(10U + 32U)

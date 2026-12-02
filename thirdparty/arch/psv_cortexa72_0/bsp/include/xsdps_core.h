@@ -1,40 +1,45 @@
 /******************************************************************************
-* Copyright (C) 2013 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
-* SPDX-License-Identifier: MIT
-******************************************************************************/
+ * Copyright (C) 2013 - 2022 Xilinx, Inc.  All rights reserved.
+ * Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+ * SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+#ifndef SDPS_INCLUDE_H_
+#define SDPS_INCLUDE_H_
 
 /*****************************************************************************/
 /**
-*
-* @file xsdps_core.h
-* @addtogroup sdps Overview
-* @{
-*
-* The xsdps_core.h header file contains the identifiers and basic HW access driver
-* functions (or  macros) that can be used to access the device. Other driver
-* functions are defined in xsdps.h.
-*
-* <pre>
-* MODIFICATION HISTORY:
-*
-* Ver   Who    Date     Changes
-* ----- ---    -------- -----------------------------------------------
-* 3.9   mn     03/03/20 Restructured the code for more readability and modularity
-*       mn     03/16/20 Move XSdPs_Select_Card API to User APIs
-* 3.12  sk     01/28/21 Added support for non-blocking write.
-* 3.14  sk     10/22/21 Add support for Erase feature.
-*       mn     11/28/21 Fix MISRA-C violations.
-* 4.0   sk     02/25/22 Add support for eMMC5.1.
-* 4.1   sa     01/06/23 Include xil_util.h in this file.
-* 4.2   ap     08/09/23 Add XSdPs_SetTapDelay APIs.
-* </pre>
-*
-******************************************************************************/
+ *
+ * @file xsdps_core.h
+ * @brief Declares the internal core functions of the SDPS driver.
+ *
+ * These prototypes are shared by the SDPS driver sources. The public interface
+ * is declared in xsdps.h.
+ *
+ * <pre>
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who    Date     Changes
+ * ----- ---    -------- -----------------------------------------------
+ * 3.9   mn     03/03/20 Restructured the code for more readability and modularity
+ *       mn     03/16/20 Move XSdPs_Select_Card API to User APIs
+ * 3.12  sk     01/28/21 Added support for non-blocking write.
+ * 3.14  sk     10/22/21 Add support for Erase feature.
+ *       mn     11/28/21 Fix MISRA-C violations.
+ * 4.0   sk     02/25/22 Add support for eMMC5.1.
+ * 4.1   sa     01/06/23 Include xil_util.h in this file.
+ * 4.2   ap     08/09/23 Add XSdPs_SetTapDelay APIs.
+ * 4.7   tb     10/01/26 Align Doxygen comments with AMD documentation standards
+ * </pre>
+ *
+ ******************************************************************************/
+
+/**
+ * @addtogroup sdps_api SDPS APIs
+ * @{
+ */
 
 /** @cond INTERNAL */
-#ifndef SDPS_INCLUDE_H_
-#define SDPS_INCLUDE_H_
 
 #ifdef __cplusplus
 extern "C" {
@@ -126,7 +131,7 @@ void XSdps_Smc(XSdPs *InstancePtr, u32 RegOffset, u32 Mask, u32 Val);
 #ifdef __cplusplus
 }
 #endif
+/** @endcond */
 
 #endif
-/** @endcond */
 /** @} */
