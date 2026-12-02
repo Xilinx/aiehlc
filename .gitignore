@@ -166,6 +166,7 @@ download/
 /.aiehlc_toolchain
 /.aiehlc_aie_license_ok
 /.aiehlc_kernel_compiler
+/.aiehlc_license
 # no-Vitis tools fetched by script/novitis_setup.sh
 /thirdparty/arm-gnu-toolchain-*/
 /thirdparty/aie_api/

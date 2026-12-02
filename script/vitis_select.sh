@@ -112,44 +112,99 @@ aiehlc_vitis_choose() {
     return 0
 }
 
-# aiehlc_aie_license_check: compile a one-line kernel with xchesscc. A license failure prints how
-# to get one; the result is cached per Vitis install.
-aiehlc_aie_license_check() {
-    command -v xchesscc >/dev/null 2>&1 || return 0
-    local stamp="${AIEHLC_DIR%/}/.aiehlc_aie_license_ok" t log rc
-    local kc="${AIEHLC_DIR%/}/.aiehlc_kernel_compiler"
-    [ -f "$stamp" ] && [ "$(cat "$stamp")" = "${XILINX_VITIS:-}" ] && return 0
-    t="$(mktemp -d)" || return 0
+# aiehlc_license_steps: how to get and install the AI Engine tools license (doc/setup.md, Step 2).
+aiehlc_license_steps() {
+    local macs
+    local n
+    for n in /sys/class/net/*; do
+        case "$(basename "$n")" in lo|docker*|veth*|br-*|virbr*) continue ;; esac
+        [ -r "$n/address" ] && macs+="$(basename "$n")=$(cat "$n/address") "
+    done
+    cat <<EOF
+
+How to get the AI Engine tools license (node-locked to this machine):
+  1. Host ID: the MAC address of this machine's Ethernet card. Here: ${macs:-<run: ip link show>}
+     (pick the physical Ethernet interface, e.g. eth0 / eno1 / enp*)
+  2. Sign in at https://www.xilinx.com/getlicense with your AMD account, "Create New Licenses",
+     select the AI Engine tools license for Vitis, node-locked, with the host ID from step 1.
+     AMD sends a Xilinx.lic file.
+  3. Give it to setup (answer 1 below, or later):
+        AIEHLC_LICENSE=/path/to/Xilinx.lic source script/setup.sh
+     A license server works too:  AIEHLC_LICENSE=<port>@<server> source script/setup.sh
+  Details: doc/setup.md, "Step 2: the AIE compiler license".
+EOF
+}
+
+# aiehlc_aie_license_test: one-line kernel through xchesscc. Sets _aiehlc_lic_log; rc 0 = compiled.
+aiehlc_aie_license_test() {
+    local t rc
+    t="$(mktemp -d)" || return 1
     echo 'int f(int a) { return a + 1; }' > "$t/t.cc"
     (cd "$t" && timeout 300 xchesscc -aiearch aie-ml +f -p me -P "${XILINX_VITIS}/aietools/data/aie_ml/lib" \
         -c t.cc) > "$t/log" 2>&1
     rc=$?
-    log="$(cat "$t/log")"
+    _aiehlc_lic_log="$(cat "$t/log")"
     rm -rf "$t"
-    if [ "$rc" -eq 0 ]; then
-        echo "${XILINX_VITIS:-}" > "$stamp"
-        rm -f "$kc"
-        echo "AIE compiler (xchesscc): OK"
-        return 0
-    fi
-    if printf '%s' "$log" | grep -qi 'licen'; then
-        cat <<'EOF'
-WARNING: the AIE kernel compiler (xchesscc) has no license:
-EOF
-        printf '%s\n' "$log" | grep -i -m3 'licen' | sed 's/^/    /'
-        cat <<'EOF'
-  Request an AI Engine tools license (node-locked to this machine's MAC address) from the AMD
-  Product Licensing site, https://www.xilinx.com/getlicense, copy the Xilinx.lic file to
-  ~/.Xilinx/ or point to it:  export XILINXD_LICENSE_FILE=<path to the .lic file>
-  Step by step: doc/setup.md, "Step 2: the AIE compiler license"
-  then rerun: source script/setup.sh
-  Until then aiehlc.sh builds kernels with the open-source llvm-aie compiler (experimental),
-  and the AIE simulator (--platform sim) does not work.
-EOF
-        echo "llvm-aie" > "$kc"
-    else
-        echo "WARNING: test compile with xchesscc failed (rc $rc):"
-        printf '%s\n' "$log" | tail -5 | sed 's/^/    /'
-    fi
-    return 0
+    return $rc
+}
+
+# aiehlc_license_use <file | port@server>: export it for xchesscc and keep it for later shells.
+aiehlc_license_use() {
+    case "$1" in
+        *@*) ;;
+        *) [ -f "$1" ] || { echo "ERROR: $1 is not a file"; return 1; } ;;
+    esac
+    export XILINXD_LICENSE_FILE="$1${XILINXD_LICENSE_FILE:+:$XILINXD_LICENSE_FILE}"
+    printf '%s\n' "$1" > "${AIEHLC_DIR%/}/.aiehlc_license"
+}
+
+# aiehlc_aie_license_check: xchesscc must have its license. Without one, setup prints how to get it
+# and (interactively) asks for it; llvm-aie for the kernels only when the user picks it.
+aiehlc_aie_license_check() {
+    command -v xchesscc >/dev/null 2>&1 || return 0
+    local stamp="${AIEHLC_DIR%/}/.aiehlc_aie_license_ok" kc="${AIEHLC_DIR%/}/.aiehlc_kernel_compiler" ans val
+    [ -n "${AIEHLC_LICENSE:-}" ] && { aiehlc_license_use "$AIEHLC_LICENSE" || return 1; }
+    [ -f "$stamp" ] && [ "$(cat "$stamp")" = "${XILINX_VITIS:-}" ] && return 0
+    while :; do
+        if aiehlc_aie_license_test; then
+            echo "${XILINX_VITIS:-}" > "$stamp"
+            rm -f "$kc"
+            echo "AIE compiler (xchesscc): OK -- license found"
+            return 0
+        fi
+        if ! printf '%s' "$_aiehlc_lic_log" | grep -qi 'licen'; then
+            echo "WARNING: test compile with xchesscc failed:"
+            printf '%s\n' "$_aiehlc_lic_log" | tail -5 | sed 's/^/    /'
+            return 0
+        fi
+        echo
+        echo "=================================================================================="
+        echo "The AIE kernel compiler (xchesscc) has no license:"
+        printf '%s\n' "$_aiehlc_lic_log" | grep -i -m2 'licen' | sed 's/^/    /'
+        echo "=================================================================================="
+        aiehlc_license_steps
+        [ "$(cat "$kc" 2>/dev/null)" = "llvm-aie" ] && {
+            echo "Kernels are built with llvm-aie (your earlier choice) until the license works."; return 0; }
+        if [ ! -t 0 ]; then
+            echo "Kernel builds will fail until the license is set up"
+            echo "(or set AIEHLC_KERNEL_COMPILER=llvm-aie to use the open-source compiler)."
+            [ "${AIEHLC_KERNEL_COMPILER:-}" = "llvm-aie" ] && echo "llvm-aie" > "$kc"
+            return 0
+        fi
+        echo
+        echo "  1) I have the license file: enter its path"
+        echo "  2) I use a license server: enter <port>@<server>"
+        echo "  3) Stop here; I will get the license and rerun source script/setup.sh"
+        echo "  4) Build kernels with the open-source llvm-aie compiler for now (experimental, no simulator)"
+        read -r -p "Choose [1-4]: " ans
+        case "$ans" in
+            1) read -r -p "Path to the .lic file: " val; aiehlc_license_use "${val/#\~/$HOME}" || continue ;;
+            2) read -r -p "<port>@<server>: " val; aiehlc_license_use "$val" || continue ;;
+            3) return 1 ;;
+            4) echo "llvm-aie" > "$kc"
+               echo "Kernels will be built with llvm-aie; rerun source script/setup.sh once the license is set up."
+               return 0 ;;
+            *) echo "No choice made"; return 1 ;;
+        esac
+    done
 }

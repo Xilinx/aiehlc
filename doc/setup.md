@@ -63,9 +63,19 @@ branch `xlnx_rel_v2026.2`; `AIE_RT_REPO` / `AIE_RT_BRANCH` to pick another).
 
 ### Step 2: the AIE compiler license
 
-The AIE kernel compiler (`xchesscc`) and the AIE simulator need an AI Engine tools license; the
-rest of Vitis does not. Setup tests it with a one-line kernel compile and tells you when it is
-missing (`AIEMLbuild license not found` or similar). To get one:
+The AIE kernel compiler (`xchesscc`, the default) and the AIE simulator need an AI Engine tools
+license; the rest of Vitis does not. Setup tests it with a one-line kernel compile. When it is
+missing (`AIEBuild license not found` or similar), setup prints the steps below with this
+machine's host IDs filled in and asks:
+
+```
+  1) I have the license file: enter its path
+  2) I use a license server: enter <port>@<server>
+  3) Stop here; I will get the license and rerun source script/setup.sh
+  4) Build kernels with the open-source llvm-aie compiler for now (experimental, no simulator)
+```
+
+The license you give is kept for later shells (`.aiehlc_license`). To get one:
 
 1. **Find your host ID.** A node-locked license is tied to the network card (MAC address) of the
    machine that compiles:
@@ -80,19 +90,19 @@ missing (`AIEMLbuild license not found` or similar). To get one:
    the error, e.g. `AIEMLbuild`, `AIEMLv2build`), choose **node-locked**, and enter the host ID
    from step 1. Licensing sends a `Xilinx.lic` file (also downloadable from the site's
    *Manage Licenses* tab).
-3. **Install it.** Copy the file to `~/.Xilinx/` (Vitis looks there), or point to it:
+3. **Give it to setup:** answer 1 (or 2 for a license server) at the prompt, or
    ```bash
-   mkdir -p ~/.Xilinx && cp Xilinx.lic ~/.Xilinx/
-   # or: export XILINXD_LICENSE_FILE=/path/to/Xilinx.lic
-   # a license server instead: export XILINXD_LICENSE_FILE=<port>@<server>
+   AIEHLC_LICENSE=/path/to/Xilinx.lic source script/setup.sh      # or AIEHLC_LICENSE=<port>@<server>
    ```
+   Setting `XILINXD_LICENSE_FILE` yourself, or copying the file to `~/.Xilinx/`, works as well.
 4. **Check it:** `source script/setup.sh` again; it prints `AIE compiler (xchesscc): OK`.
 
 In `script/docker.sh` the container sees `~/.Xilinx` and every `*_LICENSE_FILE` variable, and runs
 with the host's network so a node-locked license matches the host ID.
 
-Until the license works, setup switches kernel builds to the open-source llvm-aie compiler on its
-own (see [section 2](#2-user-setup-without-vitis) for its limits); the simulator needs the license.
+Without a license, kernel builds fail unless you pick answer 4 (llvm-aie, see
+[section 2](#2-user-setup-without-vitis) for its limits); the simulator needs the license either way.
+Without a terminal (CI), set `AIEHLC_LICENSE`, or `AIEHLC_KERNEL_COMPILER=llvm-aie` for answer 4.
 
 ### Step 3: compile an example
 
