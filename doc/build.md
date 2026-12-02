@@ -9,7 +9,7 @@ Both need Vitis (`/proj` on AMD machines; `setup.sh` finds or installs it otherw
 
 ```bash
 bash script/docker.sh                 # optional: Ubuntu 22.04 image with every host package
-source script/setup.sh                # Vitis env + upstream aie-rt (branch xlnx_rel_v2026.2)
+source script/setup.sh                # Vitis env + aie-rt (see below)
 source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
 # run it on a VEK385: USERNAME = your login on the board's host, VEK385IP = that host,
@@ -51,7 +51,9 @@ every git worktree), `$AIEHLC_LLVM_BUILD`, the tree's own
 `cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into
 `thirdparty/llvm-project-24/build`, about an hour; `LLVM_REF=<ref>` to pick another,
 `AIEHLC_LLVM_SRC_DIR=<dir>` (env or `-D`) to move it, `-DAIEHLC_AUTO_BUILD_LLVM=OFF` to get an error instead).
-aie-rt repo/branch: `AIE_RT_REPO`, `AIE_RT_BRANCH`.
+aie-rt: `setup.sh` clones `github.com/AMD-AECG-AIENGINE/aie-rt` branch `main-aie-next`, and when
+that fails `github.com/Xilinx/aie-rt` branch `xlnx_rel_v2026.2`. `AIE_RT_REPO` (+ `AIE_RT_BRANCH`)
+uses only that repo.
 `VITIS_SETTINGS_PATH` (or `--vitis-settings`) picks the Vitis `settings64.sh`; an `XILINX_VITIS`
 already in the environment is kept.
 

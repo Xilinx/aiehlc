@@ -1526,4 +1526,4 @@ to reload the MCP server.
   README line or a header comment). Never commit secrets or tokens (e.g.
   `claude.sh`), absolute personal paths, or board images (`HashBlock0.bin`).
 - **AIE-RT for control-plan hardware demos:** `thirdparty/alib/aie-rt` must track `AMD-AECG-AIENGINE/aie-rt` branch `huaj`; it provides the expected TLAST-error option and bare-metal backend behavior.
-- **Default `script/setup.sh`:** clones aie-rt (`main-aie`, `AIE_RT_REPO` or `https://gitenterprise.xilinx.com/ai-engine/aie-rt`) and installs its public headers into `thirdparty/alib/include`. `aiehlc.sh` uses that tree. The Vitis `aietools` `xaiengine.h` is the aie-codegen subset and does not declare `XAie_RoutingInstance`.
+- **Default `script/setup.sh`:** clones aie-rt (`AMD-AECG-AIENGINE/aie-rt` `main-aie-next`, else `Xilinx/aie-rt` `xlnx_rel_v2026.2`; `AIE_RT_REPO` / `AIE_RT_BRANCH` override) and installs its public headers into `thirdparty/alib/include`. `aiehlc.sh` uses that tree. The Vitis `aietools` `xaiengine.h` is the aie-codegen subset and does not declare `XAie_RoutingInstance`.

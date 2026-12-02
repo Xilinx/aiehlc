@@ -27,7 +27,7 @@ aierepo_download_check() {
     # No `set -e` here: this file is sourced, and errexit would leak into (and
     # later kill) the caller's interactive shell. Failures return non-zero.
     local AIE_REPO="$1"
-    local AIE_BRANCH="${AIE_RT_BRANCH:-xlnx_rel_v2026.2}"
+    local AIE_BRANCH="${2:-${AIE_RT_BRANCH:-${AIE_RT_PRIMARY_BRANCH}}}"
     if [ -z "$AIE_REPO" ]; then
          echo "AIE_REPO is $AIE_REPO set to empty exit"
          return 1
@@ -46,7 +46,8 @@ aierepo_download_check() {
     fi
 
     if [ ! -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] ; then
-        if ! git clone --branch "$AIE_BRANCH" "$AIE_REPO" "$AIE_DRIVER_PARENT_DIR/aie-rt"; then
+        if ! GIT_TERMINAL_PROMPT=0 git clone --branch "$AIE_BRANCH" "$AIE_REPO" "$AIE_DRIVER_PARENT_DIR/aie-rt"; then
+            rm -rf "$AIE_DRIVER_PARENT_DIR/aie-rt"
             echo "ERROR: failed to clone aie-rt (branch $AIE_BRANCH) from $AIE_REPO."
             echo "       Check GitHub credentials for that repo, or set AIE_RT_REPO to a reachable URL or local clone."
             return 1
@@ -65,12 +66,29 @@ USE_LLVMAIE=0
 SKIP_BSP=0
 LOCAL_AIE_RT_REPO=0
 PATH_SET_ONLY=0
-# Public upstream aie-rt. Default branch xlnx_rel_v2026.2: it has the AIE2PS
-# driver and XAIE_PART_INIT_OPT_CTRL_TLASTERROR_DISABLE (used by the
-# high-throughput control path in src/mlir/runtime/aie_runtime.c, required);
-# main-aie and xlnx_rel_v2026.1 lack it and are not supported.
-# Override with AIE_RT_REPO=<url|local clone> and AIE_RT_BRANCH=<branch>.
-AIE_RT_DEFAULT_REPO="${AIE_RT_REPO:-https://github.com/Xilinx/aie-rt.git}"
+# aie-rt: AMD-AECG-AIENGINE/aie-rt main-aie-next first, else Xilinx/aie-rt xlnx_rel_v2026.2.
+# Both have the AIE2PS driver and XAIE_PART_INIT_OPT_CTRL_TLASTERROR_DISABLE (used by the
+# high-throughput control path in src/mlir/runtime/aie_runtime.c, required); Xilinx main-aie and
+# xlnx_rel_v2026.1 lack it and are not supported.
+# AIE_RT_REPO=<url|local clone> [AIE_RT_BRANCH=<branch>] uses only that repo, no fallback.
+AIE_RT_PRIMARY_REPO="https://github.com/AMD-AECG-AIENGINE/aie-rt.git"
+AIE_RT_PRIMARY_BRANCH="main-aie-next"
+AIE_RT_FALLBACK_REPO="https://github.com/Xilinx/aie-rt.git"
+AIE_RT_FALLBACK_BRANCH="xlnx_rel_v2026.2"
+
+# aierepo_clone_default: the AIE_RT_REPO override, else the primary repo, else the fallback.
+aierepo_clone_default() {
+    if [ -n "${AIE_RT_REPO:-}" ]; then
+        echo "Installing aie-rt headers from ${AIE_RT_REPO} (branch ${AIE_RT_BRANCH:-${AIE_RT_PRIMARY_BRANCH}})"
+        aierepo_download_check "${AIE_RT_REPO}"
+        return
+    fi
+    echo "Installing aie-rt headers from ${AIE_RT_PRIMARY_REPO} (branch ${AIE_RT_PRIMARY_BRANCH})"
+    aierepo_download_check "${AIE_RT_PRIMARY_REPO}" "${AIE_RT_PRIMARY_BRANCH}" && return 0
+    [ -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] && return 1   # cloned, but its headers failed
+    echo "Falling back to ${AIE_RT_FALLBACK_REPO} (branch ${AIE_RT_FALLBACK_BRANCH})"
+    aierepo_download_check "${AIE_RT_FALLBACK_REPO}" "${AIE_RT_FALLBACK_BRANCH}"
+}
 VITIS_SETTINGS_PATH="${VITIS_SETTINGS_PATH:-/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh}"
 AIEHLC_DEV=0
 GEN_BSP=0
@@ -317,8 +335,7 @@ if [ "$SKIP_BSP" -eq 0 ]; then
         echo "BSPs already exist. Skipping generation."
     fi
 
-    echo "Installing aie-rt headers from ${AIE_RT_DEFAULT_REPO}"
-    aierepo_download_check "${AIE_RT_DEFAULT_REPO}"
+    aierepo_clone_default
 else
     if [ "${PATH_SET_ONLY:-0}" -eq 0 ]; then
         echo "Skipping BSP generation due to --skip-bsp option."
