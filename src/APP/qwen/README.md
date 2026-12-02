@@ -42,6 +42,67 @@ switching is one more run of the script (~2 minutes when both exist). Both meshe
 
 The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../doc/plan/qwen_palmyra.md).
 
+## Where each op runs: AIE vs APU (A78)
+
+Qwen3.5-9B: 32 decoder layers = 24 Gated DeltaNet (linear attention) + 8 full attention (every 4th layer), hidden
+4096, MLP 12288, 248,320-token vocabulary, plus one MTP layer for the drafts. The rule: **every int4 weight matrix
+runs on the AIE** (`m->matmul` = `qw_matmul_aie`; only a non-int4 matrix would fall back to the CPU), plus, with
+`-D QW_ATTN_AIE`, the full-attention heads. Everything else runs on the A78 cores.
+
+**In short, per forward pass** (one pass of n tokens: up to 32 in prefill, up to 4 in a decode verify pass; the counts
+do not depend on n, the work inside each op does):
+
+| | op kinds | op instances per forward | share of a decode step |
+|---|---|---|---|
+| AIE | 7 weight matmuls (+ 1: full-attention heads with `QW_ATTN_AIE`) | 129 matmuls = 477 launches of 4096 x 4096 (+ 8 attention layers) | ~80 % |
+| A78 | 18 (norms, gates, DeltaNet recurrence, conv, RoPE, KV cache, attention when not on the AIE, sampling, ...) | ~347 (+ x quantization and y scatter around each of the 129 matmuls) | ~20 % on 7 cores |
+
+Per MTP draft: 6 matmuls on the AIE (+ the MTP layer's attention with `QW_ATTN_AIE`), the rest of the MTP layer on
+the A78.
+
+**AIE ops** (int4 weights x int8 activations, `aie/qwen_gemv_kernel.cc`; one launch = 4096 rows x 4096 columns):
+
+| op | weight (rows x cols) | per forward | launches each | launches per forward |
+|---|---|---|---|---|
+| DeltaNet in_proj (q, k, v, z) `la.qkvz` | 12288 x 4096 | 24 | 3 | 72 |
+| DeltaNet out_proj `la.out` | 4096 x 4096 | 24 | 1 | 24 |
+| full-attention q (with gate), k, v `fa.qkv` | 10240 x 4096 (12288 padded) | 8 | 3 | 24 |
+| full-attention o_proj `fa.o` | 4096 x 4096 | 8 | 1 | 8 |
+| MLP gate + up `mlp.gu` | 24576 x 4096 | 32 | 6 | 192 |
+| MLP down `mlp.down` | 4096 x 12288 | 32 | 3 | 96 |
+| lm_head | 248320 x 4096 (fast mode: first 96 K rows) | 1 | 61 (fast: 24) | 61 (fast: 24) |
+| **total weight matmuls** | | **129** | | **477** (fast: 440) |
+| full-attention heads: q.K, softmax, p.V (`-D QW_ATTN_AIE`, once the cache holds >= `QW_ATTN_MIN` = 192 slots) | K / V cache, int8 | 8 | ceil(slots / 512) per 4 query tokens | |
+| MTP draft: `mtp.fc` (4096 x 8192), its qkv, o, gate + up, down, lm_head on the 48 K draft vocabulary | | 6 per draft | | |
+
+**A78 ops** (`engine/qwen_engine.c`, NEON, the parallel parts split over 7 cores):
+
+| op | where | per forward |
+|---|---|---|
+| embedding lookup (int4 row, dequantized) | input | 1 |
+| RMSNorm (input + post-attention) | every layer | 64 |
+| residual adds | every layer | 64 |
+| SwiGLU: silu(gate) x up | every MLP | 32 |
+| final RMSNorm | output | 1 |
+| DeltaNet a / b projection (fp32 GEMV, 64 x 4096 -- too small to launch) | DeltaNet layers | 24 |
+| DeltaNet causal conv1d (kernel 4) + SiLU | DeltaNet layers | 24 |
+| DeltaNet q / k L2 norm | DeltaNet layers | 24 |
+| DeltaNet decay and beta (softplus, exp, sigmoid) | DeltaNet layers | 24 |
+| DeltaNet state recurrence (32 heads x 128 x 128, rank-1 update, two banks for rollback) | DeltaNet layers | 24 |
+| DeltaNet gated RMSNorm x silu(z) | DeltaNet layers | 24 |
+| q_norm / k_norm (RMSNorm per head) | full-attention layers | 8 |
+| RoPE on q and k | full-attention layers | 8 |
+| K / V cache write (and, with `QW_ATTN_AIE`, its int8 copy in the launch layout, `qt_put`) | full-attention layers | 8 |
+| attention heads q.K, softmax, p.V -- **only without `QW_ATTN_AIE` or below `QW_ATTN_MIN`** | full-attention layers | 8 |
+| attention output gate: x sigmoid(gate) | full-attention layers | 8 |
+| x quantization to int8 + y scatter (around every AIE matmul) | every AIE matmul | 129 |
+| sampling: argmax, draft acceptance, commit / rollback / branch replay | output | 1 |
+
+The DeltaNet recurrence is the largest A78 part: it is sequential per token and per head and reads and writes a
+64 KB fp32 state per head (32 heads x 24 layers = 48 MB). Moving more of these parts (the K / V
+quantization, the norms) onto the AIE is possible: the KCO lookup table freed ~8.4 KB of the core's program memory
+(skill **kcotiletable**).
+
 ## Layout
 
 | dir | file | what |
@@ -61,6 +122,32 @@ The plan, the budget and the log are in [`doc/plan/qwen_palmyra.md`](../../../do
 | | `qwen_smp.c/.h` | worker A78 cores (clusters 1..3) for the engine's CPU parts: a resident stub + mailbox, reused across app loads (skill **a78workercores**) |
 | | `qwen_load.c`, `qwen_board.py` | loader ELFs that put the blob into DDR_LOW1; ELF link helper |
 | `web/` | `qwen_web.py`, `index.html` | chat page (port 8101): per question a prompt object is linked and run on the board, tokens are streamed, the AIE / A78 / DDR panel is colored from the measured times, answers are rendered as Markdown |
+
+## The same matmul on the A78 cores (`a78/`)
+
+`a78/qwen_gemv_a78.c` is the weight matmul without the AIE: NEON dot products on the int4 weights, the row blocks
+split over the seven A78 cores the app has (`-D QW_A78` instead of `-D QW_AIE`, no aiehlc library; it reads the
+blob the CPU way, so it needs the 4 x 4 mesh's blob -- no launch groups, no DDR zones). Bit-identical to the
+reference `qw_matmul_cpu` (`-D QW_A78_CHECK`). Measured on VEK385_2 (palmyra-14, 2026-11-30), en / zh / poem:
+
+| board | weight matmuls on | no speculative decoding | default (drafts, branch, fast mode) | one 4096 x 4096 matrix |
+|---|---|---|---|---|
+| VEK385_2 | seven A78 cores | 4.07 / 4.08 / 4.08 tok/s | 4.9 / 5.2 / 5.2 tok/s | 0.49 ms for 1 token, 0.93 ms for 4 |
+| VEK385_2 | the AIE, 4 x 8 mesh | 7.77 | 14.7 / 14.2 / 14.7 | 0.268 ms for up to 4 |
+| VEK385 rev B | seven A78 cores | 5.53 / 5.52 / 5.53 | 6.8 / 7.3 / 7.3 | 0.32 ms for 1 token, 0.60 ms for 4 |
+| VEK385 rev B | the AIE, 4 x 8 mesh, two blob copies | 8.55 | 16.7 / 16.3 / 16.7 | 0.238 ms for up to 4 |
+
+(VEK385 rev B: vek385-25, the 6400 all-GMIO PDI; its A78 run had the 4 x 4 blob in the C0C1 group.)
+
+The A78s read memory about as fast as the AIE does (seven cores: 27 GB/s; eight shim columns: 33 GB/s), but
+they also have to unpack the nibbles and do the products: a pass over the weights takes 0.245 s (16.7 GB/s),
+and every extra token column costs compute, so speculative decoding gains 1.2-1.3 x there against 1.9 x on the
+AIE, where the columns of a launch are nearly free. A first implementation, not tuned.
+
+Its tokens are the reference's, not always the AIE's: with `-D QW_A78_VERIFY` 1,500 consecutive matmuls (a
+prefill and two tokens) were bit-identical to `qw_matmul_cpu`, yet without speculation the en and poem answers
+leave the AIE's after 3-4 tokens (zh is identical for all 64). The AIE kernel sums in another fp32 order, and
+a near tie between two tokens falls the other way.
 
 ## Run it
 
@@ -115,8 +202,17 @@ first), linked with `--obj $LIB/libqwen_gemv_lib.a -L $LIB -l xaienginea78`, and
 - **Rebuild the library with a current `hostcompile.sh`.** The generated host.cc references `routing` only
   weakly, and an archive built before the fix did not bring `routing.o` along: the first launch hung unless
   the link carried `-Wl,--undefined=_Z7routingP12XAie_DevInst`. Skill **aiehlclibraryrouting**.
-- **VEK385_2, not VEK385 rev A / B.** The rev A / B A78 sees 2 + 2 GB (the other DDR windows hang it, and AIE reads there
-  are ~25 % wrong), so the 4.98 GB blob does not fit. On VEK385_2 DDR_LOW1 is 6 GB on the 2026-11-25 PDI.
+- **VEK385 rev B runs it too, faster (2026-11-30, vek385-25, the LPDDR5X-6400 all-GMIO PDI pair): 16.7 / 16.3 / 16.7
+  tok/s** against 14.7 / 14.2 / 14.7 on VEK385_2, the same library and blob, the tokens identical. That PDI gives
+  20 GiB in two groups of memory controllers (C0C1: `0x0` 2 GiB + `0x8_0000_0000` 6 GiB; C2C3:
+  `0x500_0000_0000` 8 GiB; rev A: 10 GiB, 2 GiB at `0x8_`). One group alone reads slower than VEK385_2 (11.9
+  tok/s, 0.357 ms per launch), so the blob is loaded twice -- `qwen_board.py loaders ... --bases
+  0x50000000000,0x50070000000,0x500E0000000` for the second copy -- and the app is built with
+  `-D QW_ALT_BASE=0x50000000000ULL -D QW_ALT_COLS=0x14021ULL`: the shims of those array columns read the copy
+  (`__Runtime_plan_ddr_alt`), 0.238 ms per launch. Which four columns makes no difference (16.3-16.6).
+  Board commands: `-board vek385-N -host <farm host>`, `VEK385_REV=b VEK385_BOOT_PDI=... VEK385_PLD_PDI=...
+  PAL_CONSOLE=com1 NETBOOT_DMA_BASE=""`. Skill **qwenvek385revb**. Rev A cannot hold two copies (not tried: the
+  blob would have to be split between the groups); the old VEK385 PDIs showed the A78 2 + 2 GB only.
 - **netboot places segments in DDR_LOW0 only**, so a loader carries its chunk there and copies it up.
 - **x / y buffers are cached** with an explicit flush / invalidate around each launch. Uncached A78 stores
   run at ~0.5 GB/s. Forgetting the flush gives stale x (MTP acceptance drops to 0 %).
@@ -142,3 +238,48 @@ first), linked with `--obj $LIB/libqwen_gemv_lib.a -L $LIB -l xaienginea78`, and
   prompt object carries `qw_prompt_exact`). Exact: 12.9 / 12.9 / 11.3 tok/s; default: 14.3 / 13.8 / 13.7.
 - In exact mode, MTP decoding emits exactly the plain greedy sequence (the drafts are verified), so the text does not depend
   on acceptance.
+
+## Full attention on the AIE (`-D QW_ATTN_AIE`, 4 x 8 mesh)
+
+The eight full-attention layers and the MTP layer compute `softmax(q . K) V` over the whole K / V cache for every
+new token. On the A78 cores that grows with the context until it is as much work as the weights: at 2,048 cached
+tokens a 4-token pass spends 15.9 ms per layer there. With `-D QW_ATTN_AIE` the heads run on the AIE once a pass
+reaches `QW_ATTN_MIN` (192) cache slots -- a second mode of the same persistent `qwen_gemv` kernel, so no kernel
+is reloaded and the plan (and the weight blob) is unchanged:
+
+- **Kernel** (`aie/qwen_gemv_kernel.cc`, `QT_*`): the x block carries a header and the queries instead of an
+  activation; the weight stream carries 512 cache slots of K and V. Two cores per head, two query tokens each:
+  `mmul<4,16,8>` int8 x int8 for the scores and for `p x V`, softmax online (running maximum) over as many launches
+  as the cache needs. No fp32 multiply and no scalar float -- they do not fit the core's 16 KB program memory --
+  so every scale is a power of two applied to the float's exponent bits, and `2^r` is a bf16 polynomial.
+- **Host** (`engine/qwen_attn_aie.c`): `qt_put` keeps an int8 copy of each layer's K / V cache in the layout a
+  launch reads (through the library's `aiehlc_plan_arrange`), `qt_attend` runs `ceil(slots / 512)` launches for
+  up to 4 query tokens. The engine calls it through `m->attn_sync / attn_run`; rmsnorm, RoPE and the gates stay
+  on the A78. Memory: 9 layers x 8 launches x 8.9 MB = 641 MB at `QW_ATTN_BASE` (above the blob).
+- **Not exact**: K, V and the queries are int8, the weights 7 bits per 16 slots. Measured on a real prompt
+  (`-D QW_ATTN_CHECK`): 2.06 % rms against the fp32 attention (ideal 8-bit steps would give ~1.2 %). The answers
+  read the same but are not token-identical; the exact switch (`QW_EXACT`, the chat page's "exact" box) keeps the
+  attention in fp32 on the A78. Without `QW_ATTN_AIE`, and below `QW_ATTN_MIN`, tokens are bit-identical to before.
+
+One full-attention layer, a 4-token pass, palmyra-23 (`-D QW_ATTN_BENCH`):
+
+| cache slots | A78, 7 cores | AIE | |
+|---|---|---|---|
+| 256 | 1.68 ms | 1.06 ms | 1.6x |
+| 512 | 3.34 ms | 1.33 ms | 2.5x |
+| 1024 | 6.80 ms | 1.63 ms | 4.3x |
+| 2048 | 15.9 ms | 2.16 ms | 7.8x |
+| 4000 | 35.8 ms | 3.00 ms | 11.6x |
+
+The whole model, 127 generated tokens after a prompt of that length, palmyra-23, 2026-12-01:
+
+| prompt tokens | decode, attention on the A78 | decode, on the AIE | | prefill A78 -> AIE |
+|---|---|---|---|---|
+| 27 | 14.55 tok/s | 14.55 tok/s (stays on the A78) | -- | 0.94 s |
+| 945 | 9.92 tok/s | 13.03 tok/s | +31 % | 38.3 -> 34.0 s |
+| 1551 | 8.85 tok/s | 12.70 tok/s | +43 % | 71.9 -> 56.3 s |
+| 3131 | 5.63 tok/s | 12.37 tok/s | +120 % | 195.0 -> 116.9 s |
+
+At a short context there is nothing to gain: attention is under 2 % of the time there. Build: add
+`engine/qwen_attn_aie.c` and the library directory (for `aiehlc_plan.h`) to the app, `-D QW_ATTN_AIE -D QW_CTX=4096`;
+the chat page: `qwen_web.py ... --define QW_ATTN_AIE`. Skill: **qwenattentionaie**.

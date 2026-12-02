@@ -28,14 +28,30 @@ def write(out_dir: Path, origin: str, sem: GemmSem, org: Organization, plan: Aie
           f"{org.per_thread_outputs} outputs per thread",
           f"- scalar body: {scalar_note}", *[f"- note: {n}" for n in org.notes], "",
           "## Decisions (" + " x ".join(f"{k}={v}" for k, v in real_dims.items()) + ")", "",
-          "| topic | source | AIE | why |", "|---|---|---|---|"]
+          "| topic | source | source lines | AIE | why |", "|---|---|---|---|---|"]
     for d in plan.decisions:
-        cells = [x.replace("|", "\\|") for x in (d.topic, d.source, d.aie, d.why)]
+        cells = [x.replace("|", "\\|") for x in (d.topic, d.source, d.lines or "-", d.aie, d.why)]
         md.append("| " + " | ".join(cells) + " |")
+    md += _source_lines(plan)
     (out_dir / f"{tool}_report.md").write_text("\n".join(md) + "\n")
     js = {"origin": origin, "semantics": dataclasses.asdict(sem), "organization": dataclasses.asdict(org),
-          "plan": {k: v for k, v in dataclasses.asdict(plan).items() if k not in ("decisions", "body")},
+          "plan": {k: v for k, v in dataclasses.asdict(plan).items() if k not in ("decisions", "body", "smap")},
           "decisions": [dataclasses.asdict(d) for d in plan.decisions], "trace_dims": trace_dims,
           "dims": real_dims, "scalar_body": scalar_note}
     (out_dir / f"{tool}_report.json").write_text(json.dumps(js, indent=2, default=str) + "\n")
     return out_dir / f"{tool}_report.md"
+
+
+def _source_lines(plan: AiePlan) -> list[str]:
+    """Every source line the trace (or the text, for declarations) tied to a role, with the line's text."""
+    sm = plan.smap
+    if sm is None or not sm.roles:
+        return []
+    from .provenance import ROLE_TITLES
+    out = ["", f"## Source lines by role ({sm.name}; from the trace's call sites, declarations from the text)", "",
+           "| role | line | source text | note |", "|---|---|---|---|"]
+    for role, r in sm.roles.items():
+        for n in r.lines:
+            txt = sm.line_text(n).replace("|", "\\|")
+            out.append(f"| {ROLE_TITLES.get(role, role)} | {n} | `{txt}` | {r.note} |")
+    return out

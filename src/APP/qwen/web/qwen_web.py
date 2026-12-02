@@ -31,11 +31,14 @@ class Board:
         self.lock = threading.Lock()
         self.work = tempfile.mkdtemp(prefix="qwen_web_")
         defs = ["QW_AIE", "QW_VERIFY=0", "QW_STREAM", "QW_PROMPT_EXTERN", f"QW_SEGS={SEGS}"] + list(a.define or [])
+        if not any(d.split("=")[0] == "QW_CTX" for d in defs):
+            defs.append(f"QW_CTX={CTX}")  # a 2560-token answer after a prompt (the engine's default is 2048)
         self.objs = qwen_board.compile_objs(
             os.path.join(self.work, "obj"),
             [os.path.join(HERE, "../board/qwen_main.c"), os.path.join(ENGINE, "qwen_engine.c"),
-             os.path.join(ENGINE, "qwen_aie.c"), os.path.join(HERE, "../board/qwen_smp.c")], defs=defs,
-            incs=[ENGINE, os.path.join(HERE, "../board")])
+             os.path.join(ENGINE, "qwen_aie.c"), os.path.join(ENGINE, "qwen_attn_aie.c"),
+             os.path.join(HERE, "../board/qwen_smp.c")], defs=defs,
+            incs=[ENGINE, os.path.join(HERE, "../board"), a.lib])  # (the library: aiehlc_plan.h for QW_ATTN_AIE)
         self.waiting = 0
 
     def elf(self, ids, ngen, exact=False):
@@ -50,14 +53,14 @@ class Board:
             f.write(f'extern "C" const int qw_prompt_exact = {1 if exact else 0};\n')
         out = os.path.join(d, "qwen.elf")
         qwen_board.build_elf(out, [src], objs=self.objs + [os.path.join(self.a.lib, "libqwen_gemv_lib.a")],
-                             heap=0x20000000, opt="-O2", extra_ld=["-L" + self.a.lib],
+                             heap=0x30000000, opt="-O2", extra_ld=["-L" + self.a.lib],
                              libs=["xaienginea78"])
         return out
 
     def run(self, elf):
         """yields console lines of one board run"""
         cmd = [sys.executable, os.path.join(REPO, "script/test/apppaltest.py"), "-board", self.a.board, "-host",
-               self.a.host, "-y", "--netload", "--netload-max-run-ms", "300000", "--lock-wait", "1800", elf]
+               self.a.host, "-y", "--netload", "--netload-max-run-ms", "900000", "--lock-wait", "1800", elf]
         p = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                              errors="replace")
         for line in p.stdout:
@@ -65,6 +68,7 @@ class Board:
         p.wait()
 
 
+CTX = 4096  # the context the board app is built for (QW_CTX): prompt + answer
 DDR_PEAK_GBS = 26.0  # the deployment's AIE read bandwidth (set from --ddr-peak in main)
 
 
@@ -118,11 +122,12 @@ class App:
         msgs = [m for m in body.get("messages", []) if m.get("role") in ("user", "assistant") and m.get("content")]
         think = bool(body.get("think"))
         exact = bool(body.get("exact", self.a.exact))  # the exact greedy text instead of the fast decoding
-        ngen = max(1, min(int(body.get("max_tokens", 256)), 1500))
+        ngen = max(1, min(int(body.get("max_tokens", 2560)), 2560))
         text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=think)
         ids = self.tok(text).input_ids
-        if len(ids) + ngen > 2000:
-            send({"type": "error", "text": f"prompt {len(ids)} tokens + {ngen} new exceeds the 2048-token context"})
+        ngen = min(ngen, CTX - 48 - len(ids))  # a long conversation leaves less room for the answer
+        if ngen < 16:
+            send({"type": "error", "text": f"the conversation ({len(ids)} tokens) fills the {CTX}-token context"})
             return
         self.board.waiting += 1
         send({"type": "status", "text": f"queued ({self.board.waiting} on the board)"})

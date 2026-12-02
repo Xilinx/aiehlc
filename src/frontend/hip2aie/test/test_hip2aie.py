@@ -15,7 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[3]))  # src/
 
-from frontend.hip2aie import emit_aie, mapping, recognize, scalarbody, trace  # noqa: E402
+from frontend.hip2aie import emit_aie, mapping, provenance, recognize, scalarbody, trace  # noqa: E402
 from frontend.hip2aie import source as S  # noqa: E402
 from frontend.hip2aie.__main__ import trace_dims  # noqa: E402
 
@@ -253,6 +253,67 @@ class FloatTests(unittest.TestCase):
         self.assertEqual(emit_aie.aie_spelling("C_BLK(i, j) = __float2bfloat16(acc);"), "C_BLK(i, j) = (bfloat16)(acc);")
         self.assertEqual(emit_aie.aie_spelling("acc += __half2float(A_BLK(i, k));"), "acc += (float)(A_BLK(i, k));")
         self.assertEqual(emit_aie.aie_spelling("C_BLK(i, j) = (_Float16)acc;"), "C_BLK(i, j) = (float16)acc;")
+
+
+def line_of(path: Path, text: str, after: int = 0) -> int:
+    """1-based number of the first line after `after` containing `text` (tests stay valid when a file moves)."""
+    for i, l in enumerate(path.read_text().splitlines()[after:], start=after + 1):
+        if text in l:
+            return i
+    raise AssertionError(f"`{text}` not in {path}")
+
+
+class ProvenanceTests(unittest.TestCase):
+    """The `<- file:line` comments: lines come from the trace's call sites, emission only adds comments."""
+
+    def smap(self):
+        t, tr, sem, _ = traced("hip", "gemm_mf<128, 128, 64, 2>")
+        return provenance.SourceMap(tr.sites, HIP, sem.a, sem.b, sem.c, "gemm_mf", t.launch.line, "hip")
+
+    def test_v4_roles(self):
+        sm = self.smap()
+        k = line_of(HIP, "gemm_mf(const int8_t *A")
+        want = {"load_A": [line_of(HIP, "ra[q] = *(const int32x4 *)(A")],
+                "load_B": [line_of(HIP, "rb[q] = *(const int32x4 *)(B")],
+                "lds_store": [line_of(HIP, "*(int32x4 *)(As[buf]"), line_of(HIP, "*(int32x4 *)(Bs[buf]")],
+                "lds_load": [line_of(HIP, "af[mt][q] = *(const int32x4"), line_of(HIP, "bf[nt][q] = *(const int32x4")],
+                "matrix": [line_of(HIP, "__builtin_amdgcn_mfma_i32_32x32x8i8(af")],
+                "store_C": [line_of(HIP, "C[(size_t)row * N + col0 + nt * 32 + c]")],
+                # STAGES = 2: the prologue and the prefetch inside the K loop
+                "load_call": [line_of(HIP, "gload(0);", k), line_of(HIP, "gload((kc + 1) * BK);", k)],
+                "lds_store_call": [line_of(HIP, "sstore(0);", line_of(HIP, "gload(0);", k)),
+                                   line_of(HIP, "sstore(cur ^ 1);", k)],
+                "matrix_call": [line_of(HIP, "mfma_chunk<BK>(wa, wb", k)]}
+        for role, lines in want.items():
+            self.assertEqual(sm.roles[role].lines, lines, role)
+        barriers = sm.roles["barrier"].lines
+        self.assertEqual(len(barriers), 2)  # the STAGES == 2 branch's two __syncthreads, not the STAGES == 1 ones
+        self.assertGreater(barriers[0], line_of(HIP, "gload(0);", k))
+        self.assertEqual(sm.roles["launch"].lines, [line_of(HIP, "(gemm_mf<128, 128, 64, 2>)")])
+        self.assertEqual(sm.roles["matrix"].note, "mfma_32x32x8i8")
+        self.assertEqual(provenance.ranges([169, 170, 171, 172, 180]), "169-172,180")
+
+    def test_emit_adds_only_comments(self):
+        _, _, sem, org = traced("hip", "gemm_mf<128, 128, 64, 2>")
+        sm = self.smap()
+        for level in ("vector", "plan"):
+            bare = mapping.plan(sem, org, REAL, "hip", level)
+            ann = mapping.plan(sem, org, REAL, "hip", level, smap=sm)
+            a = emit_aie.emit(bare, _TMP / f"bare_{level}", "h2a", "test", ("M", "N", "K")).read_text()
+            b = emit_aie.emit(ann, _TMP / f"ann_{level}", "h2a", "test", ("M", "N", "K")).read_text()
+            self.assertIn("<- gemm_hip.cpp", b)
+            code = lambda t: [l for l in t.splitlines() if not l.lstrip().startswith("//")]
+            self.assertEqual(code(a), code(b), level)
+        body = (_TMP / "ann_plan" / "gemm_plan_body.cc").read_text()
+        self.assertGreaterEqual(body.count(" <- gemm_hip.cpp"), 10)
+        orig = (emit_aie.GEMM_PLAN_DIR / "gemm_plan_body.cc").read_text().splitlines()
+        self.assertEqual([l for l in body.splitlines() if " <- " not in l and "(annotated by " not in l], orig)
+
+    def test_listings_in_sync(self):
+        import subprocess
+        r = subprocess.run([sys.executable, str(REPO / "tutorial" / "hip2aie" / "make_listings.py"), "--check"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

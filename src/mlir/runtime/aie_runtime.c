@@ -7481,6 +7481,16 @@ static int rt_grp_marked(XAie_LocType t, int bd) {
 /* how often the launch's other starts / credits are taken: n in a group */
 static inline int rt_grp_times(void) { return g_grp_n > 1 ? g_grp_n : 1; }
 
+/* A second copy of a DDR range behind another memory-controller group (__Runtime_plan_ddr_alt): the shims of the
+ * columns in `cols` (bit c = array column c) read [base, base + bytes) at + delta, so half the columns load one
+ * group of controllers and half the other. The copy must hold the same bytes; cols = 0 ends it. */
+static uintptr_t g_alt_lo, g_alt_hi;
+static int64_t g_alt_delta;
+static uint64_t g_alt_cols;
+void __Runtime_plan_ddr_alt(void *base, size_t bytes, int64_t delta, uint64_t cols) {
+    g_alt_lo = (uintptr_t)base, g_alt_hi = (uintptr_t)base + bytes, g_alt_delta = delta, g_alt_cols = cols;
+}
+
 /* An output buffer as a ring of n launches. The plan's output BDs iterate over a launch's blocks and wrap; with
  * a ring every BD keeps iterating for n launches, so launch i's blocks land in the i % n-th part of each BD's
  * area ([BD area][launch][block]) and the host may read launch i while launch i + 1 runs. `base` is the launch
@@ -7618,6 +7628,9 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim(XAie_DevInst *dev, XAie_LocType ti
         len *= g_grp_n;
         rt_grp_mark(tile, bd_id);
     }
+    if (g_alt_cols && tile.Row == 0 && tile.Col < 64 && ((g_alt_cols >> tile.Col) & 1) &&
+        (uintptr_t)buffer >= g_alt_lo && (uintptr_t)buffer < g_alt_hi)
+        buffer = (void *)((uintptr_t)buffer + (uintptr_t)g_alt_delta);
 
     unsigned long long __bd_t0 = RT_PROF_TIC();
     RT_PROF_INC(g_bd_write_n);

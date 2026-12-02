@@ -108,6 +108,20 @@ typedef struct {
     /* optional worker cores: par(fn, ctx) runs fn(ctx, p, n) for p = 0 .. n - 1 in parallel and returns when all
      * are done (parts are independent; the board's qw_smp_run). NULL: the CPU parts run serially. */
     void (*par)(void (*fn)(void *ctx, int part, int nparts), void *ctx);
+    /* optional: the full-attention heads on an accelerator once a pass reaches attn_min cache slots (the board's
+     * AIE attention, engine/qwen_attn_aie.c). attn_sync brings the accelerator's copy of a layer's K / V cache
+     * up to slot pos + n; attn_run computes nq (<= 4) query tokens: q [nq][heads][head_dim] normalized and
+     * rotated, token i sees the slots below lim[i] and the slot extra[i] (-1: none); out [nq][heads][head_dim]. */
+    void (*attn_sync)(void *ctx, int layer, const float *kc, const float *vc, int pos, int n);
+    void (*attn_run)(void *ctx, int layer, int nq, const float *q, const int *lim, const int *extra, float *out);
+    void *attn_ctx;
+    int attn_min;
+    /* attn_check != 0: every accelerated attention is also computed here in fp32 and compared (sums of squares of
+     * the difference and of the fp32 result, before the gates; the accelerator's result is the one used) */
+    int attn_check;
+    double attn_err2, attn_ref2;
+    double attn_diag[8]; /* check: error sums of the variants, score error sum / count, the largest score */
+    long attn_calls;
     /* optional profile: seconds per part (QW_P_*), when now is set */
     double (*now)(void);
     double prof[12];
@@ -171,6 +185,13 @@ int qw_generate(qw_model *m, const int *prompt, int n, int ngen, int spec, const
 
 /* The CPU W4A8 matmul (the reference the AIE kernel is checked against). */
 void qw_matmul_cpu(void *ctx, const qw_mat *w, const float *x, int n, float *y);
+/* Pieces of it for another CPU implementation: the chunk (QW_CHUNK_G groups of 16 rows x 64 k, then their scales)
+ * holding group g of row block rb, and the activation quantizer (per 64: int8 q, scale s). */
+const uint8_t *qw_q4_chunk(const qw_mat *w, int rb, int g);
+void qw_quant_act(const float *x, int K, int8_t *q, float *s);
+/* benchmark: seconds of the full-attention heads of the first full layer for n tokens at position pos; fill: new
+ * pseudo-random cache and queries first; accel: through m->attn_run. out: [n][heads x head_dim] or NULL */
+double qw_attn_bench(qw_model *m, int pos, int n, float *out, int accel, int fill);
 float qw_f16(uint16_t h);
 float qw_bf16(uint16_t h);
 
