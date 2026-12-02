@@ -431,6 +431,9 @@ void __Runtime_plan_out_ring(void *base, size_t bytes, int n);
 /* the next launch runs n launches back to back on the grouped argument at `base` (aiehlc_plan_arrange_group
  * layout; `image` bytes per launch, AIEHLC_PLAN_GROUP_REGION bytes per column region); n = 0: plain launches */
 void __Runtime_plan_group(int n, void *base, size_t image, size_t region);
+/* shims of the columns in `cols` (bit c = array column c) read [base, base + bytes) at + delta: a second copy of
+ * the range behind another memory-controller group; cols = 0 ends it */
+void __Runtime_plan_ddr_alt(void *base, size_t bytes, int64_t delta, uint64_t cols);
 int __Runtime_plan_first(void);
 void __Runtime_tile_bd_config(XAie_DevInst *dev, XAie_LocType t, int bd, int addr, int len, int nd, int s0, int w0,
                               int s1, int w1, int s2, int w2, int iter_step, int iter_wrap, int acq, int acqv, int rel,
