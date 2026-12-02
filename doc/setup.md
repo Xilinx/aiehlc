@@ -113,6 +113,8 @@ source script/aiehlc.sh --aie-version 5 \
 ```
 
 `--aie-version` picks the device: `1` VCK190 (AIE), `2` VEK280 (AIE-ML), `5` VEK385 (AIE2PS).
+Known limitation: at `--aie-version 2` the multi-tile examples (e.g. `simplematmul2.cc`,
+`simpleconv2dkernel_port_less.cc`) currently stop with `No free shim DMA slot`; use `5`.
 The result is `aout/main.elf` (host program with the AIE kernel embedded), written to the
 current directory.
 
@@ -206,6 +208,17 @@ Then:
 source script/setup.sh --dev      # also installs the git pre-commit hook
 mkdir -p build && cd build && cmake .. && make -j$(nproc) aiehlc && cd ..
 ```
+
+Already have an LLVM build? Point cmake at it (the build or install directory, with
+`lib/cmake/mlir` and `lib/cmake/clang` in it) and nothing is downloaded:
+
+```bash
+cmake .. -DLLVM_INSTALL_DIR=/path/to/llvm-project/build      # or: export LLVM_INSTALL_DIR=...
+```
+
+It must be LLVM 24 or newer, built with `-DLLVM_ENABLE_PROJECTS="mlir;clang"` and
+`-DLLVM_ENABLE_RTTI=ON` (what `script/llvm/build.sh` does; a given LLVM older than 24 is skipped
+with a warning).
 
 - **LLVM:** aiehlc builds against LLVM/Clang/MLIR 24 or newer. `cmake` looks for an existing
   LLVM 24+ build (`LLVM_INSTALL_DIR`, `AIEHLC_LLVM_SRC_DIR`, `thirdparty/llvm-project-24/build`,
