@@ -1325,3 +1325,4 @@ to reload the MCP server.
   committed file needs attribution, record origin + license next to it (a
   README line or a header comment). Never commit secrets or tokens (e.g.
   `claude.sh`), absolute personal paths, or board images (`HashBlock0.bin`).
+- **Default `script/setup.sh`:** clones aie-rt (`AMD-AECG-AIENGINE/aie-rt` `main-aie-next`, else `Xilinx/aie-rt` `xlnx_rel_v2026.2`; `AIE_RT_REPO` / `AIE_RT_BRANCH` override) and installs its public headers into `thirdparty/alib/include`. `aiehlc.sh` uses that tree. The Vitis `aietools` `xaiengine.h` is the aie-codegen subset and does not declare `XAie_RoutingInstance`.
