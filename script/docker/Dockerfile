@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=America/Los_Angeles LANG=en_US.UTF-8 LC_AL
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential g++ gcc make cmake ninja-build ccache git ca-certificates curl wget \
         unzip xz-utils file rsync python3 python3-pip python3-venv python3-dev \
-        libboost-all-dev libncurses5-dev libncurses5 libtinfo5 libtinfo-dev zlib1g-dev libzstd-dev libxml2-dev \
+        libboost-all-dev libncurses5-dev libncurses5 libtinfo5 libtinfo-dev zlib1g-dev libzstd-dev liblzma-dev libxml2-dev \
         binutils lld locales tzdata sudo openssh-client sshpass expect telnet iputils-ping net-tools \
         libx11-6 libxext6 libxrender1 libxtst6 libxi6 libgtk-3-0 libglib2.0-0 libnss3 libasound2 \
         libc6-dev-i386 lib32stdc++6 graphviz bc gawk device-tree-compiler \
