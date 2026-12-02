@@ -12,8 +12,15 @@ bash script/docker.sh                 # optional: Ubuntu 22.04 image with every 
 source script/setup.sh                # Vitis env + upstream aie-rt (branch xlnx_rel_v2026.2)
 source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
-python3 script/test/apppaltest.py -y --netload ./aout/main.elf
+# run it on a VEK385: USERNAME = your login on the board's host, VEK385IP = that host,
+# VEK385PDI = the board image the host can read (tutorial/hw/vek385-reva/vek385.pdi, copied there)
+USERNAME=<user> VEK385IP=<board host> VEK385PDI=<path on that host>/vek385.pdi \
+    python3 script/test/appvek385.py -y ./aout/main.elf
 ```
+
+`VEK385_VITIS_SETTINGS` names the Vitis `settings64.sh` on the board's host (for xsdb),
+`VEK385_REV=b` programs a rev B board's boot + PLD PDIs, `--netload` uses the resident netboot
+supervisor instead of a JTAG download.
 
 ## Develop aiehlc (build the compiler)
 
@@ -37,8 +44,8 @@ them with Vitis instead (`thirdparty/arch/<cpu>/workspace`, used when present);
 aiehlc needs LLVM 24 or newer (its TableGen files use LLVM 24 options; an older `mlir-tblgen`
 stops with `Value 'useStrictPropertiesInAssemblyFormat' unknown!`). `LLVM_INSTALL_DIR` is taken
 from `-DLLVM_INSTALL_DIR`, then the environment, then the first LLVM 24+ of:
-`thirdparty/llvm-project-24/build` of the main checkout (shared by every git worktree),
-`$AIEHLC_LLVM_BUILD`, the tree's own
+`$AIEHLC_LLVM_SRC_DIR/build`, `thirdparty/llvm-project-24/build` of the main checkout (shared by
+every git worktree), `$AIEHLC_LLVM_BUILD`, the tree's own
 `thirdparty/llvm-project-24/build`, `thirdparty/llvm-project/build`, `../llvm-project/build`,
 `/usr/local`. An older LLVM there (or a cached / exported LLVM 19) is skipped. If none fits,
 `cmake ..` runs `script/llvm/build.sh` itself (the pinned LLVM 24 commit into
