@@ -531,10 +531,16 @@ fi
 
 if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
     export LLVM_AIE_PATH="${AIEHLC_DIR}/thirdparty/llvm-aie-22.0.0.20261020/llvm-aie"
+    [ -x "${AIEHLC_DIR}/thirdparty/llvm-aie/bin/clang++" ] && export LLVM_AIE_PATH="${AIEHLC_DIR}/thirdparty/llvm-aie"
 fi
 
 #set up env
 run_cmd "source $SCRIPT_DIR/setup.sh --path-set-only"
+# No Vitis (script/novitis_setup.sh): the kernel is compiled with llvm-aie
+if [ "${AIEHLC_USE_LLVM_AIE:-0}" = "1" ] && [ "$use_llvm_aie" != "true" ]; then
+    echo "aiehlc.sh: no Vitis -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
+    use_llvm_aie="true"
+fi
 
 if [[ "$platform" == "sim" ]] && [ -n "$runtime_source_file" ]; then
     if ! grep -q '__global__' "$runtime_source_file" 2>/dev/null; then
@@ -566,7 +572,7 @@ KERNEL_DIR=$(pwd)/aout/
 rm -rf $KERNEL_DIR
 # Also clean build/aout/ if it exists (stale from previous runs with different CWD)
 [ -d "$(pwd)/build/aout" ] && rm -rf "$(pwd)/build/aout"
-export XILINX_VITIS_AIETOOLS=$XILINX_VITIS/aietools
+export XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-$XILINX_VITIS/aietools}"   # no Vitis: script/novitis_setup.sh
 
 # Check if local thirdparty/alib/include has xaiengine headers
 LOCAL_ALIB_INCLUDE="${AIEHLC_DIR}/thirdparty/alib/include"
@@ -768,7 +774,10 @@ if [ "$GDB_MODE" -eq 1 ]; then
     AIEHLC_RC=$?
 else
     dbg_echo "+ $LD_SO --library-path ${LIB_PATH}:${LIB_BASE_PATH} ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
-    AIEHLC_DEFINES="${USER_DEFINES}" "$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}" \
+    # Vitis: run aiehlc with the Vitis SDK loader + glibc; without Vitis (no LD_SO) directly
+    _aiehlc_launch=("${AIEHLC}")
+    [ -n "${LD_SO:-}" ] && _aiehlc_launch=("$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}")
+    AIEHLC_DEFINES="${USER_DEFINES}" "${_aiehlc_launch[@]}" \
         "${AIEHLC_ARGS[@]}" \
         ${runtime_source_file} -- 2> >(tee "$AIEHLC_ERRLOG" >&2)
     AIEHLC_RC=$?
