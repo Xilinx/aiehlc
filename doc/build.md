@@ -13,7 +13,7 @@ source script/setup.sh                # Vitis env + aie-rt (see below)
 source script/aiehlc.sh --aie-version 5 \
     --runtime-source-file ./example/tileprogram/ccode/simpleconv2dkernel_port_less.cc
 # run it on a VEK385: USERNAME = your login on the board's host, VEK385IP = that host,
-# VEK385PDI = the board image the host can read (tutorial/hw/vek385-reva/vek385.pdi, copied there)
+# VEK385PDI = the board image (tutorial/hw/ has them), at a path the board's host can read
 USERNAME=<user> VEK385IP=<board host> VEK385PDI=<path on that host>/vek385.pdi \
     python3 script/test/appvek385.py -y ./aout/main.elf
 ```
