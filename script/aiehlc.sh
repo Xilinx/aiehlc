@@ -536,9 +536,13 @@ fi
 
 #set up env
 run_cmd "source $SCRIPT_DIR/setup.sh --path-set-only"
-# No Vitis (script/novitis_setup.sh): the kernel is compiled with llvm-aie
+if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
+    echo "Error: no Vitis environment (XILINX_VITIS unset). Run: source script/setup.sh (see doc/setup.md)"
+    return 1
+fi
+# No Vitis (script/novitis_setup.sh) or no AIE compiler license: the kernel is compiled with llvm-aie
 if [ "${AIEHLC_USE_LLVM_AIE:-0}" = "1" ] && [ "$use_llvm_aie" != "true" ]; then
-    echo "aiehlc.sh: no Vitis -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
+    echo "aiehlc.sh: no Vitis or no xchesscc license -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
     use_llvm_aie="true"
 fi
 

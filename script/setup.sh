@@ -257,6 +257,11 @@ else
     export CLANG_INCLUDE_PATH="${_gcc_include_base}/${_gcc_version}/include/"
 fi
 unset _gcc_include_base _gcc_version
+# No AIE compiler license (vitis_select.sh): kernels go to llvm-aie until the license check passes.
+if [ "${AIEHLC_NO_VITIS:-0}" != "1" ] && [ "$(cat "${AIEHLC_DIR%/}/.aiehlc_kernel_compiler" 2>/dev/null)" = "llvm-aie" ]; then
+    [ "${PATH_SET_ONLY:-0}" != "1" ] && { aiehlc_install_llvm_aie || return 1; }
+    export AIEHLC_USE_LLVM_AIE=1
+fi
 if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
     source "$SCRIPT_DIR/novitis_setup.sh"
     if [ "${PATH_SET_ONLY:-0}" != "1" ]; then
