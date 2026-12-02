@@ -3481,8 +3481,9 @@ public:
 			//std::string RewrittenCode = Rewrite.getEditBuffer(Rewrite.getSourceMgr().getMainFileID()).getBuffer();
 			 std::cout << "---------****---------" << std::endl;
 			 ///*
-			 const RewriteBuffer *RewriteBuf = Rewrite->getRewriteBufferFor(Rewrite->getSourceMgr().getMainFileID());
-			 if (RewriteBuf) {
+             const llvm::RewriteBuffer *RewriteBuf =
+                 Rewrite->getRewriteBufferFor(Rewrite->getSourceMgr().getMainFileID());
+             if (RewriteBuf) {
         //llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
 			//*/
 			 //std::ofstream fd("./new_t.c");
@@ -5250,10 +5251,11 @@ public:
                 return;
             }
 
-             const RewriteBuffer *RewriteBuf = TheRewriter.getRewriteBufferFor(TheRewriter.getSourceMgr().getMainFileID());
-			 if (RewriteBuf) {
-				 //RewriteBuf->write(llvm::outs());
-        //llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
+            const llvm::RewriteBuffer *RewriteBuf =
+                TheRewriter.getRewriteBufferFor(TheRewriter.getSourceMgr().getMainFileID());
+            if (RewriteBuf) {
+                // RewriteBuf->write(llvm::outs());
+                // llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
 	  		} else {
 					llvm::errs() << "RewriteBuf is null\n";
 				}
