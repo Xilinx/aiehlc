@@ -334,7 +334,8 @@ aiehlc_alib_ensure() {
             flock -u "${AIEHLC_ALIB_LOCK_FD}"
             echo "aiehlc.sh: alib needs a rebuild (key $key); waiting for the exclusive alib lock"
             flock -x "${AIEHLC_ALIB_LOCK_FD}"   # waits for every run still using the current alib
-            if [ "$force" != 1 ] && [ "$(cat "$marker" 2>/dev/null)" = "$key" ]; then
+            if [ "$force" != 1 ] && [ "$(cat "$marker" 2>/dev/null)" = "$key" ] \
+                && [ -s "$alib/lib/$apu" ] && [ -f "$alib/include/xaiengine.h" ]; then
                 flock -u "${AIEHLC_ALIB_LOCK_FD}"   # another run built this key meanwhile
                 continue
             fi
