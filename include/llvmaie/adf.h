@@ -1,7 +1,5 @@
 // Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-//
-// Window subset of <adf.h> for llvm-aie kernels built without Vitis.
 
 #pragma once
 

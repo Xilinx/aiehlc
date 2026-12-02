@@ -3,19 +3,11 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 ###############################################################################
-# Sourced by script/setup.sh when there is no Vitis (AIEHLC_NO_VITIS=1, script/vitis_select.sh):
-# the open-source tools that stand in for it, downloaded into thirdparty/ on first use.
-#   llvm-aie (Peano)            AIE kernel compiler instead of xchesscc
-#   Arm GNU toolchain           aarch64-none-elf-gcc/g++ for the host and aie-rt
-#   aie_api (github Xilinx)     the AIE API headers Vitis ships in aietools/include
-# Not available without Vitis: the AIE simulator (--platform sim), xsdb for a board download,
-# and the Linux (aarch64-linux-gnu) host flow.
 
 AIEHLC_ARM_GNU_VERSION="${AIEHLC_ARM_GNU_VERSION:-13.3.rel1}"
 AIEHLC_ARM_GNU_URL="${AIEHLC_ARM_GNU_URL:-https://developer.arm.com/-/media/Files/downloads/gnu/${AIEHLC_ARM_GNU_VERSION}/binrel/arm-gnu-toolchain-${AIEHLC_ARM_GNU_VERSION}-x86_64-aarch64-none-elf.tar.xz}"
 AIEHLC_AIE_API_REPO="${AIEHLC_AIE_API_REPO:-https://github.com/Xilinx/aie_api.git}"
 
-# aiehlc_novitis_setup [fetch]: export the no-Vitis tool paths; with "fetch", download what is missing.
 aiehlc_novitis_setup() {
     local fetch="${1:-}" tp="${AIEHLC_DIR%/}/thirdparty"
     local arm="$tp/arm-gnu-toolchain-${AIEHLC_ARM_GNU_VERSION}-x86_64-aarch64-none-elf"
@@ -36,7 +28,6 @@ aiehlc_novitis_setup() {
             }
         fi
     fi
-    # Stand-in for $XILINX_VITIS/aietools: the include tree the kernel and front-end builds read.
     mkdir -p "$shim/include"
     [ -e "$shim/include/aie_api" ] || ln -s "$api/include/aie_api" "$shim/include/aie_api"
     export XILINX_VITIS_AIETOOLS="$shim"

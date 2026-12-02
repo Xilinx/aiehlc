@@ -18,7 +18,6 @@ include "mlir/Interfaces/LoopLikeInterface.td"
 include "mlir/IR/AttrTypeBase.td"
 
 def routingdialect : Dialect {
-    // keep the pre-LLVM-24 textual form (inherent attrs in attr-dict)
     let useStrictPropertiesInAssemblyFormat = 0;
 	let name = "routing";
 	let cppNamespace = "routing";

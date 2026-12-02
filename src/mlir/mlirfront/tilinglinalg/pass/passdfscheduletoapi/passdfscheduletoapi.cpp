@@ -3250,14 +3250,12 @@ static void setupTypeConverter(TypeConverter &typeConverter, MLIRContext *ctx) {
     });
   
     // Materialization callbacks to handle value conversions
-    auto castIfNeeded = [](OpBuilder &builder, Type resultType, ValueRange inputs,
-                           Location loc) -> Value { // LLVM 24: a null Value means failure
+    auto castIfNeeded = [](OpBuilder &builder, Type resultType, ValueRange inputs, Location loc) -> Value {
         if (inputs.size() != 1) {
             llvm::errs() << "[Materialization] ERROR: Wrong number of inputs: " << inputs.size() << "\n";
             return Value();
         }
 
-        // Check if input is null
         if (!inputs[0]) {
             llvm::errs() << "[Materialization] ERROR: Input value is NULL!\n";
             llvm::errs() << "[Materialization] ERROR: Requested result type: " << resultType << "\n";
@@ -3270,7 +3268,6 @@ static void setupTypeConverter(TypeConverter &typeConverter, MLIRContext *ctx) {
         }
 
         llvm::errs() << "[Materialization] Creating cast from " << inputs[0].getType() << " to " << resultType << "\n";
-        // Create unrealized cast for type mismatches
         return builder.create<UnrealizedConversionCastOp>(loc, resultType, inputs[0]).getResult(0);
     };
 
@@ -3945,7 +3942,6 @@ void DfscheduleToApiPass::runOnOperation() {
 
         // Step 2: Convert scf.for → emitc.for using upstream SCFToEmitC patterns.
         RewritePatternSet scfPatterns(ctx);
-        // LLVM 24 takes a TypeConverter; identity keeps the old (converter-less) behaviour
         TypeConverter scfTypes;
         scfTypes.addConversion([](Type t) { return t; });
         mlir::populateSCFToEmitCConversionPatterns(scfPatterns, scfTypes);

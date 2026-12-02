@@ -31,7 +31,6 @@ fi
 echo "Script is located in: $GEN_SCRIPT_DIR"
 pushd ${GEN_SCRIPT_DIR}
 
-#mlir-tblgen --gen-attrdef-defs $TD/routingattr.td -attrdefs-dialect=routing -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include >  $INC/routingattr.cc.inc
 ${LLVM_BIN}/mlir-tblgen -gen-attrdef-defs $TD/routinghwattr.td -attrdefs-dialect=routinghw -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o $INC/routinghwattr.cc.inc
 ${LLVM_BIN}/mlir-tblgen -gen-typedef-defs $TD/routinghwtype.td -typedefs-dialect=routinghw -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o $INC/routinghwtype.cc.inc
 ${LLVM_BIN}/mlir-tblgen -gen-op-defs $TD/routinghwop.td -dialect=routinghw -I $TD -I $GEN_SCRIPT_DIR ${MLIR_INCLUDES[@]} -I /usr/local/include ${MLIR_INCLUDES} -o $INC/routinghwop.cc.inc

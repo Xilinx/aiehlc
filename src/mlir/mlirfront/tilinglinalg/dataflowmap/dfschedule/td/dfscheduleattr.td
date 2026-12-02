@@ -14,7 +14,6 @@ include "mlir/IR/EnumAttr.td"
 
 // Dialect: amd_host
 def dfscheduledialect : Dialect {
-    // keep the pre-LLVM-24 textual form (inherent attrs in attr-dict)
     let useStrictPropertiesInAssemblyFormat = 0;
     let name = "dfschedule";
     let cppNamespace = "dfschedule";
