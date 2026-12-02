@@ -123,6 +123,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --vitis-settings|--path-to-vitis-settings)
             VITIS_SETTINGS_PATH="$2"
+            AIEHLC_VITIS="$2"   # an explicit choice replaces the saved one
             shift 2
             ;;
         *)
@@ -160,7 +161,9 @@ if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
 fi
 popd
 
-#set up the vitis path
+#set up the vitis path (no Vitis found: script/vitis_select.sh asks, or uses the saved choice)
+source "$SCRIPT_DIR/vitis_select.sh"
+unset AIEHLC_NO_VITIS
 if [ -n "${XILINX_VITIS:-}" ]; then
     echo "XILINX_VITIS is set to $XILINX_VITIS"
     if ! command -v vitis >/dev/null 2>&1 && [ -f "$XILINX_VITIS/settings64.sh" ]; then
@@ -173,10 +176,9 @@ elif which aiecompiler > /dev/null 2>&1; then
     echo "XILINX_VITIS is set to $XILINX_VITIS based on aiecompiler location."
 else
     echo "XILINX_VITIS is not set or aiecompiler not found."
-    if [ ! -f "$VITIS_SETTINGS_PATH" ]; then
-        # Not at the default (AMD-internal /proj) path: use a local install,
-        # newest first -- the aiehlc-managed one (script/install_vitis.sh),
-        # then the AMD installer defaults.
+    if [ -z "${AIEHLC_VITIS:-}" ] && [ ! -f "$VITIS_SETTINGS_PATH" ]; then
+        # Not at the default (AMD-internal /proj) path: use a local install, newest first --
+        # the aiehlc-managed one (script/install_vitis.sh), then the AMD installer defaults.
         _aiehlc_vitis_dest="${AIEHLC_VITIS_INSTALL_DIR:-$(cd "$AIEHLC_DIR/.." && pwd)/Xilinx}"
         _aiehlc_local=$(ls -1 "$_aiehlc_vitis_dest"/*/Vitis/settings64.sh \
                               /tools/Xilinx/*/Vitis/settings64.sh /tools/Xilinx/Vitis/*/settings64.sh \
@@ -185,21 +187,14 @@ else
         if [ -n "$_aiehlc_local" ]; then
             echo "No Vitis at ${VITIS_SETTINGS_PATH}; using local install ${_aiehlc_local}"
             VITIS_SETTINGS_PATH="$_aiehlc_local"
-        elif [ "${AIEHLC_VITIS_AUTO_INSTALL:-1}" = "1" ]; then
-            echo "No Vitis at ${VITIS_SETTINGS_PATH} or in a local install:"
-            echo "installing the latest Vitis from the AMD website into ${_aiehlc_vitis_dest}"
-            echo "(script/install_vitis.sh; AIEHLC_VITIS_AUTO_INSTALL=0 to skip)"
-            _aiehlc_local=$(bash "$SCRIPT_DIR/install_vitis.sh" --dest "$_aiehlc_vitis_dest" \
-                            | sed -n 's/^VITIS_SETTINGS=//p')
-            if [ -z "$_aiehlc_local" ]; then
-                echo "ERROR: Vitis installation did not complete (see the messages above)."
-                unset _aiehlc_local _aiehlc_vitis_dest
-                return 1
-            fi
-            VITIS_SETTINGS_PATH="$_aiehlc_local"
         fi
         unset _aiehlc_local _aiehlc_vitis_dest
     fi
+    if [ -n "${AIEHLC_VITIS:-}" ] || [ ! -f "$VITIS_SETTINGS_PATH" ]; then
+        aiehlc_vitis_choose || return 1
+    fi
+fi
+if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
     echo "Trying to source ${VITIS_SETTINGS_PATH}"
     case $- in
         *u*) _aiehlc_nounset=1; set +u ;;
@@ -223,6 +218,9 @@ else
 fi
 
 echo "XILINX_VITIS: ${XILINX_VITIS:-}"
+if [ -n "${XILINX_VITIS:-}" ] && [ "${PATH_SET_ONLY:-0}" != "1" ]; then
+    aiehlc_aie_license_check
+fi
 
 if [ -n "${XILINX_VITIS:-}" ]; then
     bash "$SCRIPT_DIR/sim/gen_aiesimulator.sh" "$AIEHLC_DIR/aiehlc_aiesimulator" || \
