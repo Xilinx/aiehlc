@@ -264,6 +264,7 @@ else
 fi
 
 if [ "$SKIP_BSP" -eq 0 ]; then
+    rm -f "${AIE_DRIVER_PARENT_DIR}/.aiehlc_libcache_key"   # alib is wiped below: aiehlc.sh must rebuild it
     if [ -d "${AIE_DRIVER_PARENT_DIR}/include/" ]; then
         echo "Cleaning thirdparty/alib/include/ directory..."
         rm -rf "${AIE_DRIVER_PARENT_DIR}/include/"
