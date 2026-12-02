@@ -23,6 +23,16 @@
  *   bf16   "bf16cmp": fp32 accumulate, RNE to bf16; got passes iff |got - ref| <= |ref| / 256 + 1e-3 (NaN/Inf
  *                     fail) and cos(got, ref) >= 0.999 over the sampled set  == gemm90/gemm_4096_cmp.h
  *                     (aiehlchj 0f9d0abf).
+ *   fp16   "fp16cmp": data as bf16 (v / 8 is exact in IEEE half too), fp32 accumulate (exact), RNE to fp16;
+ *                     |got - ref| <= |ref| / 1024 + 1e-3 (one fp16 ulp) and cos >= 0.999.
+ *   bf32   "bf32cmp": bf16 inputs (the bf16 data), fp32 OUTPUT (no final rounding): the sum is exact, so
+ *                     |got - ref| <= |ref| * 2^-20 + 1e-6 (i.e. equal) and cos >= 0.999999.
+ *   fp32   "fp32cmp": fp32 inputs with 12 significant bits (v / 1024, v in [-2048, 2048]) -- more than bf16's 8,
+ *                     so a bf16-precision kernel fails; reference in double. Products are not exact in fp32
+ *                     order-independent sums, so the rule is relative to the sum of |products|:
+ *                     |got - ref| <= 2^-14 * sum_q |a_q b_q| + 1e-6 and cos >= 0.99999. (The AIE2PS fp32 mmul is
+ *                     emulated through bf16 passes; 2^-14 is ~64x tighter than bf16's 2^-8.)
+ *   Element bytes: int8 1, bf16 / fp16 2 (bits little-endian), bf32 inputs 2 / output 4, fp32 4 (bits LE).
  *
  * crc32 (IEEE 802.3, reflected, poly 0xEDB88320, init/xorout 0xFFFFFFFF):
  *   in_crc  = crc32 over the bytes of the sampled A rows (row order, K elements each) followed by all of B
@@ -47,7 +57,17 @@
 #define GPREF_BF16_COS_MIN 0.999
 #define GPREF_BF16_ABS 1e-3
 
-enum { GPREF_INT8 = 0, GPREF_BF16 = 1 };
+enum { GPREF_INT8 = 0, GPREF_BF16 = 1, GPREF_FP16 = 2, GPREF_BF32 = 3, GPREF_FP32 = 4 };
+#define GPREF_FP16_COS_MIN 0.999
+#define GPREF_BF32_COS_MIN 0.999999
+#define GPREF_FP32_COS_MIN 0.99999
+#define GPREF_FP32_REL (1.0 / 16384.0)
+
+/* input / output element bytes of a dtype */
+static inline long gpref_in_bytes(int dtype) { return dtype == GPREF_INT8 ? 1 : dtype == GPREF_FP32 ? 4 : 2; }
+static inline long gpref_out_bytes(int dtype) {
+    return dtype == GPREF_INT8 ? 1 : (dtype == GPREF_BF16 || dtype == GPREF_FP16) ? 2 : 4;
+}
 
 static inline uint32_t gpref_mix32(uint32_t x) {
     x ^= x >> 16;
@@ -107,6 +127,97 @@ static inline void gpref_init_bf16(uint16_t *A, uint16_t *B, long m, long n, lon
         B[i] = gpref_bf16_elem((uint32_t)i, GPREF_SEED_B);
 }
 
+/* IEEE half: exact conversion to float, RNE from float (overflow -> inf; subnormals kept) */
+static inline float gpref_h2f(uint16_t h) {
+    union {
+        float f;
+        uint32_t u;
+    } c;
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+    if (e == 0x1f)
+        c.u = sign | 0x7f800000u | (m << 13);
+    else if (e)
+        c.u = sign | ((e + 112u) << 23) | (m << 13);
+    else {
+        c.f = (float)m / 16777216.0f;
+        c.u |= sign;
+    }
+    return c.f;
+}
+static inline uint16_t gpref_f2h_rne(float f) {
+    union {
+        float f;
+        uint32_t u;
+    } c;
+    c.f = f;
+    const uint32_t sign = (c.u >> 16) & 0x8000u, ab = c.u & 0x7fffffffu;
+    if (ab >= 0x7f800000u)
+        return (uint16_t)(sign | 0x7c00u | (ab > 0x7f800000u ? 0x200u : 0u));
+    if (ab >= 0x477ff000u)
+        return (uint16_t)(sign | 0x7c00u);
+    if (ab < 0x38800000u) {
+        union {
+            float f;
+            uint32_t u;
+        } a;
+        a.u = ab;
+        const float q = a.f * 16777216.0f;
+        uint32_t mm = (uint32_t)q;
+        const float rem = q - (float)mm;
+        if (rem > 0.5f || (rem == 0.5f && (mm & 1u)))
+            mm++;
+        return (uint16_t)(sign | mm);
+    }
+    return (uint16_t)(sign | ((ab + 0xfffu + ((ab >> 13) & 1u) - 0x38000000u) >> 13));
+}
+static inline uint16_t gpref_fp16_elem(uint32_t idx, uint32_t seed) { /* the bf16 data, as IEEE half bits */
+    const int v = (int)((gpref_mix32(idx + seed) >> 16) % 17u) - 8;
+    return gpref_f2h_rne((float)v * 0.125f);
+}
+static inline void gpref_init_fp16(uint16_t *A, uint16_t *B, long m, long n, long k) {
+    for (long i = 0; i < m * k; i++)
+        A[i] = gpref_fp16_elem((uint32_t)i, GPREF_SEED_A);
+    for (long i = 0; i < n * k; i++)
+        B[i] = gpref_fp16_elem((uint32_t)i, GPREF_SEED_B);
+}
+static inline float gpref_u2f(uint32_t u) {
+    union {
+        float f;
+        uint32_t u;
+    } c;
+    c.u = u;
+    return c.f;
+}
+static inline uint32_t gpref_f2u(float f) {
+    union {
+        float f;
+        uint32_t u;
+    } c;
+    c.f = f;
+    return c.u;
+}
+static inline float gpref_fp32_elem(uint32_t idx, uint32_t seed) { /* 12 significant bits: v / 1024 */
+    const int v = (int)((gpref_mix32(idx + seed) >> 8) % 4097u) - 2048;
+    return (float)v / 1024.0f;
+}
+static inline void gpref_init_fp32(float *A, float *B, long m, long n, long k) {
+    for (long i = 0; i < m * k; i++)
+        A[i] = gpref_fp32_elem((uint32_t)i, GPREF_SEED_A);
+    for (long i = 0; i < n * k; i++)
+        B[i] = gpref_fp32_elem((uint32_t)i, GPREF_SEED_B);
+}
+/* the inputs of any dtype */
+static inline void gpref_init(int dtype, void *A, void *B, long m, long n, long k) {
+    if (dtype == GPREF_INT8)
+        gpref_init_i8((int8_t *)A, (int8_t *)B, m, n, k);
+    else if (dtype == GPREF_FP16)
+        gpref_init_fp16((uint16_t *)A, (uint16_t *)B, m, n, k);
+    else if (dtype == GPREF_FP32)
+        gpref_init_fp32((float *)A, (float *)B, m, n, k);
+    else /* bf16, bf32 */
+        gpref_init_bf16((uint16_t *)A, (uint16_t *)B, m, n, k);
+}
+
 /* ---- crc32 ---- */
 static inline uint32_t gpref_crc32_upd(uint32_t crc, const void *p, size_t n) { /* crc: running, pre-inverted */
     const uint8_t *b = (const uint8_t *)p;
@@ -121,22 +232,32 @@ static inline uint32_t gpref_crc32_u16le(uint32_t crc, uint16_t v) {
     uint8_t b[2] = {(uint8_t)(v & 0xff), (uint8_t)(v >> 8)};
     return gpref_crc32_upd(crc, b, 2);
 }
+static inline uint32_t gpref_crc32_u32le(uint32_t crc, uint32_t v) {
+    uint8_t b[4] = {(uint8_t)(v & 0xff), (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    return gpref_crc32_upd(crc, b, 4);
+}
 
 /* in_crc: sampled A rows + B (all rows when every column is sampled, else the sampled B rows) */
 static inline uint32_t gpref_in_crc(int dtype, const void *A, const void *B, long m, long n, long k) {
     uint32_t c = 0xFFFFFFFFu;
-    const long es = dtype == GPREF_BF16 ? 2 : 1;
+    const long es = gpref_in_bytes(dtype);
     for (long i = 0; i < m; i += GPREF_ROW_STEP) {
-        if (dtype == GPREF_BF16)
+        if (es == 2)
             for (long q = 0; q < k; q++)
                 c = gpref_crc32_u16le(c, ((const uint16_t *)A)[i * k + q]);
+        else if (es == 4)
+            for (long q = 0; q < k; q++)
+                c = gpref_crc32_u32le(c, gpref_f2u(((const float *)A)[i * k + q]));
         else
             c = gpref_crc32_upd(c, (const uint8_t *)A + i * k * es, (size_t)(k * es));
     }
     for (long j = 0; j < n; j += GPREF_COL_STEP) {
-        if (dtype == GPREF_BF16)
+        if (es == 2)
             for (long q = 0; q < k; q++)
                 c = gpref_crc32_u16le(c, ((const uint16_t *)B)[j * k + q]);
+        else if (es == 4)
+            for (long q = 0; q < k; q++)
+                c = gpref_crc32_u32le(c, gpref_f2u(((const float *)B)[j * k + q]));
         else
             c = gpref_crc32_upd(c, (const uint8_t *)B + j * k * es, (size_t)(k * es));
     }
@@ -158,6 +279,27 @@ static inline uint16_t gpref_ref_bf16(const uint16_t *A, const uint16_t *B, long
     for (long q = 0; q < k; q++)
         acc += gpref_bf2f(a[q]) * gpref_bf2f(b[q]);
     return gpref_f2bf_rne(acc);
+}
+
+/* fp32 sum (exact for the bf16 / fp16 data) of a dtype's 16-bit operands */
+static inline float gpref_sum16(int dtype, const uint16_t *A, const uint16_t *B, long k, long i, long j) {
+    float acc = 0.0f;
+    const uint16_t *a = A + i * k, *b = B + j * k;
+    for (long q = 0; q < k; q++)
+        acc += dtype == GPREF_FP16 ? gpref_h2f(a[q]) * gpref_h2f(b[q]) : gpref_bf2f(a[q]) * gpref_bf2f(b[q]);
+    return acc;
+}
+/* fp32 operands: the sum in double and the sum of |products| (the tolerance's scale) */
+static inline double gpref_ref_fp32(const float *A, const float *B, long k, long i, long j, double *l1) {
+    double acc = 0.0, s = 0.0;
+    const float *a = A + i * k, *b = B + j * k;
+    for (long q = 0; q < k; q++) {
+        const double p = (double)a[q] * (double)b[q];
+        acc += p;
+        s += p < 0 ? -p : p;
+    }
+    *l1 = s;
+    return acc;
 }
 
 static inline long gpref_nsampled(long m, long n) {
@@ -182,17 +324,53 @@ typedef struct {
     uint32_t ref_crc;
     int pass;
     double cr, cc, rr; /* bf16 cosine sums */
+    double err_ratio;  /* bf32 / fp32: max |got - ref| / tolerance over the samples */
 } gpref_res_t;
 
 static inline gpref_res_t gpref_check(int dtype, const void *A, const void *B, long m, long n, long k, gpref_got_fn got,
                                       void *ctx) {
-    gpref_res_t r = {0, 0, -1, -1, 0, 0, 0, 0, 0.0, 0.0, 0.0};
+    gpref_res_t r = {0, 0, -1, -1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0};
     uint32_t c = 0xFFFFFFFFu;
     for (long i = 0; i < m; i += GPREF_ROW_STEP)
         for (long j = 0; j < n; j += GPREF_COL_STEP) {
             int ok = 1;
             int32_t want, g = 0;
-            if (dtype == GPREF_BF16) {
+            if (dtype == GPREF_FP16) {
+                const uint16_t ref =
+                    gpref_f2h_rne(gpref_sum16(dtype, (const uint16_t *)A, (const uint16_t *)B, k, i, j));
+                want = ref;
+                c = gpref_crc32_u16le(c, ref);
+                if (got) {
+                    g = got(ctx, i, j) & 0xffff;
+                    const double x = gpref_h2f((uint16_t)g), y = gpref_h2f(ref);
+                    const double e = x > y ? x - y : y - x, ay = y < 0 ? -y : y;
+                    r.cr += x * y;
+                    r.cc += x * x;
+                    r.rr += y * y;
+                    ok = e <= ay / 1024.0 + GPREF_BF16_ABS;
+                }
+            } else if (dtype == GPREF_BF32 || dtype == GPREF_FP32) {
+                double l1 = 0.0, y;
+                if (dtype == GPREF_BF32)
+                    y = gpref_sum16(dtype, (const uint16_t *)A, (const uint16_t *)B, k, i, j);
+                else
+                    y = gpref_ref_fp32((const float *)A, (const float *)B, k, i, j, &l1);
+                const uint32_t ref = gpref_f2u((float)y);
+                want = (int32_t)ref;
+                c = gpref_crc32_u32le(c, ref);
+                if (got) {
+                    g = got(ctx, i, j);
+                    const double x = gpref_u2f((uint32_t)g);
+                    const double e = x > y ? x - y : y - x, ay = y < 0 ? -y : y;
+                    const double tol = dtype == GPREF_BF32 ? ay / 1048576.0 + 1e-6 : GPREF_FP32_REL * l1 + 1e-6;
+                    r.cr += x * y;
+                    r.cc += x * x;
+                    r.rr += y * y;
+                    ok = e <= tol;
+                    if (tol > 0 && e / tol > r.err_ratio)
+                        r.err_ratio = e / tol;
+                }
+            } else if (dtype == GPREF_BF16) {
                 const uint16_t ref = gpref_ref_bf16((const uint16_t *)A, (const uint16_t *)B, k, i, j);
                 want = ref;
                 c = gpref_crc32_u16le(c, ref);
@@ -224,12 +402,23 @@ static inline gpref_res_t gpref_check(int dtype, const void *A, const void *B, l
         }
     r.ref_crc = c ^ 0xFFFFFFFFu;
     r.pass = r.bad == 0;
-    if (got && dtype == GPREF_BF16) /* cos >= 0.999 without sqrt: cr > 0 and cr^2 >= 0.999^2 cc rr */
-        r.pass = r.pass && r.cr > 0.0 && r.cr * r.cr >= GPREF_BF16_COS_MIN * GPREF_BF16_COS_MIN * r.cc * r.rr;
+    if (got && dtype != GPREF_INT8) { /* cos >= min without sqrt: cr > 0 and cr^2 >= min^2 cc rr */
+        const double cm = dtype == GPREF_BF32   ? GPREF_BF32_COS_MIN
+                          : dtype == GPREF_FP32 ? GPREF_FP32_COS_MIN
+                          : dtype == GPREF_FP16 ? GPREF_FP16_COS_MIN
+                                                : GPREF_BF16_COS_MIN;
+        r.pass = r.pass && r.cr > 0.0 && r.cr * r.cr >= cm * cm * r.cc * r.rr;
+    }
     return r;
 }
 
-static inline const char *gpref_rule(int dtype) { return dtype == GPREF_BF16 ? "bf16cmp" : "exact"; }
-static inline const char *gpref_dtype(int dtype) { return dtype == GPREF_BF16 ? "bf16" : "int8"; }
+static inline const char *gpref_rule(int dtype) {
+    static const char *const n[] = {"exact", "bf16cmp", "fp16cmp", "bf32cmp", "fp32cmp"};
+    return n[dtype];
+}
+static inline const char *gpref_dtype(int dtype) {
+    static const char *const n[] = {"int8", "bf16", "fp16", "bf32", "fp32"};
+    return n[dtype];
+}
 
 #endif /* GPLAN_REF_H */

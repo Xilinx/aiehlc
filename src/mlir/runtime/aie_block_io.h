@@ -32,6 +32,9 @@
 #ifdef __chess__
 typedef input_window_int16 input_window_bfloat16;
 typedef output_window_int16 output_window_bfloat16;
+// float16 likewise (ADF has no float16 window); fp32 ports use ADF's input_window_float as they are.
+typedef input_window_int16 input_window_float16;
+typedef output_window_int16 output_window_float16;
 #endif
 
 // The kernel-side declarations (op, block sizes, one descriptor + cursor per

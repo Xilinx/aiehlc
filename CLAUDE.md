@@ -646,6 +646,70 @@ the plan when the stand-in windows are too small -- each only where a build used
 byte-identical). The Qwen GEMV written without workarounds runs bit-exact at the same 0.345 ms; skill
 **naturalkernelplan**.
 
+### HIP / C GEMMs -> kernel-only programs (`hip2aie`)
+
+`src/frontend/hip2aie/` translates a ROCm HIP GEMM (up to MFMA kernels) or a scalar C GEMM into an aiehlc
+kernel-only program: `python -m frontend.hip2aie translate SRC --kernel 'gemm_mf<64, 128, 64, 1>' | --function
+gemm_cpu --dim M=.. --dim N=.. --dim K=.. --level scalar|vector|plan -o OUT [--build] [--run <board args>]`.
+It **runs** the launch on x86 instead of parsing it (`emu/`: HIP threads as ucontext fibers, MFMA as a
+wave rendezvous with the documented lane layout -- both i8 layouts checked on an MI210 -- and the access
+recorder is `-fsanitize=thread` instrumentation linked WITHOUT the TSan runtime, `__tsan_readN/writeN`
+implemented in `hipemu_rt.cpp`), proves the contraction on the trace shape (size roles x layouts x
+epilogue vs the real output), reads the tiling from the access trace (block / wave tile, blockIdx map, K
+chunk per barrier phase, double buffering, LDS padding, MFMA register block), and maps each fact by
+**intent** (`mapping.py` decision table -> `hip2aie_report.md`): double buffer -> `.depth = 2`, LDS padding
+-> `.parts = 2`, L2 reuse -> `.share = neighbor` + MemTile ring / `.keep`, MFMA -> `aie::mmul<8,8,8>`,
+cheap launch -> `persistent_kernel`. Levels: `scalar` keeps the source's own statements with rewritten
+subscripts (`acc += A_BLK(i, k) * B_BLK(j, k);`; CPU loops and naive HIP), `vector` lifts to mmul on the
+generic path, `plan` emits the dataflow plan. palmyra-14, 7680 x 512 x 2560, all GOLDEN PASS with the
+MI210's out_crc: HIP v6 -> plan **85.29 %** (vector 28.6 %), C -> plan 85.65 %, C -> scalar 0.052 %. The HIP ladder itself
+(`example/hip2aie/hip/gemm_hip.cpp`, MI210 int8 peak 181 TOPS): 69.9 % at 8192^3 (v3), 59.7 % at the AIE
+shape (v7); a runtime load guard serialized the prefetch (38 % -> 60 %, skill **hipguardserialize**).
+**Dtypes and meshes (branch rom-nxn):** bf16 / fp16 / bf32 (bf16 in, fp32 out) / fp32 sources too (HIP
+`gemm_hip_fp.cpp` with the fp32-accumulating MFMAs -- lane layouts checked on the MI210 --, C
+`gemm_cpu_fp.c`), proven within the output type's rounding; `--mesh RxC`; the plan level emits gemm_plan's
+body with the facts as `GP_*` knobs (one program for HIP and C). On the board: HIP v6 -> plan 85.7 % (4 x 4),
+89.7 % (2 x 4); bf16 MFMA -> plan 35.5 %; bf32 28.6 % with the MI210's out_crc; fp16 C -> scalar on 2 x 2
+GOLDEN PASS. 1 x 1 is refused (no mesh axis to fit). Tutorial chapter 3.
+**Provenance:** every construct of the generated code carries `// ... <- gemm_hip.cpp 197 A loads; 230,240
+__syncthreads` -- the source lines measured from the trace's call sites (`provenance.py`; the runtime notes
+the return address of each access hook / barrier / matrix op, `llvm-symbolizer` with inline frames), cited
+per decision in the report; tutorial chapters 4-5 (cuda2aie 3-4) put the whole source next to the whole
+generated code, listings written by `tutorial/hip2aie/make_listings.py` (skill **h2aprovenance**).
+Design **[doc/design/hip2aie.md](doc/design/hip2aie.md)**; tutorial **[tutorial/hip2aie/](tutorial/hip2aie/README.md)**;
+skill **hip2aie**.
+
+### CUDA GEMMs -> kernel-only programs (`cuda2aie`, branch cuda2aie)
+
+`src/frontend/cuda2aie/` is hip2aie with a CUDA device model (`python -m frontend.cuda2aie translate SRC.cu
+--kernel 'gemm_dp<128, 2>' ...`, same options): `emu/cuda_runtime.h` / `mma.h` / `cuda_fp16.h` / `cuda_bf16.h`
+on hip2aie's fibers -- 32-lane warps (`hipemu_rt.cpp` `g_warp`, a constant-initialized int), warp
+collectives (`__shfl*_sync`, `__ballot_sync`, `__syncwarp`) as a rendezvous of the live lanes, `__dp4a`
+counted, wmma with whole tiles per lane --, and `kernel<<<grid, block>>>(args)` rewritten into a call with the
+same line count (`source.rewrite_chevrons`). Recognition, mapping (`kind` "cuda": warp / SM / shared-memory
+wording) and emission are shared, so equal facts give the same program (CUDA v4 and HIP v6 emit identical
+plan knobs). Test GPU: Quadro P2000 on XSJSSWSIP50 (Pascal sm_61, no tensor cores, no system CUDA -- a
+private nvcc 12.8 from NVIDIA's redistributable archives; skill **cuda2aie**). The int8 ladder
+(`example/cuda2aie/cuda/gemm_cuda.cu`, `__dp4a`, 12.13 TOPS peak at 1480 MHz): v4 `gemm_dp<128, 2>` 88.5 % at
+7680 x 512 x 2560 (76.1 % against the 1721 MHz max clock) -> cuda2aie plan 4 x 4 on palmyra-14 **87.06 %**,
+GOLDEN PASS with the GPU's out_crc. Floats: `gemm_cuda_fp.cu` (v0 / sg / wm per dtype; sg 65-97 % of the fp32
+FMA peak, clock-dependent). Support list **[tutorial/cuda2aie/op_support.md](tutorial/cuda2aie/op_support.md)**; design
+**[doc/design/cuda2aie.md](doc/design/cuda2aie.md)**; tutorial **[tutorial/cuda2aie/](tutorial/cuda2aie/README.md)**.
+
+### Dataflow-plan GEMM: data types and any mesh (`gemm_plan_body.cc`, branch rom-nxn)
+
+`--define GP_DTYPE=1..5` (int8, bf16, fp16, bf32 = bf16 in / fp32 out, fp32): the ports stay byte windows,
+only the microkernel (`gemm_plan_tile.h` int8, `gemm_plan_fp.h` floats) and the host see element types
+(`gplan_ref.h` has data, rules and crc for all five).
+`GP_HW_ROWS x GP_HW_COLS` any mesh the array holds: layout 1 (shared 2 x 8, exactly 4 rows) or layout 2
+(row / column `.share = broadcast`, any R <= C) -- `GP_LAYOUT`, chosen by plain arithmetic. palmyra-14 int8:
+4 x 4 85.6 %, 4 x 2 86.7 %, 3 x 3 88.8 %, 2 x 2 90.1 %, 2 x 4 89.8 %, 4 x 4 in layout 2 85.1 %; bf16 / fp16
+~35 %, bf32 28.6 %, fp32 correct but 0.27 % (AIE2PS emulates fp32 mmul). Compiler changes, each byte-identical
+for existing builds (conv2d stem, the YOLO conv library, the int8 GEMM checked against the pre-change
+binary): float16 / float windows; a 4-byte output block is the K accumulator (`planresource.cpp`); plan-fed
+window capacity counts the last buffer unpadded (3 x 3); a start_io repeat > 256 is split into queued starts
+(`passdfscheduletoapi.cpp`, 4 x 6). Skills **gemmplandtypes**, **gemmplanmesh**.
+
 ### bfloat16 ports (`input_window_bfloat16`)
 
 A kernel-only kernel can take / produce bf16 tensors
@@ -1049,6 +1113,9 @@ Each dialect has its own `unitest/` directory with independent CMake build:
 - **[doc/resnetlaye1timeoutdebug.md](doc/resnetlaye1timeoutdebug.md)** — Step-by-step summary of the ResNet-18 layer-01 `--aie-offload` timeout debug: symptom, allconv review, source/pragma bisection, KCO absolute-column root cause + fix, `-O3` (2232 → 1282 ms), lessons
 - **[doc/debug/troubleshoot_aie_offload_timeout.md](doc/debug/troubleshoot_aie_offload_timeout.md)** — `--aie-offload` main.elf hangs (`ENTER` without `EXIT`, `wait_io TIMEOUT`): reading the deadlock, allconv review, HW bisection (committed stem passes, control-plane WIP hangs standalone too), `AIE_DEBUG_LOG`-gated timeout dump
 - **[doc/design/op_mapping_programming_model.md](doc/design/op_mapping_programming_model.md)** — Op + mapping model on top of convautotile: native-support plan (op/mapping in routing IR, `OpMappingToTilingPass`, more ops), evaluation, and §4 the Triton block-load kernel style (`aie::program_id`, `aie::load_buffer/store_buffer` in tensor coordinates, checked against the derived DMA by `aie_block_io.h`), its x86 emulator `simpleconv2ddebug/emu_conv2d_spatial.sh`, and why a load is an assertion, not a request, on a DMA-streamed array; §5 kernel analysis: kernel-only sources (`aie::shape` ports, no `conv`/`map`, `simpleconv2dkernel_port.cc`) whose DMA is inferred from the traced `load_buffer` calls and verified (too big/small, out of tensor, data used without load, use after release, never committed, loop order, data-dependent schedule, coverage), plus static bounds (`kernel_static.cpp`: names the constant behind an out-of-block access, e.g. `oc_t = 15` -> fits with 16); `aiehlc-convtile trace`; §6 tensor form (`simpleconv2dkernel.cc`: `aie::in<aie::tensor>`, `.pad` / `.reuse`, block views, `aie::autotune`; `kernel_front.cpp` lowers it via a logical trace + staged layout, `emu_conv2d_tensor.sh`); §7 vector kernels: `simpleconv2dkernel_port.cc` on `aie::mmul<8,8,8>`, traced via the AIE API x86 emulation `src/mlir/runtime/aie_api_x86emu.h` (ASan + vector alignment checks)
+- **[doc/design/hip2aie.md](doc/design/hip2aie.md)** — HIP / C GEMM -> aiehlc kernel-only translator: x86 HIP emulation (fibers, MFMA rendezvous, TSan-hook access recorder), proven semantics, organization from the trace, intent-based decision table, scalar / vector / plan levels, limits
+- **[tutorial/hip2aie/README.md](tutorial/hip2aie/README.md)** — tutorial: how HIP and C are transferred to kernel-only programs and how each HIP optimization maps (or does not), plus every measured milestone on the MI210 and the AIE
+- **[doc/design/cuda2aie.md](doc/design/cuda2aie.md)** — CUDA GEMM -> aiehlc kernel-only translator = hip2aie + a CUDA device model (32-lane warps, warp collectives, `__dp4a`, wmma, `<<<>>>` rewrite); tutorial **[tutorial/cuda2aie/](tutorial/cuda2aie/README.md)** (line-by-line CUDA -> AIE, P2000 + palmyra-14 milestones, **[op support list](tutorial/cuda2aie/op_support.md)**)
 - **[tutorial/compilerinside/README.md](tutorial/compilerinside/README.md)** — the compiler inside, per performance level (0.01 / ~14 / ~50 / ~80 / 85 % on VEK385_2, `gemm_plan/step0..7`): how the IR lowers at each level and what each one-word source change moves at routing (`#routing.dataflow`), dmaphop (plan paths: `create_hop` / `create_path` + `#dmaphop.stream`), dfscheblueprint (the plan typed on `declare_data` / module) and dfschedule; excerpts from real dumps, measured 2026-11-26
 - **[tutorial/aieprogram/README.md](tutorial/aieprogram/README.md)** — kernel-only programming tutorials by operator family, then GEMM optimization: `01_contraction/` (GEMM: every host/kernel line, pid -> tile figures, trace -> DMA -> routing / dmap / dmaphop / dfschedule / routinghw pipeline figure; conv2d), `02_elementwise/` .. `05_indexing/` (4x4 by redundant broadcast -- a mesh row's data broadcast, work split by `pn`; reduction in two levels; model + limits; their kernels pass the kernel analysis but the lowering still derives windows from the GEMM model -- pending), `06_gemm_optimization/` (step 0 baseline 90.6 ms -> `.depth`/`.resident` 101.1 ms (slower: compute-bound) -> `aie::mmul` + `.tile` 79.6 ms; conv scheduling + vector with `output_tile_major`); listings synced by `sync_code.py`, figures from `img/make_figures.py`
 - **[doc/design/tile_dim_structured_design.md](doc/design/tile_dim_structured_design.md)** — Structured `tile_dim` for `aie::SpatialPolicy`
@@ -1171,6 +1238,12 @@ Read the matching skill when the task fits:
 | Kernel cycle counters around `acquire_greater_equal` read ~2 cycles; measuring AIE clock | aiecoretimerlock |
 | int8 `aie::mmul` kernel below ~92 % of the core peak though its loop issues one VMAC per cycle; 2x2 vs 2x4 blocking, K per accumulator group, resident operand size limit, klog CYC efficiency | coremacpeak |
 | Where a kernel's missing % of peak goes: per-core loss table (VMAC / other instr / memory stall / lock stall / host launch) from core counters (`perftest/gemm90/` patches: `__Runtime_core_loss_arm/read`, gemm_plan `--define GP_LOSS=1`, `losstable.py`); lock stall or active larger than the launch | coreloss |
+| Translate a HIP / C GEMM to an aiehlc kernel-only program (`python -m frontend.hip2aie translate`); `not a GEMM`, `no launch of`, `--level scalar needs a per-output scalar body`, `hipemu: deadlock`, a trace with no accesses | hip2aie |
+| HIP prefetch / double-buffered version slower than single-buffered on the MI210; `s_waitcnt vmcnt(0)` before every `global_load`, a runtime guard around cooperative tile loads | hipguardserialize |
+| Translate a CUDA GEMM to an aiehlc kernel-only program (`python -m frontend.cuda2aie translate`); run CUDA on XSJSSWSIP50 (P2000, private nvcc); `expected member name` at `warpSize`, `<<<` in the trace harness, a warp shuffle that deadlocks / reads a stale lane, `_Float16 is not supported`; what CUDA constructs are supported | cuda2aie |
+| hip2aie / cuda2aie `<- file line role` comments in generated code, the report's "Source lines by role", tutorial listings (`make_listings.py`, `--check` fails); lines read 0 or point into a header, a vector load with the wrong width, a shared-memory epilogue reported as staging | h2aprovenance |
+| gemm_plan in bf16 / fp16 / bf32 / fp32 (`GP_DTYPE`), float16 / float ports; `block dim 1 covers [2560, 2688) outside the tensor extent` after an `#if` chain in a shape macro; `A and B blocks must have the same row count`; `the K accumulator (16384 B) does not fit`; fp32 correct but ~0.3 % | gemmplandtypes |
+| gemm_plan / hip2aie on a mesh other than 4 x 4 (`GP_HW_ROWS/COLS`, `--mesh`): layout 1 vs 2, `cannot hold its copy (2 slots of 8192 B)` on 3 x 3, `Invalid Repeat Count: 360` + output `wait_io TIMEOUT` on 4 x 6, `facc` does not fit on a small mesh, 1 x 1 hangs | gemmplanmesh |
 | AEG IPC sim C++ headers | aeg-sim-cxx-headers |
 | Host codegen | hostcodegen |
 | Kernel codegen | kernelcodegen |
