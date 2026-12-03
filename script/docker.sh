@@ -85,15 +85,20 @@ while IFS= read -r d; do
     esac
 done <<< "$CANDS"
 
+daemon_sees() {
+    docker run --rm --entrypoint /bin/true -v "$1:/aiehlc_probe:ro" "$IMAGE" >/dev/null 2>&1 && return 0
+    echo "docker.sh: not mapping $1 (the docker daemon cannot access it)" >&2
+    return 1
+}
 # ssh keys for script/test/apppaltest.py (board host) and git
-[ -d "$HOME/.ssh" ] && MOUNTS+=(-v "$HOME/.ssh:/home/$(id -un)/.ssh:ro")
+[ -d "$HOME/.ssh" ] && daemon_sees "$HOME/.ssh" && MOUNTS+=(-v "$HOME/.ssh:/home/$(id -un)/.ssh:ro")
 # Vitis/aietools license files: mount every hidden dir under $HOME that holds
 # *.lic (node-locked licenses also need --network host for the NIC hostid);
 # without them xchesscc fails with "AIEBuild license not found". Any
 # *_LICENSE_FILE variable set on the host (license server) is forwarded.
 for d in "$HOME"/.[!.]*/; do
     d="${d%/}"
-    compgen -G "$d/*.lic" >/dev/null && MOUNTS+=(-v "$d:/home/$(id -un)/$(basename "$d")")
+    compgen -G "$d/*.lic" >/dev/null && daemon_sees "$d" && MOUNTS+=(-v "$d:/home/$(id -un)/$(basename "$d")")
 done
 ENVS=()
 for v in $(compgen -v | grep '_LICENSE_FILE$'); do

@@ -18,11 +18,11 @@ include "mlir/IR/EnumAttr.td"
 
 // Dialect: dfscheblueprint
 def dfscheblueprintdialect : Dialect {
+    let useStrictPropertiesInAssemblyFormat = 0;
     let name = "dfscheblueprint";
     let cppNamespace = "dfscheblueprint";
     let hasOperationAttrVerify = 0;
     let useDefaultAttributePrinterParser = 1;
-    let usePropertiesForAttributes = 0;
     let useDefaultTypePrinterParser = 1;  
     dag discardableAttrs = (ins);
 }

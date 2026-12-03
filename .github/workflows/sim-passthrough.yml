@@ -16,6 +16,9 @@ jobs:
     name: Tilinglinalg flow (passthrough_sim.cc)
     runs-on: [self-hosted, linux]
     timeout-minutes: 180
+    env:
+      AIEHLC_LLVM_BUILD: ${{ vars.AIEHLC_LLVM_BUILD || '/scratch/staff/bkirinci/llvm-24-ci' }}
+      AIEHLC_LLVM_SRC_DIR: ${{ vars.AIEHLC_LLVM_SRC_DIR }}
     steps:
       - uses: actions/checkout@v7
 

@@ -1,8 +1,11 @@
 /******************************************************************************
 * Copyright (C) 2013 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
+* Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
+
+#ifndef SDPS_H_
+#define SDPS_H_
 
 /*****************************************************************************/
 /**
@@ -10,73 +13,7 @@
 * @file xsdps.h
 * @addtogroup sdps Overview
 * @{
-* @details
-*
-* This section explains the implementation of the XSdPs driver.
-* See xsdps.h for a detailed description of the device and driver.
-*
-* This driver is used initialize read from and write to the SD card.
-* Features such as switching bus width to 4-bit and switching to high speed,
-* changing clock frequency, block size etc. are supported.
-* SD 2.0 uses 1/4 bus width and speeds of 25/50KHz. Initialization, however
-* is done using 1-bit bus width and 400KHz clock frequency.
-* SD commands are classified as broadcast and addressed. Commands can be
-* those with response only (using only command line) or
-* response + data (using command and data lines).
-* Only one command can be sent at a time. During a data transfer however,
-* when dsta lines are in use, certain commands (which use only the command
-* line) can be sent, most often to obtain status.
-* This driver does not support multi card slots at present.
-*
-* <b>Initialization & Configuration</b>
-*
-* This includes initialization on the host controller side to select
-* clock frequency, bus power and default transfer related parameters.
-* The default voltage is 3.3V.
-* On the SD card side, the initialization and identification state diagram is
-* implemented. This resets the card, gives it a unique address/ID and
-* identifies key card related specifications.
-*
-* <b>Data transfer</b>
-*
-* The SD card is put in transfer state to read from or write to it.
-* The default block size is 512 bytes and if supported,
-* default bus width is 4-bit and bus speed is High speed.
-* The read and write functions are implemented in polled mode using ADMA2.
-*
-* At any point, when key parameters such as block size or
-* clock/speed or bus width are modified, this driver takes care of
-* maintaining the same selection on host and card.
-* All error bits in host controller are monitored by the driver and in the
-* event one of them is set, driver will clear the interrupt status and
-* communicate failure to the upper layer.
-*
-* <b>File system use</b>
-*
-* This driver can be used with xilffs library to read and write files to SD.
-* (Please refer to procedure in diskio.c). The file system read/write example
-* in polled mode can used for reference.
-*
-* There is no example for using SD driver without file system at present.
-* However, the driver can be used without the file system. The glue layer
-* in filesystem can be used as reference for the same. The block count
-* passed to the read/write function in one call is limited by the ADMA2
-* descriptor table and hence care will have to be taken to call read/write
-* API's in a loop for large file sizes.
-*
-* Interrupt mode is not supported because it offers no improvement when used
-* with file system.
-*
-* <b>eMMC support</b>
-*
-* SD driver supports SD and eMMC based on the "enable MMC" parameter in SDK.
-* The features of eMMC supported by the driver will depend on those supported
-* by the host controller. The current driver supports read/write on eMMC card
-* using 4-bit and high speed mode currently.
-*
-* Features not supported include - card write protect, password setting,
-* lock/unlock, interrupts, SDMA mode, programmed I/O mode and
-* 64-bit addressed ADMA2, erase/pre-erase commands.
+* @brief Provides the interface of the XSdPs SD/eMMC host controller driver.
 *
 * <pre>
 * MODIFICATION HISTORY:
@@ -163,14 +100,19 @@
 * 	sa     01/25/23	Use instance structure to store DMA descriptor tables.
 * 4.2   ro     06/12/23 Added support for system device-tree flow.
 * 4.2   ap     08/09/23 Reordered XSdPs_FrameCmd XSdPs_Identify_UhsMode functions
+* 4.3   ap     10/11/23 Resolved compilation errors with Microblaze RISC-V
+* 4.3   ap     11/29/23 Add support for Sanitize feature.
+* 4.3   ap     12/22/23 Add support to read custom HS400 tap delay value from design for eMMC.
+* 4.4   ht     09/30/24 Fix IAR warnings.
+* 4.5   sk     10/28/25 Update IsCacheCoherent logic to include EL1_NS mode.
+* 4.6   vlt    12/30/25 Update Doxygen comments to include SDT flow details.
+* 4.6   vlt    03/14/26 Updated BaseAddress type from u32 to UINTPTR
+*                       to support 64-bit addressing.
+* 4.7   tb     10/01/26 Align Doxygen comments with AMD documentation standards
 *
 * </pre>
 *
 ******************************************************************************/
-
-
-#ifndef SDPS_H_
-#define SDPS_H_
 
 #ifdef __cplusplus
 extern "C" {
@@ -242,13 +184,13 @@ extern "C" {
 /**************************** Type Definitions *******************************/
 
 /**
- * This typedef contains configuration information for the device.
+ * @brief Holds the configuration information for the device.
  */
 typedef struct {
 #ifndef SDT
 	u16 DeviceId;			/**< Unique ID  of device */
 #else
-	char *Name;
+	char *Name;                    /**< Name of the device */
 #endif
 	UINTPTR BaseAddress;		/**< Base address of the device */
 	u32 InputClockHz;		/**< Input clock frequency */
@@ -268,41 +210,50 @@ typedef struct {
 	u32 OTapDly_DDR_Clk50;	/**< Output Tap delay for DDR50 modes */
 	u32 OTapDly_SDR_Clk100;	/**< Input Tap delay for SDR50 modes */
 	u32 OTapDly_SDR_Clk200;	/**< Input Tap delay for SDR104/HS200 modes */
+	u32 OTapDly_DDR_Clk200;	/**< Input Tap delay for HS400 modes */
 } XSdPs_Config;
 
 /**
- * ADMA2 32-Bit descriptor table
+ * @brief Describes an entry of the ADMA2 32-bit descriptor table.
  */
+#ifdef __ICCARM__
+#pragma pack(push,1)
+#endif
 typedef struct {
 	u16 Attribute;		/**< Attributes of descriptor */
 	u16 Length;		/**< Length of current dma transfer */
 	u32 Address;		/**< Address of current dma transfer */
 #ifdef __ICCARM__
-#pragma data_alignment = 32
 } XSdPs_Adma2Descriptor32;
+#pragma pack(pop)
 #else
 }
 __attribute__((__packed__))XSdPs_Adma2Descriptor32;
 #endif
 
 /**
- * ADMA2 64-Bit descriptor table
+ * @brief Describes an entry of the ADMA2 64-bit descriptor table.
  */
+#ifdef __ICCARM__
+#pragma pack(push,1)
+#endif
 typedef struct {
 	u16 Attribute;		/**< Attributes of descriptor */
 	u16 Length;		/**< Length of current dma transfer */
 	u64 Address;		/**< Address of current dma transfer */
 #ifdef __ICCARM__
-#pragma data_alignment = 32
 } XSdPs_Adma2Descriptor64;
+#pragma pack(pop)
 #else
 }  __attribute__((__packed__))XSdPs_Adma2Descriptor64;
 #endif
 
 /**
- * The XSdPs driver instance data. The user is required to allocate a
- * variable of this type for every SD device in the system. A pointer
- * to a variable of this type is then passed to the driver API functions.
+ * @brief Holds the XSdPs driver instance data.
+ *
+ * The user is required to allocate a variable of this type for every SD
+ * device in the system. A pointer to a variable of this type is then passed
+ * to the driver API functions.
  */
 typedef struct {
 	XSdPs_Config Config;	/**< Configuration structure */
@@ -326,18 +277,12 @@ typedef struct {
 	u32 ITapDelay;		/**< Input Tap Delay */
 	u64 Dma64BitAddr;	/**< 64 Bit DMA Address */
 	u16 TransferMode;	/**< Transfer Mode */
-	u32 SlcrBaseAddr;	/**< SLCR base address*/
-	u8  IsBusy;			/**< Busy Flag*/
-	u32 BlkSize;		/**< Block Size*/
+	u32 SlcrBaseAddr;	/**< SLCR base address. */
+	u8  IsBusy;			/**< Busy flag. */
+	u32 BlkSize;		/**< Block size. */
 	u8  IsTuningDone;	/**< Flag to indicate HS200 tuning complete */
-#ifdef __ICCARM__
-#pragma data_alignment = 32
-	XSdPs_Adma2Descriptor32 Adma2_DescrTbl32[32];		/**< ADMA descriptor table 32 Bit */
-	XSdPs_Adma2Descriptor64 Adma2_DescrTbl64[32];		/**< ADMA descriptor table 64 Bit */
-#else
 	XSdPs_Adma2Descriptor32 Adma2_DescrTbl32[32] __attribute__ ((aligned(32)));	/**< ADMA descriptor table 32 Bit */
 	XSdPs_Adma2Descriptor64 Adma2_DescrTbl64[32] __attribute__ ((aligned(32)));	/**< ADMA descriptor table 64 Bit */
-#endif
 } XSdPs;
 
 /***************** Macros (Inline Functions) Definitions *********************/
@@ -351,20 +296,20 @@ typedef struct {
  * other platforms.
  */
 #ifdef versal
-#define SD_HS_MODE_ENABLE	0
+#define SD_HS_MODE_ENABLE	0	/**< SD HS mode disabled for Versal. */
 #else
-#define SD_HS_MODE_ENABLE	1
+#define SD_HS_MODE_ENABLE	1	/**< SD HS mode enabled. */
 #endif
 /** @} */
 
 /**
- * Enable eMMC HS400 mode for Versal Net platform
+ * Enables eMMC HS400 mode for the Versal Net platform.
  */
 #define ENABLE_HS400_MODE
 
 /************************** Variable Definitions *****************************/
 /**
- * XSdPs Configuration Table
+ * @brief Holds the configuration table for each SDPS instance.
  */
 #ifndef SDT
 extern XSdPs_Config XSdPs_ConfigTable[XPAR_XSDPS_NUM_INSTANCES];
@@ -376,7 +321,7 @@ extern XSdPs_Config XSdPs_ConfigTable[];
 #ifndef SDT
 XSdPs_Config *XSdPs_LookupConfig(u16 DeviceId);
 #else
-XSdPs_Config *XSdPs_LookupConfig(u32 BaseAddress);
+XSdPs_Config *XSdPs_LookupConfig(UINTPTR BaseAddress);
 #endif
 s32 XSdPs_CfgInitialize(XSdPs *InstancePtr, XSdPs_Config *ConfigPtr,
 			UINTPTR EffectiveAddr);
@@ -401,10 +346,11 @@ s32 XSdPs_CheckReadTransfer(XSdPs *InstancePtr);
 s32 XSdPs_StartWriteTransfer(XSdPs *InstancePtr, u32 Arg, u32 BlkCnt, u8 *Buff);
 s32 XSdPs_CheckWriteTransfer(XSdPs *InstancePtr);
 s32 XSdPs_Erase(XSdPs *InstancePtr, u32 StartAddr, u32 EndAddr);
+s32 XSdPs_Sanitize(XSdPs *InstancePtr);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* SD_H_ */
+#endif /* SDPS_H_ */
 /** @} */

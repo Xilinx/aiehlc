@@ -1,16 +1,20 @@
 /******************************************************************************
 * Copyright (C) 2016 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (C) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
+* Copyright (C) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
+
+#ifndef _XSYSMONPSV_COMMON_H_
+#define _XSYSMONPSV_COMMON_H_
 
 /*****************************************************************************/
 /**
 * @file xsysmonpsv_common.h
-* @addtogroup Overview
 *
-* Functions in this file are basic driver functions which will be used in the
-* in servies or directly by the user.
+* @brief Declares the basic driver functions for the XSysMonPsv driver.
+*
+* The xsysmonpsv_common.h file declares basic driver functions used in the
+* services or directly by the application.
 *
 * <pre>
 * MODIFICATION HISTORY:
@@ -18,11 +22,20 @@
 * ----- -----  -------- -----------------------------------------------
 * 3.0   cog    03/25/21 Driver Restructure
 * 4.0   se     10/04/22 Update return value definitions
+* 5.2   se     08/24/25 Microblaze support added
+* 5.3   dc     02/18/26 Correct spelling errors
+*       se     03/25/26 Fix Coverity/MISRA-C violations: U suffix,
+*                       (void) cast, sign conversion, parentheses
+* 5.4   vn     09/29/26 Align Doxygen comments with AMD standards
+*
 * </pre>
 *
 ******************************************************************************/
-#ifndef _XSYSMONPSV_COMMON_H_
-#define _XSYSMONPSV_COMMON_H_
+
+/**
+ * @addtogroup sysmonpsv_api SYSMONPSV APIs
+ * @{
+ */
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +46,7 @@ extern "C" {
 
 /************************** Constant Definitions *****************************/
 #define XSYSMONPSV_INTR_OFFSET 0xCU /**< Interrupt Offset */
-#define XSYSMONPSV_LOCK_CODE 0xF9E8D7C6 /**< Lock code value */
+#define XSYSMONPSV_LOCK_CODE 0xF9E8D7C6U /**< Lock code value */
 #define XSYSMONPSV_INTR_0_ID (144U + 32U) /**< Interrupt unique ID */
 #define XSYSMONPSV_INTR_1_ID (145U + 32U) /**< Interrupt unique ID */
 
@@ -49,29 +62,75 @@ extern "C" {
 #define XSYSMONPSV_BIT_TEMP 9U /**< Temperature bit*/
 
 #define XSYSMONPSV_UP_SAT_SIGNED_VAL                                           \
-	0x7FFF /**< Signed upper saturation
+	0x7FFFU /**< Signed upper saturation
 						  value */
 #define XSYSMONPSV_LOW_SAT_SIGNED_VAL                                          \
-	0x8000 /**< Signed lower saturation
+	0x8000U /**< Signed lower saturation
 						  value */
 
-#define XSYSMONPSV_UP_SAT_VAL 0xFFFF /**< Upper saturation value */
-#define XSYSMONPSV_LOW_SAT_VAL 0x0000 /**< Upper saturation value */
+#define XSYSMONPSV_UP_SAT_VAL 0xFFFFU /**< Upper saturation value */
+#define XSYSMONPSV_LOW_SAT_VAL 0x0000U /**< Lower saturation value */
 
+#define XSYSMONPSV_MILLI_SCALE 1000 /**< Milli scale factor */
+
+/**
+ * @brief Compares a threshold with the current value.
+ *
+ * @param[in]   val Current value.
+ * @param[in]   thresh Threshold value.
+ *
+ * @note        C-style signature:
+ *              int compare(u32 val, u32 thresh);
+ */
 #define compare(val, thresh)                                                   \
-	(((val)&0x8000) || ((thresh)&0x8000) ?                                 \
+	(((val)&0x8000U) || ((thresh)&0x8000U) ?                                 \
 		 ((val) < (thresh)) :                                          \
-		 ((val) > (thresh))) /**< Macro to compare threshold
-									  with current value */
+		 ((val) > (thresh)))
 
+/**
+ * @brief Computes the 2's complement of a value.
+ *
+ * @param[in]   val Value to convert.
+ *
+ * @note        C-style signature:
+ *              u32 twoscomp(u32 val);
+ */
 #define twoscomp(val)                                                          \
-	((((val) ^ 0xFFFF) + 1) & 0x0000FFFF) /**< Macro for 2's compliment */
-#define ALARM_REG(address)                                                     \
-	((address) / 32U) /**< Alarm Register offet for supply */
-#define ALARM_SHIFT(address)                                                   \
-	((address) % 32U) /**< Supply bit in Alarm Register */
-#define GET_BIT(nr) (1UL << (nr)) /**< Macro for bit shifter */
+	((((val) ^ 0xFFFFU) + 1U) & 0x0000FFFFU)
 
+/**
+ * @brief Returns the alarm register offset for a supply.
+ *
+ * @param[in]   address Supply address.
+ *
+ * @note        C-style signature:
+ *              u32 ALARM_REG(u32 address);
+ */
+#define ALARM_REG(address)                                                     \
+	((address) / 32U)
+
+/**
+ * @brief Returns the supply bit position in the alarm register.
+ *
+ * @param[in]   address Supply address.
+ *
+ * @note        C-style signature:
+ *              u32 ALARM_SHIFT(u32 address);
+ */
+#define ALARM_SHIFT(address)                                                   \
+	((address) % 32U)
+
+/**
+ * @brief Returns a bit mask for the given bit number.
+ *
+ * @param[in]   nr Bit number.
+ *
+ * @note        C-style signature:
+ *              unsigned long GET_BIT(unsigned nr);
+ */
+#define GET_BIT(nr) (1UL << (nr))
+
+/** Event direction for threshold comparison. */
 typedef enum {
 	XSYSMONPSV_EV_DIR_EITHER, /**< Rising or falling both direction */
 	XSYSMONPSV_EV_DIR_RISING, /**< Rising both direction */
@@ -79,12 +138,14 @@ typedef enum {
 	XSYSMONPSV_EV_DIR_NONE, /**< No direction */
 } XSysMonPsv_EventDir;
 
+/** Temperature reading type selection. */
 typedef enum {
 	XSYSMONPSV_TEMP, /**< Current temperature */
 	XSYSMONPSV_TEMP_MAX, /**< Maximum temperature reached since reset */
 	XSYSMONPSV_TEMP_MIN, /**< Minimum temperature reached since reset */
 } XSysMonPsv_TempType;
 
+/** Temperature event type for threshold configuration. */
 typedef enum {
 	XSYSMONPSV_TEMP_EVENT, /**< Temperature event */
 	XSYSMONPSV_OT_EVENT, /**< Over Temperature event */
@@ -118,4 +179,7 @@ void XSysMonPsv_UnlockRegspace(XSysMonPsv *InstancePtr);
 #ifdef __cplusplus
 }
 #endif
+
+/** @} */
+
 #endif /* _XSYSMONPSV_COMMON_H_ */

@@ -1076,7 +1076,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
         // Trace a partitiontensor tensor operand back to its func arg number.
         auto tensorArgIndex = [](mlir::Value v) -> int {
             for (int guard = 0; guard < 8 && v; ++guard) {
-                if (auto ba = v.dyn_cast<mlir::BlockArgument>())
+                if (auto ba = llvm::dyn_cast<mlir::BlockArgument>(v))
                     return (int)ba.getArgNumber();
                 mlir::Operation *def = v.getDefiningOp();
                 if (!def)
@@ -2426,6 +2426,10 @@ after_host_emit:
             } else {
                 llvm::errs() << "Failed to write BCF to " << bcfPath << "\n";
             }
+            std::string ldPath =
+                outputDir + "/" + (hostFuncSuffix.empty() ? "main" : "main_" + hostFuncSuffix) + ".ld.script";
+            if (!bcf.exportLdScript(ldPath))
+                llvm::errs() << "Failed to write linker script to " << ldPath << "\n";
 
             TilingPrx prx("kernel", 22);
             prx.setBcfPath(bcfBaseName + ".bcf");

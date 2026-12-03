@@ -242,7 +242,7 @@ strip_kernel_debug_loc() {
     if [ -z "$objcopy" ]; then
         # Not on PATH on the build hosts: use the llvm-objcopy shipped with aietools (next to xchessmk).
         local chess vroot c
-        chess=$(command -v xchessmk 2>/dev/null)
+        chess=$(command -v xchessmk 2>/dev/null || true)
         for vroot in ${XILINX_VITIS:-} ${chess:+$(dirname "$(dirname "$(dirname "$(dirname "$chess")")")")} \
                 /proj/xbuilds/SWIP/9999.0_0331_2018/installs/lin64/2026.1/Vitis; do
             for c in "$vroot"/aietools/tps/lnx64/clangd-*/bin/llvm-objcopy; do
@@ -335,12 +335,12 @@ fi
 
 # --- Validate environment ---
 
-if [ -z "$XILINX_VITIS" ]; then
+if [ -z "$XILINX_VITIS" ] && { [ "$use_llvm_aie" != "true" ] || [ -z "${XILINX_VITIS_AIETOOLS:-}" ]; }; then
     echo "Error: XILINX_VITIS environment variable not set"
     return 1
 fi
 
-XILINX_VITIS_AIETOOLS="$XILINX_VITIS/aietools"
+XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-$XILINX_VITIS/aietools}"
 
 # Ensure Vitis aietools shared libraries (e.g. libLLVM.so.20.1) are discoverable.
 # Vitis 2026.1+ ships a dynamically-linked `opt` that requires this.
@@ -431,6 +431,9 @@ LLVM_AIE_INCLUDE_PATH="-I${LLVM_AIE_STUBS} \
 -I$XILINX_VITIS_AIETOOLS/include \
 -I$XILINX_VITIS_AIETOOLS/include/aie_api \
 -I$include_base"
+if [ ! -f "$XILINX_VITIS_AIETOOLS/include/adf.h" ]; then
+    LLVM_AIE_INCLUDE_PATH+=" -I${AIEHLC_ROOT_DIR}/include/llvmaie"
+fi
 
 KERNEL_LOG_INCLUDE_LLVM="-include ${AIEHLC_ROOT_DIR}/src/mlir/runtime/kernel_log.h"
 

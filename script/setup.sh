@@ -13,7 +13,9 @@ AIE_DRIVER_PARENT_DIR=$AIEHLC_DIR/thirdparty/alib/
 export PATH=$PATH:$AIEHLC_DIR:$SCRIPT_DIR:$SCRIPT_DIR/test
 
 usage() {
-    echo "Usage: $0 [--help] [--path-set-only] [--enable-llvmaie] [--bsp-use-git-repo=<repo>] [--vitis-settings PATH]"
+    echo "Usage: $0 [--help] [--dev] [--path-set-only] [--enable-llvmaie] [--bsp-use-git-repo=<repo>] [--vitis-settings PATH]"
+    echo "  --dev                      Developing aiehlc itself: also install the git pre-commit hook"
+    echo "  --gen-bsp                  Generate the BSPs with Vitis instead of using the prebuilt thirdparty/arch/*/bsp"
     echo "  --help                     Show this help message"
     echo "  --path-set-only            Set up the path only"
     echo "  --enable-llvmaie           Skip llvm-aie installation"
@@ -25,7 +27,7 @@ aierepo_download_check() {
     # No `set -e` here: this file is sourced, and errexit would leak into (and
     # later kill) the caller's interactive shell. Failures return non-zero.
     local AIE_REPO="$1"
-    local AIE_BRANCH="${AIE_RT_BRANCH:-xlnx_rel_v2026.2}"
+    local AIE_BRANCH="${2:-${AIE_RT_BRANCH:-${AIE_RT_PRIMARY_BRANCH}}}"
     if [ -z "$AIE_REPO" ]; then
          echo "AIE_REPO is $AIE_REPO set to empty exit"
          return 1
@@ -44,7 +46,8 @@ aierepo_download_check() {
     fi
 
     if [ ! -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] ; then
-        if ! git clone --branch "$AIE_BRANCH" "$AIE_REPO" "$AIE_DRIVER_PARENT_DIR/aie-rt"; then
+        if ! GIT_TERMINAL_PROMPT=0 git clone --branch "$AIE_BRANCH" "$AIE_REPO" "$AIE_DRIVER_PARENT_DIR/aie-rt"; then
+            rm -rf "$AIE_DRIVER_PARENT_DIR/aie-rt"
             echo "ERROR: failed to clone aie-rt (branch $AIE_BRANCH) from $AIE_REPO."
             echo "       Check GitHub credentials for that repo, or set AIE_RT_REPO to a reachable URL or local clone."
             return 1
@@ -63,15 +66,26 @@ USE_LLVMAIE=0
 SKIP_BSP=0
 LOCAL_AIE_RT_REPO=0
 PATH_SET_ONLY=0
-# Public upstream aie-rt. Default branch xlnx_rel_v2026.2: it has the AIE2PS
-# driver and XAIE_PART_INIT_OPT_CTRL_TLASTERROR_DISABLE (used by the
-# high-throughput control path in src/mlir/runtime/aie_runtime.c, required);
-# main-aie and xlnx_rel_v2026.1 lack it and are not supported.
-# Override with AIE_RT_REPO=<url|local clone> and AIE_RT_BRANCH=<branch>.
-AIE_RT_DEFAULT_REPO="${AIE_RT_REPO:-https://github.com/Xilinx/aie-rt.git}"
-#VITIS_SETTINGS_PATH="/proj/xbuilds/2025.2_0414_1/installs/lin64/HEAD/Vitis/settings64.sh"
-#VITIS_SETTINGS_PATH="/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh"
-VITIS_SETTINGS_PATH="/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh"
+AIE_RT_PRIMARY_REPO="https://github.com/AMD-AECG-AIENGINE/aie-rt.git"
+AIE_RT_PRIMARY_BRANCH="main-aie-next"
+AIE_RT_FALLBACK_REPO="https://github.com/Xilinx/aie-rt.git"
+AIE_RT_FALLBACK_BRANCH="xlnx_rel_v2026.2"
+
+aierepo_clone_default() {
+    if [ -n "${AIE_RT_REPO:-}" ]; then
+        echo "Installing aie-rt headers from ${AIE_RT_REPO} (branch ${AIE_RT_BRANCH:-${AIE_RT_PRIMARY_BRANCH}})"
+        aierepo_download_check "${AIE_RT_REPO}"
+        return
+    fi
+    echo "Installing aie-rt headers from ${AIE_RT_PRIMARY_REPO} (branch ${AIE_RT_PRIMARY_BRANCH})"
+    aierepo_download_check "${AIE_RT_PRIMARY_REPO}" "${AIE_RT_PRIMARY_BRANCH}" && return 0
+    [ -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] && return 1
+    echo "Falling back to ${AIE_RT_FALLBACK_REPO} (branch ${AIE_RT_FALLBACK_BRANCH})"
+    aierepo_download_check "${AIE_RT_FALLBACK_REPO}" "${AIE_RT_FALLBACK_BRANCH}"
+}
+VITIS_SETTINGS_PATH="${VITIS_SETTINGS_PATH:-/proj/xbuilds/HEAD_qualified_latest/installs/lin64/HEAD/Vitis/settings64.sh}"
+AIEHLC_DEV=0
+GEN_BSP=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -81,6 +95,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --enable-llvmaie)
             USE_LLVMAIE=1
+            shift
+            ;;
+        --dev)
+            AIEHLC_DEV=1
+            shift
+            ;;
+        --gen-bsp)
+            GEN_BSP=1
             shift
             ;;
         --path-set-only)
@@ -95,6 +117,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --vitis-settings|--path-to-vitis-settings)
             VITIS_SETTINGS_PATH="$2"
+            AIEHLC_VITIS="$2"
             shift 2
             ;;
         *)
@@ -107,24 +130,28 @@ done
 
 # Run precommit setup only when not in path-set-only mode
 # (must be after argument parsing so --path-set-only is processed)
-if [ "${PATH_SET_ONLY:-0}" -eq 0 ]; then
+if [ "${PATH_SET_ONLY:-0}" -eq 0 ] && [ "${AIEHLC_DEV}" -eq 1 ]; then
     if [ -f "$SCRIPT_DIR/precommitsetup.sh" ]; then
         bash "$SCRIPT_DIR/precommitsetup.sh"
     fi
 fi
 
-pushd .
-
-if [ "$USE_LLVMAIE" -eq 1 ]; then
+aiehlc_install_llvm_aie() {
     if [ ! -e "${AIEHLC_DIR}/thirdparty/llvm-aie" ]; then
-        cd "$AIEHLC_DIR/thirdparty"
-        pip download llvm_aie -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
-        unzip llvm_aie*whl
+        (cd "$AIEHLC_DIR/thirdparty" &&
+            python3 -m pip download --no-deps llvm_aie -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly &&
+            unzip -q llvm_aie*whl) || { echo "ERROR: llvm-aie download failed"; return 1; }
     else
         echo "llvm-aie directory already exists. Skipping download and extraction."
     fi
+}
+
+pushd .
+
+if [ "$USE_LLVMAIE" -eq 1 ]; then
+    aiehlc_install_llvm_aie
 else
-    echo "Skipping llvm-aie installation due to --skip-llvm option."
+    echo "Skipping llvm-aie installation (pass --enable-llvmaie to install it)."
 fi
 # Respect a caller-set LLVM_AIE_PATH (e.g. a versioned install like llvm-aie-22.*).
 if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
@@ -132,19 +159,21 @@ if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
 fi
 popd
 
-#set up the vitis path
+source "$SCRIPT_DIR/vitis_select.sh"
+unset AIEHLC_NO_VITIS
 if [ -n "${XILINX_VITIS:-}" ]; then
     echo "XILINX_VITIS is set to $XILINX_VITIS"
+    if ! command -v vitis >/dev/null 2>&1 && [ -f "$XILINX_VITIS/settings64.sh" ]; then
+        echo "Vitis tools not on PATH: sourcing $XILINX_VITIS/settings64.sh"
+        source "$XILINX_VITIS/settings64.sh"
+    fi
 elif which aiecompiler > /dev/null 2>&1; then
     XILINX_VITIS=$(dirname $(which aiecompiler))/../..
     export XILINX_VITIS
     echo "XILINX_VITIS is set to $XILINX_VITIS based on aiecompiler location."
 else
     echo "XILINX_VITIS is not set or aiecompiler not found."
-    if [ ! -f "$VITIS_SETTINGS_PATH" ]; then
-        # Not at the default (AMD-internal /proj) path: use a local install,
-        # newest first -- the aiehlc-managed one (script/install_vitis.sh),
-        # then the AMD installer defaults.
+    if [ -z "${AIEHLC_VITIS:-}" ] && [ ! -f "$VITIS_SETTINGS_PATH" ]; then
         _aiehlc_vitis_dest="${AIEHLC_VITIS_INSTALL_DIR:-$(cd "$AIEHLC_DIR/.." && pwd)/Xilinx}"
         _aiehlc_local=$(ls -1 "$_aiehlc_vitis_dest"/*/Vitis/settings64.sh \
                               /tools/Xilinx/*/Vitis/settings64.sh /tools/Xilinx/Vitis/*/settings64.sh \
@@ -153,21 +182,14 @@ else
         if [ -n "$_aiehlc_local" ]; then
             echo "No Vitis at ${VITIS_SETTINGS_PATH}; using local install ${_aiehlc_local}"
             VITIS_SETTINGS_PATH="$_aiehlc_local"
-        elif [ "${AIEHLC_VITIS_AUTO_INSTALL:-1}" = "1" ]; then
-            echo "No Vitis at ${VITIS_SETTINGS_PATH} or in a local install:"
-            echo "installing the latest Vitis from the AMD website into ${_aiehlc_vitis_dest}"
-            echo "(script/install_vitis.sh; AIEHLC_VITIS_AUTO_INSTALL=0 to skip)"
-            _aiehlc_local=$(bash "$SCRIPT_DIR/install_vitis.sh" --dest "$_aiehlc_vitis_dest" \
-                            | sed -n 's/^VITIS_SETTINGS=//p')
-            if [ -z "$_aiehlc_local" ]; then
-                echo "ERROR: Vitis installation did not complete (see the messages above)."
-                unset _aiehlc_local _aiehlc_vitis_dest
-                return 1
-            fi
-            VITIS_SETTINGS_PATH="$_aiehlc_local"
         fi
         unset _aiehlc_local _aiehlc_vitis_dest
     fi
+    if [ -n "${AIEHLC_VITIS:-}" ] || [ ! -f "$VITIS_SETTINGS_PATH" ]; then
+        aiehlc_vitis_choose || return 1
+    fi
+fi
+if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
     echo "Trying to source ${VITIS_SETTINGS_PATH}"
     case $- in
         *u*) _aiehlc_nounset=1; set +u ;;
@@ -177,6 +199,9 @@ else
         echo "ERROR: sourcing $VITIS_SETTINGS_PATH did not set up the Vitis environment."
         echo "       Pass --vitis-settings <Vitis>/settings64.sh, or (in docker) mount /proj with"
         echo "       rslave propagation (script/docker.sh does) so autofs paths resolve."
+        [ "${_aiehlc_nounset}" -eq 1 ] && set -u
+        unset _aiehlc_nounset
+        return 1
     fi
     if [ -n "${XILINX_VITIS:-}" ]; then
         export XILINX_VITIS
@@ -188,6 +213,17 @@ else
 fi
 
 echo "XILINX_VITIS: ${XILINX_VITIS:-}"
+if [ -f "${AIEHLC_DIR%/}/.aiehlc_license" ]; then
+    _aiehlc_lic="$(cat "${AIEHLC_DIR%/}/.aiehlc_license")"
+    case ":${XILINXD_LICENSE_FILE:-}:" in
+        *":${_aiehlc_lic}:"*) ;;
+        *) export XILINXD_LICENSE_FILE="${_aiehlc_lic}${XILINXD_LICENSE_FILE:+:$XILINXD_LICENSE_FILE}" ;;
+    esac
+    unset _aiehlc_lic
+fi
+if [ -n "${XILINX_VITIS:-}" ] && [ "${PATH_SET_ONLY:-0}" != "1" ]; then
+    aiehlc_aie_license_check || return 1
+fi
 
 if [ -n "${XILINX_VITIS:-}" ]; then
     bash "$SCRIPT_DIR/sim/gen_aiesimulator.sh" "$AIEHLC_DIR/aiehlc_aiesimulator" || \
@@ -219,10 +255,19 @@ else
     export CLANG_INCLUDE_PATH="${_gcc_include_base}/${_gcc_version}/include/"
 fi
 unset _gcc_include_base _gcc_version
-# LLVM/MLIR/clang build (script/llvm/build.sh). Respect a caller-set value;
-# otherwise use <main checkout>/thirdparty/llvm-project/build (script/llvm/build.sh
-# default, shared by all git worktrees), then this tree's own
-# thirdparty/llvm-project/build, then an older sibling ../llvm-project/build.
+if [ "${AIEHLC_NO_VITIS:-0}" != "1" ] && [ "$(cat "${AIEHLC_DIR%/}/.aiehlc_kernel_compiler" 2>/dev/null)" = "llvm-aie" ]; then
+    [ "${PATH_SET_ONLY:-0}" != "1" ] && { aiehlc_install_llvm_aie || return 1; }
+    export AIEHLC_USE_LLVM_AIE=1
+fi
+if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
+    source "$SCRIPT_DIR/novitis_setup.sh"
+    if [ "${PATH_SET_ONLY:-0}" != "1" ]; then
+        aiehlc_install_llvm_aie || return 1
+        aiehlc_novitis_setup fetch || return 1
+    else
+        aiehlc_novitis_setup
+    fi
+fi
 if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     _aiehlc_main="$(cd "$AIEHLC_DIR" && pwd)"
     if _gcd="$(git -C "$AIEHLC_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
@@ -230,10 +275,12 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
         _gcd="$(cd "$_gcd" && pwd)"
         [ "$(basename "$_gcd")" = ".git" ] && _aiehlc_main="$(dirname "$_gcd")"
     fi
-    for _llvm_cand in "$_aiehlc_main/thirdparty/llvm-project/build" \
-                      "$(cd "$AIEHLC_DIR" && pwd)/thirdparty/llvm-project/build" \
+    for _llvm_cand in ${AIEHLC_LLVM_SRC_DIR:+"$AIEHLC_LLVM_SRC_DIR/build"} "$_aiehlc_main/thirdparty/llvm-project-24/build" "${AIEHLC_LLVM_BUILD:-}" \
+                      "$(cd "$AIEHLC_DIR" && pwd)/thirdparty/llvm-project-24/build" \
+                      "$_aiehlc_main/thirdparty/llvm-project/build" \
                       "$(cd "$AIEHLC_DIR/.." && pwd)/llvm-project/build" /usr/local; do
-        if [ -x "$_llvm_cand/bin/llvm-config" ] && [ -d "$_llvm_cand/lib/cmake/mlir" ]; then
+        if [ -n "$_llvm_cand" ] && [ -x "$_llvm_cand/bin/llvm-config" ] && [ -d "$_llvm_cand/lib/cmake/mlir" ] &&
+            [ "$("$_llvm_cand/bin/llvm-config" --version | cut -d. -f1)" -ge 24 ] 2>/dev/null; then
             export LLVM_INSTALL_DIR="$_llvm_cand"
             break
         fi
@@ -241,12 +288,13 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     unset _llvm_cand _aiehlc_main _gcd
 fi
 if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
-    echo "WARNING: LLVM_INSTALL_DIR not set and no LLVM+MLIR build found; run: bash script/llvm/build.sh"
+    echo "WARNING: LLVM_INSTALL_DIR not set and no LLVM 24+ build found; run: bash script/llvm/build.sh"
 else
     echo "LLVM_INSTALL_DIR: $LLVM_INSTALL_DIR"
 fi
 
 if [ "$SKIP_BSP" -eq 0 ]; then
+    rm -f "${AIE_DRIVER_PARENT_DIR}/.aiehlc_libcache_key"
     if [ -d "${AIE_DRIVER_PARENT_DIR}/include/" ]; then
         echo "Cleaning thirdparty/alib/include/ directory..."
         rm -rf "${AIE_DRIVER_PARENT_DIR}/include/"
@@ -256,7 +304,9 @@ if [ "$SKIP_BSP" -eq 0 ]; then
         rm -rf "${AIE_DRIVER_PARENT_DIR}/lib"/
     fi
 
-    if [ ! -d "${AIEHLC_DIR}/thirdparty/arch/cortexa78_0/workspace" ] || \
+    if [ "${GEN_BSP}" -eq 0 ]; then
+        echo "Using the prebuilt BSPs in thirdparty/arch/*/bsp (--gen-bsp generates them with Vitis)."
+    elif [ ! -d "${AIEHLC_DIR}/thirdparty/arch/cortexa78_0/workspace" ] || \
         [ ! -d "${AIEHLC_DIR}/thirdparty/arch/psv_cortexa72_0/workspace" ] || \
         [ ! -d "${AIEHLC_DIR}/thirdparty/arch/psv_cortexr5_0/workspace" ]; then
         echo "Generating BSPs..."
@@ -285,12 +335,19 @@ if [ "$SKIP_BSP" -eq 0 ]; then
         fi
 
         popd
+        for _bsp in psv_cortexa72_0 ${VEK385_XSA:+cortexa78_0}; do
+            if [ ! -f "${AIEHLC_DIR}/thirdparty/arch/${_bsp}/workspace/platform_baremetal/${_bsp}/standalone_${_bsp}/bsp/lib/libxil.a" ]; then
+                echo "ERROR: BSP generation for ${_bsp} did not produce bsp/lib/libxil.a (see the Vitis output above)."
+                unset _bsp
+                return 1
+            fi
+        done
+        unset _bsp
     else
         echo "BSPs already exist. Skipping generation."
     fi
 
-    echo "Installing aie-rt headers from ${AIE_RT_DEFAULT_REPO}"
-    aierepo_download_check "${AIE_RT_DEFAULT_REPO}"
+    aierepo_clone_default
 else
     if [ "${PATH_SET_ONLY:-0}" -eq 0 ]; then
         echo "Skipping BSP generation due to --skip-bsp option."
