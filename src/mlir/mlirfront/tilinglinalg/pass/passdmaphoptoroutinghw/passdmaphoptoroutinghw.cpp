@@ -864,6 +864,13 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
 
     LogicalResult matchAndRewrite(dmaphop::create_path op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
+        // A flow the dataflow plan replaces (dmaphop.plan*, tagged by
+        // collectDataflowPlan) gets no generated stream route: its dmaphop.plan_route
+        // ops are lowered after the conversion (lowerDataflowPlanRoutes).
+        if (op->hasAttr("dmaphop.plan_replaced")) {
+            rewriter.eraseOp(op);
+            return success();
+        }
         auto loc = op.getLoc();
         auto output = rewriter.getI32Type();
         // Get producers attribute to determine which tiles should send to DMA (S2MM)
@@ -1087,6 +1094,14 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
         
         // Determine which tile to use for shim allocation
         Point firstTile = isShimToCore ? coreTileList[0] : coreTileList.back();
+        // dmaphop may have put a wide gather's shim in another of its cores' columns (dmaptodmaphop.cpp: one gather
+        // per shim column); allocate next to that column's core so the routes end where dmaphop said
+        if (!isShimToCore && hasShim && firstTile.c != shimPoint.c)
+            for (const Point &pt : coreTileList)
+                if (pt.c == shimPoint.c) {
+                    firstTile = pt;
+                    break;
+                }
         DMADIRECTION dmadir = isShimToCore ? DMADIRECTION::MM2S : DMADIRECTION::S2MM;
         StreamType streamtype = isShimToCore ? StreamType::BROADCAST : StreamType::FORWARDONLY;
         // A control-packet flow is a shim->core (MM2S) delivery of config/register
@@ -1258,6 +1273,14 @@ void DmaphopToRoutinghwPass::runOnOperation() {
     if (routingCtx.avoidPacketUTurn)
         module->setAttr(kPacketUTurnErrorAttr, UnitAttr::get(&ctx));
 
+    // Dataflow plan: its routes come from its paths (#dmaphop.stream), taken out before anything below walks
+    // the dmaphop tiles / ports, and lowered after the generated flows' connections exist.
+    FailureOr<PlanRouteSet> planRoutes = takeDataflowPlanRoutes(cast<ModuleOp>(module));
+    if (failed(planRoutes)) {
+        signalPassFailure();
+        return;
+    }
+
     // Pre-populate routingCtx by walking dmaphop.tile and dmaphop.port ops.
     // This must happen BEFORE applyPartialConversion because the conversion
     // framework may process ops in any order — port/tile erasure patterns
@@ -1349,8 +1372,11 @@ void DmaphopToRoutinghwPass::runOnOperation() {
     */
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
         signalPassFailure();
+        return;
     }
-    
+    // Dataflow plan routes: lowered here like every other flow, around the connections just created.
+    if (failed(lowerDataflowPlanRoutes(cast<ModuleOp>(module), rtopology_, *planRoutes)))
+        signalPassFailure();
 }
 
 DmaphopToRoutinghwPass::DmaphopToRoutinghwPass(RoutingTopology& rtopology):rtopology_(rtopology) {

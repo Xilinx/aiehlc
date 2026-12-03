@@ -28,7 +28,6 @@ thirdparty/llvm-project-24/
 
 # thirdparty dependencies
 thirdparty/alib/
-thirdparty/cardano/
 thirdparty/aiedbg/
 
 # debug UI bootstrap (ensure_aiedbg.py)

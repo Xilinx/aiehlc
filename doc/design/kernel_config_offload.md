@@ -48,8 +48,25 @@ There is exactly one `kernel.cc` / one ELF, broadcast to every core tile.
   out-of-order bd) — so it emits straight-line.
 - **MM2S** is *not*: `packet_id` is `basePacketId + tileIndex`, and `ooo_bd_id` comes
   from **shim-side** BD allocation. Both are distinct per tile. MM2S therefore emits
-  inside a `get_coreid()`-keyed dispatch (`col = id >> 16`, `row = id & 0x1F`), one arm
-  per tile.
+  inside a `get_coreid()`-keyed dispatch (`col = id >> 16`, `row = id & 0x1F`).
+
+> **One copy of the MM2S code and a per-tile table, not one arm per tile**
+> (`emitOutTileTable`, 2026-12-01). With two or more tiles the pass emits
+> `static const short _kco_tab[N][4|5]` = {col, row, packet id, ooo bd id[, BD bytes]}
+> (packet enable as a second table only if it varies), finds the core's row by its
+> (col,row), and runs the BD / lock / start code once with the row's values. The arm
+> per tile repeated ~280 B of code per tile: 32 tiles took 9,024 B of the core's 16 KB
+> program memory (Qwen GEMV + attention: 15,836 -> 7,404 B total, `_main` 9,024 ->
+> ~720 B). The register writes are the same, in the same order:
+> `script/test/kco_regwrites.py old/kernel.cc new/kernel.cc` compiles both blocks on the
+> host with the real encoders and compares every write of every (col,row) -- identical
+> for Qwen, conv2dstem, gemm_plan, the eltwise / conv plan examples and
+> simplematmul2_offload, whose host.cc / routing.cc / aiehlc_plan.h did not change. Falls back to the
+> arms when a value does not fit int16 or BD lengths mix `sizeof` with explicit
+> lengths; `AIEHLC_KCO_BRANCHES=1` forces the arms (A/B). Both forms are emitted with
+> comments that explain them in kernel.cc: the table's rows and lookup (or each arm's
+> core, packet id and ooo bd id) and what each BD, lock and start write does.
+> Skill **kcotiletable**.
 
 > **`get_coreid()` is the absolute hardware column; plan columns are partition-relative.**
 > The dispatch therefore emits `_col = (_cid >> 16) - <partition start col>`

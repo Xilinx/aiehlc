@@ -454,6 +454,21 @@ struct_kernel_group __Runtime_load_kernel_group_16t_ctrl(
     XAie_LocType t3, XAie_LocType t4, XAie_LocType t5, XAie_LocType t6, XAie_LocType t7, XAie_LocType t8,
     XAie_LocType t9, XAie_LocType t10, XAie_LocType t11, XAie_LocType t12, XAie_LocType t13, XAie_LocType t14,
     XAie_LocType t15, int n, int32_t bd_id, int32_t mm2s_ch);
+/* 17..32 cores (a 4 x 6 or 4 x 8 mesh): the positional variant the pipeline emits for them */
+struct_kernel_group __Runtime_load_kernel_group_32t(
+    XAie_DevInst *dev, XAie_LocType t0, XAie_LocType t1, XAie_LocType t2, XAie_LocType t3, XAie_LocType t4,
+    XAie_LocType t5, XAie_LocType t6, XAie_LocType t7, XAie_LocType t8, XAie_LocType t9, XAie_LocType t10,
+    XAie_LocType t11, XAie_LocType t12, XAie_LocType t13, XAie_LocType t14, XAie_LocType t15, XAie_LocType t16,
+    XAie_LocType t17, XAie_LocType t18, XAie_LocType t19, XAie_LocType t20, XAie_LocType t21, XAie_LocType t22,
+    XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27, XAie_LocType t28,
+    XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n);
+struct_kernel_group __Runtime_load_kernel_group_32t_ctrl(
+    XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab, XAie_LocType t0, XAie_LocType t1, XAie_LocType t2, XAie_LocType t3,
+    XAie_LocType t4, XAie_LocType t5, XAie_LocType t6, XAie_LocType t7, XAie_LocType t8, XAie_LocType t9,
+    XAie_LocType t10, XAie_LocType t11, XAie_LocType t12, XAie_LocType t13, XAie_LocType t14, XAie_LocType t15,
+    XAie_LocType t16, XAie_LocType t17, XAie_LocType t18, XAie_LocType t19, XAie_LocType t20, XAie_LocType t21,
+    XAie_LocType t22, XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27,
+    XAie_LocType t28, XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n, int32_t bd_id, int32_t mm2s_ch);
 
 struct_event __Runtime_launch_kernel_group(XAie_DevInst *dev, struct_kernel_group kg);
 struct_event __Runtime_launch_kernel_group_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab,
@@ -488,6 +503,29 @@ void __Runtime_core_run(XAie_DevInst *dev, XAie_LocType *tiles, uint32_t num_til
 
 // Synchronization
 void __Runtime_wait_event(XAie_DevInst *dev, struct_event ev);
+/* dataflow plan (dmaphop.plan): skip identical BD / ooo-channel rewrites; persistent kernel (go lock >= 0) */
+void __Runtime_plan_setup(int bd_once, int persistent_go_lock);
+/* launches a persistent plan prepares at once (go locks, tile channel starts); 1 = each launch on its own */
+void __Runtime_plan_ahead(int launches);
+/* an output buffer as a ring of n launches ([BD area][launch][block]): see aie_runtime.c */
+void __Runtime_plan_out_ring(void *base, size_t bytes, int n);
+/* the next launch runs n launches back to back on the grouped argument at `base` (aiehlc_plan_arrange_group
+ * layout; `image` bytes per launch, AIEHLC_PLAN_GROUP_REGION bytes per column region); n = 0: plain launches */
+void __Runtime_plan_group(int n, void *base, size_t image, size_t region);
+/* shims of the columns in `cols` (bit c = array column c) read [base, base + bytes) at + delta: a second copy of
+ * the range behind another memory-controller group; cols = 0 ends it */
+void __Runtime_plan_ddr_alt(void *base, size_t bytes, int64_t delta, uint64_t cols);
+int __Runtime_plan_first(void);
+void __Runtime_tile_bd_config(XAie_DevInst *dev, XAie_LocType t, int bd, int addr, int len, int nd, int s0, int w0,
+                              int s1, int w1, int s2, int w2, int iter_step, int iter_wrap, int acq, int acqv, int rel,
+                              int relv, int next);
+void __Runtime_tile_lock_set(XAie_DevInst *dev, XAie_LocType t, int id, int value, int later);
+/* a lock the dataflow hands back at its launch-start value: written only when that value changes */
+void __Runtime_tile_lock_set_restored(XAie_DevInst *dev, XAie_LocType t, int id, int value, int later);
+void __Runtime_dma_channel_enable(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s);
+void __Runtime_dma_channel_start(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, int bd, int repeat,
+                                 int first_only);
+struct_ioevent __Runtime_startio_first(XAie_DevInst *dev, struct_io io, int32_t bd_id, int32_t repeat);
 void __Runtime_wait_io(XAie_DevInst *dev, struct_ioevent io_ev);
 // Wait-idle hook (GHL): host work that is independent of the running launch (e.g. the
 // post-processing of a PREVIOUS launch's output) stepped from __Runtime_wait_io's
@@ -1142,6 +1180,10 @@ void __Runtime_buffer_forget(void *ptr);
 // simulator, above 4 GB). Free with __Runtime_free_uncached.
 void *__Runtime_alloc_uncached(size_t bytes);
 void __Runtime_free_uncached(void *ptr);
+// DMA buffer in a chosen DDR zone (one memory controller's address window from the board
+// profile, e.g. DDR_CH_1 0x500_0000_0000), mapped Normal Non-cacheable; the zone must hold
+// nothing else. NULL when full / not supported. Zone buffers live for the whole run.
+void *__Runtime_alloc_zone(uint64_t zone_base, uint64_t zone_size, size_t bytes);
 
 // Data movement wrappers (wraps XAie routing APIs)
 void __Runtime_move_data_to_tile(XAie_RoutingInstance *routing, XAie_LocType shim_tile, XAie_LocType dest_tile,

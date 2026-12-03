@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 #include "simpleops_load.h"
-// STATUS (2026-11-17): PASS on VEK280 (2.06 ms). On VEK385 the build stops with a
-// packet "same-side U-turn" error: no output route avoids it there (skill kernelblockgather).
+// STATUS (2026-11-25): builds on the generated path, but the board result is wrong (57 ms); the same
+// kernel through the dataflow plan, simpleeltwise_add_plan.cc, is GOLDEN PASS at 0.365 ms on VEK385.
 #define OPS_R 256  // rows
 #define OPS_C 1024 // columns (bytes)
 // Elementwise: z = saturate_int8(x + y), x / y / z int8[256, 1024], on the 4x4 mesh

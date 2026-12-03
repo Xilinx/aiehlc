@@ -37,10 +37,10 @@ SYSTEST = "/proj/systest/bin/systest"
 TARGETS_MIN = {"Cortex-A78AE": 1, "Cortex-R52": 1}
 # What healthy vek385-12 (crimini2, rev A1) listed in the s4 run 2026-11-10: Versal Gen 2
 # xc2ve3858, RPU 5 clusters x2 R52, APU 4 clusters x2 A78AE, PPU, ASU, PMC, PL, DPC.
-# Same silicon as palmyra; informational, the pass bar stays TARGETS_MIN.
+# Same silicon as VEK385_2; informational, the pass bar stays TARGETS_MIN.
 EXPECTED_SEEN = {"Cortex-A78AE": 8, "Cortex-R52": 10}
 
-PROMPT_RE = r"\[(vek385-\d+)\] Systest#"
+PROMPT_RE = r"\[((?:vek385|palmyra)-\d+)\] Systest#"  # also farm palmyras (same silicon, same flow)
 DEAD_RE = r"Systest server exiting|Script done|AUTOLOGOUT!"
 STARTED_RE = r"Starting Vivado hardware server|hardware server is running"
 SESSION_SECS = 900      # LSF dispatch + system controller boot
@@ -64,7 +64,7 @@ def parse_cluster_ping(text):
     """{farmhost: (vboard, holder, job)}; holder is 'ok' (free), 'closed' or a user."""
     out = {}
     for line in text.splitlines():
-        m = re.match(r"\s*(vek385-\d+)\s+(\S+)\s+\[[^\]]*\]\s+(\S+)(?:\s+(\d+))?", line)
+        m = re.match(r"\s*((?:vek385|palmyra)-\d+)\s+(\S+)\s+(?:\[[^\]]*\]\s+)?(\S+)(?:\s+(\d+))?", line)
         if m:
             out[m.group(2)] = (m.group(1), m.group(3), m.group(4))
     return out

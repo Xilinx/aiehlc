@@ -5,6 +5,8 @@
 
 #include "passdfscheduletokernelapi.h"
 #include "hw/ResourceManager.h"
+#include "dataflowplan/dataflowplan.h"
+#include "dataflowplan/plantarget.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -13,6 +15,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include <cstdlib>
 
 using namespace mlir;
 using namespace dfschedule;
@@ -143,8 +146,15 @@ static std::string bufferElemType(BufferDefOp bufferOp) {
 /// Always matches and does full conversion so we do not depend on nested patterns
 /// firing first (conversion may try the parent before descending into regions).
 struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
-    KernelModuleToEmitCPattern(const TypeConverter &tc, MLIRContext *ctx, int partStartCol)
-        : OpConversionPattern(tc, ctx), partStartCol(partStartCol) {}
+    KernelModuleToEmitCPattern(const TypeConverter &tc, MLIRContext *ctx, int partStartCol,
+                               std::string planKernelBlock = "", int planGoLock = -1, std::set<int> planS2mm = {})
+        : OpConversionPattern(tc, ctx), partStartCol(partStartCol), planKernelBlock(std::move(planKernelBlock)),
+          planGoLock(planGoLock), planS2mm(std::move(planS2mm)) {}
+    std::string planKernelBlock; // lowered dataflow-plan ops of the kernel module (dfplan::lowerKernelPlanOps)
+    int planGoLock;              // dfschedule.plan_go_lock: persistent kernel go lock, -1 = none
+    std::set<int> planS2mm;      // S2MM channels of the plan's core channel_start ops
+    // MemTile rows below the core rows (the plan's tile kinds); from the plan's own
+    // core tiles: the lowest core row - 1.
 
     int partStartCol;
 
@@ -313,7 +323,6 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 }");
                 */
                 // AIEML Gen-2 lock protocol (acquire_greater_equal / release with value).
-                // Reference: cardano/src/windowfunctions/window.h lines 1232-1286.
                 // Input window: DMA S2MM writes data then releases lockids[1].
                 //   Kernel acquire: acquire_greater_equal(lockids[1], 1)  -- wait for "data ready"
                 //   Kernel release: release(lockids[0], 1)               -- signal "buffer free"
@@ -475,7 +484,10 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         // trusting either side alone, and fail the build on disagreement.
         const bool isOut = (w.direction == "out");
         for (const auto &e : offloadPlan) {
-            if (e.isOutput != isOut)
+            // Same direction AND same core DMA channel: two inputs (a streamed A
+            // and a {.resident} B) sit on different S2MM channels with different
+            // depths, and must not be checked against each other.
+            if (e.isOutput != isOut || e.channel != w.channel)
                 continue;
             if (e.ppDepth == 1 && !w.singleBuffer) {
                 windowDefOp.emitError()
@@ -561,6 +573,22 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         // as unused in the normal (untraced) build.
         s += in + "  AieKcReg _kc[8];\n" + in + "  int _n;\n" + in + "#ifdef KERNELCONFIGOFFLOAD_TRACE\n" + in +
              "  int _k;\n" + in + "#endif\n";
+        // Generated comments say what the writes do, so kernel.cc reads without the encoder's header.
+        const std::string pingId = std::to_string(w.pingBdId), pongId = std::to_string(w.pongBdId);
+        const std::string bdLen = !lenExpr.empty() ? "the length in the table" : pingLen + " B";
+        if (w.singleBuffer)
+            s += in + "  // One BD (" + pingId + ", no chain), " + bdLen + " from " + ping + ".\n";
+        else
+            s += in + "  // Two BDs chained in a ring, " + pingId + " (ping) <-> " + pongId + " (pong), each " + bdLen +
+                 ".\n";
+        if (isOut)
+            s += in + "  // The DMA waits on lock " + bdAcq +
+                 " (the kernel filled a buffer), sends it, then frees it on lock " + bdRel + ".\n";
+        else
+            s += in + "  // The DMA waits on lock " + bdAcq +
+                 " (a buffer is free), fills it, then hands it to the kernel on lock " + bdRel + ".\n";
+        s += in + "  // aie_kc_encode_bd(regs, bd, buffer, bytes, next bd, wait lock, -1, release lock, +1,\n" + in +
+             "  //                  packet on, packet id, packet type, ooo bd id)\n";
         if (w.singleBuffer) {
             // Single buffer: one BD, no next chaining.
             s += in + "  _n = aie_kc_encode_bd(_kc, " + std::to_string(w.pingBdId) + ", (uintptr_t)" + ping + ", " +
@@ -584,6 +612,10 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         // This mirrors the host (passdfscheduletoapi.cpp: output inits
         // `kernelAcquireLock = releaseLockId` to ppdepth and leaves the DMA's
         // acquire at the hardware default 0). Swapping these deadlocks.
+        s += in + "  // Lock " + acq + " = " + ppInit + ": " +
+             (isOut ? "the buffers start free for the kernel to fill" : "the buffers start free for the DMA to fill") +
+             "; lock " + rel + " = 0: " + (isOut ? "nothing to send yet" : "nothing for the kernel to read yet") +
+             ".\n";
         s += in + "  aie_kc_encode_lock(_kc, " + acq + ", " + ppInit + ");\n" + one;
         s += in + "  aie_kc_encode_lock(_kc, " + rel + ", 0);\n" + one;
         // Channel start. Traced with its own tag AND the channel number, because
@@ -592,6 +624,8 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         // no-content write and the DMA raises no start event. "STCH"/"STOF"/"STVL"
         // give channel / offset / value so a zero value is visible as such rather
         // than looking like the block never executed.
+        s += in + "  // Start " + (isOut ? "MM2S" : "S2MM") + " channel " + std::to_string(w.channel) + " at BD " +
+             pingId + (w.singleBuffer ? "" : "; the BD ring then runs by itself") + ".\n";
         s += in + "  " + (isOut ? "aie_kc_encode_mm2s_start" : "aie_kc_encode_s2mm_start") + "(_kc, " +
              std::to_string(w.channel) + ", " + std::to_string(w.pingBdId) + ", 1, 0);\n";
         s += in + "#ifdef KERNELCONFIGOFFLOAD_TRACE\n" + in + "  klog(\"" + (isOut ? "STMM" : "STS2") + "\", " +
@@ -675,6 +709,7 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                                           KernelModuleOp kernelModuleOp,
                                           const llvm::StringMap<WindowInfo> &windowInfoMap,
                                           ArrayRef<CoreOffloadEntry> offloadPlan) const {
+        const std::set<int> &planCoreS2mm = planS2mm; // core S2MM channels the plan's channel_start ops own
         for (Operation &inner : kernelModuleOp.getBody().front()) {
             auto windowDefOp = dyn_cast<WindowDefOp>(&inner);
             if (!windowDefOp)
@@ -687,6 +722,16 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
             if (!isOut && w.direction != "in")
                 continue;
 
+            // Dataflow plan (dmaphop.plan*): an input window on a core S2MM channel the
+            // plan programs itself is NOT armed here -- the plan's block below owns that
+            // channel (its BDs, locks and start queue). The window's buffers and
+            // window_init stay, so the kernel signature is unchanged.
+            if (!isOut && planCoreS2mm.count(w.channel)) {
+                rewriter.create<emitc::VerbatimOp>(loc, "// " + windowDefOp.getSymName().str() + ": core S2MM ch " +
+                                                            std::to_string(w.channel) +
+                                                            " programmed by the dataflow plan");
+                continue;
+            }
             if (failed(checkWindowOffloadIds(windowDefOp, w, offloadPlan)))
                 return failure();
 
@@ -738,9 +783,11 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 }
 
                 block = "{ // KERNELCONFIGOFFLOAD MM2S " + windowDefOp.getSymName().str() + "\n";
-                block += "  // packet_id and ooo_bd_id differ per tile, but one ELF runs on all of\n";
-                block += "  // them, so dispatch on the core's own id.\n";
-                block += "  unsigned _cid = get_coreid();\n";
+                block += "  // The core arms its own output DMA (MM2S channel " + std::to_string(w.channel) +
+                         "). One ELF runs on every core, but two\n";
+                block += "  // values differ per core: the packet id (which output stream the shim sees) and the\n";
+                block += "  // out-of-order BD id (which shim BD takes it). So each core reads its own (col,row).\n";
+                block += "  unsigned _cid = get_coreid(); // column in bits 16 and up, row in bits 0..4\n";
                 // get_coreid() is the ABSOLUTE column; plan columns are partition-
                 // relative (host coordinates), so rebase or arms land on the wrong
                 // tiles -- and tiles past the partition origin offset arm nothing.
@@ -750,10 +797,16 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 block += emitOutTileDispatch(w, outTiles);
                 // No else: a core tile outside the plan has no host-programmed MM2S
                 // either, so arming nothing is the correct and safe outcome.
+                if (table.empty())
+                    block += "  // No else: a core not listed sends no output in the plan, so it arms nothing.\n";
                 block += "}";
             }
             rewriter.create<emitc::VerbatimOp>(loc, block);
         }
+        // The dataflow plan's core DMA program (dfschedule.config.tile_bd / lock_set / channel_start
+        // on declaretile.self, lowered before the conversion -- runOnOperation).
+        if (!planKernelBlock.empty())
+            rewriter.create<emitc::VerbatimOp>(loc, planKernelBlock);
         return success();
     }
 
@@ -860,6 +913,21 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                     }
                 }
                 rewriter.create<emitc::VerbatimOp>(loc, "// kernel_invoke " + callee);
+                const int goLock = planGoLock;
+                if (goLock >= 0) {
+                    // #pragma persistent_kernel (dataflow plan): the kernel stays loaded; every launch
+                    // is one call, released by the host through the go lock (initialised to 1 by the
+                    // plan block, so the first launch runs at once).
+                    rewriter.create<emitc::VerbatimOp>(
+                        loc, "for (;;) { // persistent kernel: one call per launch, released by go lock " +
+                                 std::to_string(goLock));
+                    rewriter.create<emitc::VerbatimOp>(
+                        loc, "  acquire_greater_equal(" +
+                                 std::to_string(dfplan::planTarget().coreOwnLockBias + goLock) + ", 1);");
+                    rewriter.create<emitc::VerbatimOp>(loc, "  " + callee + "(" + argList + ");");
+                    rewriter.create<emitc::VerbatimOp>(loc, "}");
+                    continue;
+                }
                 rewriter.create<emitc::VerbatimOp>(loc, callee + "(" + argList + ");");
                 continue;
             }
@@ -897,8 +965,21 @@ void DfscheduleToKernelApiPass::runOnOperation() {
     TypeConverter typeConverter;
     typeConverter.addConversion([](Type type) { return type; });
 
+    // Dataflow plan ops in a kernel module (DataflowPlanToDfschedule) -> the core's own DMA config text,
+    // emitted with the KERNELCONFIGOFFLOAD blocks; the ops are erased here.
+    std::string planBlock;
+    std::set<int> planS2mm;
+    moduleOp.walk([&](dfschedule::ConfigChannelStartOp c) {
+        if (c.getDirection() == "S2MM")
+            planS2mm.insert((int)c.getChannel());
+    });
+    moduleOp.walk([&](KernelModuleOp km) { planBlock += dfplan::lowerKernelPlanOps(km, partStartCol); });
+    int goLock = -1;
+    if (auto a = moduleOp->getAttrOfType<IntegerAttr>("dfschedule.plan_go_lock"))
+        goLock = (int)a.getInt();
+
     RewritePatternSet patterns(ctx);
-    patterns.add<KernelModuleToEmitCPattern>(typeConverter, ctx, partStartCol);
+    patterns.add<KernelModuleToEmitCPattern>(typeConverter, ctx, partStartCol, planBlock, goLock, planS2mm);
 
     if (failed(applyPartialConversion(moduleOp, target, std::move(patterns))))
         signalPassFailure();

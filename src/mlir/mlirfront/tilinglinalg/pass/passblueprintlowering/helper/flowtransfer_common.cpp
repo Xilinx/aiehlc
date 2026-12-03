@@ -13,6 +13,9 @@
 // Bodies are moved verbatim: only the `static` keyword is removed and the
 // namespace wrapper added. No behavioral change.
 
+#include "dataflowplan/dataflowplan.h"
+#include <cstdlib>
+#include "dataflowplan/plantarget.h"
 #include "flowtransfer_internal.h"
 #include "routingmanager.h"
 #include <cassert>
@@ -673,6 +676,35 @@ OutputTileDescriptor buildOutputTileDescriptor(const BlueprintPassState &passSta
     desc.bdDims.push_back({outW_w * wordBytes, tileM});  // D1: DDR row stride, tileM rows
     desc.roundDims.push_back({outerRounds, outerStrideBytes});
 
+    // #pragma output_tile_major on the GEMM path, as on the conv path above: each
+    // core's rounds land back to back ([mesh row][mesh col][round][block]), so ONE
+    // shim S2MM BD per core walks them with its iteration dimension and the host
+    // arms it once (totalRounds = 1) -- no per-round re-programming, which races a
+    // fast core. The iteration counter is 6 bits: at most kIterMax rounds.
+    const int64_t kIterMax = dfplan::planTarget().bdMaxIterWrap;
+    const int64_t outRounds = mRounds * nRounds;
+    if (passState.outputTileMajor && outRounds > 1 && outRounds <= kIterMax) {
+        const int64_t roundBytes = desc.bdLenBytes;
+        desc.bdDims.clear();
+        if (roundBytes % 64 == 0) {
+            desc.bdDims.push_back({wordBytes, 64 / wordBytes});
+            desc.bdDims.push_back({64, roundBytes / 64});
+        } else {
+            desc.bdDims.push_back({wordBytes, roundBytes / wordBytes});
+        }
+        desc.iterStep = static_cast<int32_t>(roundBytes);
+        desc.iterWrap = static_cast<int32_t>(outRounds);
+        desc.totalRounds = 1;
+        desc.roundDims.clear();
+        desc.roundDims.push_back({1, 0});
+        desc.perTileStrideBytes = outRounds * roundBytes;
+        llvm::errs() << "[OutputTileDescriptor] GEMM output_tile_major: roundBytes=" << roundBytes
+                     << " rounds/core=" << outRounds << " perTileStride=" << desc.perTileStrideBytes << "\n";
+    } else if (passState.outputTileMajor && outRounds > kIterMax) {
+        llvm::errs() << "[OutputTileDescriptor] GEMM output_tile_major: " << outRounds << " rounds/core > " << kIterMax
+                     << " (6-bit BD iteration): per-round host loop kept\n";
+    }
+
     return desc;
 }
 
@@ -686,6 +718,10 @@ KernelBlockUse resolveKernelBlock(const routing::TensorRoutingInfoMap &info, int
     // fullconnect_auto = 0 (spatial-halo conv): only a {.resident} input -- a
     // block taken once, e.g. the conv weights -- leaves its schedule to the kernel.
     if (!ti || !ti->kernelBlock || ti->halo || (!fullConnect && !ti->kernelBlock.getResident()))
+        return u;
+    // A port the dataflow plan (dmaphop.plan*) realizes has no generated core / shim
+    // DMA to check against its blocks: the plan programs that data movement itself.
+    if (dfplan::activePlan().present && dfplan::activePlan().replaces(funcArgIdx))
         return u;
     routing::KernelBlockAttr kb = ti->kernelBlock;
     ArrayRef<int64_t> shape = kb.getShape(), tensor = kb.getTensorShape();
@@ -754,6 +790,13 @@ LogicalResult checkKernelBlock(Operation *op, const KernelBlockUse &u, int64_t w
                                StringRef who) {
     if (!u.check || (windowElems == u.blockElems && rounds == u.rounds))
         return success();
+    // Hand experiments that re-route a port's DMA afterwards (e.g. a MemTile replay) build
+    // with AIEHLC_KB_CHECK_WARN=1: the mismatch is reported, not fatal.
+    if (const char *w = std::getenv("AIEHLC_KB_CHECK_WARN"); w && *w && *w != '0') {
+        op->emitWarning() << who << ": core window " << windowElems << " x " << rounds << " vs kernel blocks "
+                          << u.blockElems << " x " << u.rounds << " (AIEHLC_KB_CHECK_WARN: not fatal)";
+        return success();
+    }
     op->emitError() << who << ": the core window is " << windowElems << " elements x " << rounds
                     << " round(s) per launch, but the kernel's blocks (#routing.kernel_block) are " << u.blockElems
                     << " elements x " << u.rounds

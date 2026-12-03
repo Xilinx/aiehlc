@@ -2,13 +2,13 @@
 
 Date: 2026-11-16
 Status: draft, pending review
-Related: `tutorial/model/tiny-sdm-unet.md` (the current approach, which produces the orange), `docs/plans/2026-09-09-aiegraph-primitive-fusion-offload-design.md` (fused offload on ResNet, a different problem)
+Related: `tutorial/model/03_tiny-sdm-unet.md` (the current approach, which produces the orange), `docs/plans/2026-09-09-aiegraph-primitive-fusion-offload-design.md` (fused offload on ResNet, a different problem)
 
 ---
 
 ## 1. Goal
 
-Given a network, a user calls only aiegraph functions and gets an ELF that generates the orange on VEK385 (palmyra):
+Given a network, a user calls only aiegraph functions and gets an ELF that generates the orange on VEK385 (VEK385_2):
 
 ```
 ONNX → ag.load → convert("a78") → [kernels generated from Python templates] → emod.offload_group(...) → emod.build → main.elf

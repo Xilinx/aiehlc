@@ -439,7 +439,7 @@ ModuleOp routingmanager::ops_testNew(MLIRContext *ctx, int totalN, std::string r
         auto initConstant = builder.create<arith::ConstantOp>(builder.getUnknownLoc(), tensorType, denseAttr);
         auto tensor =
             builder.create<createscheduletensor>(builder.getUnknownLoc(), tensorType, initConstant.getResult(), vals,
-                                                 dimnum, nullptr, nullptr, nullptr, nullptr, nullptr);
+                                                 dimnum, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         return tensor;
     };
 
@@ -665,6 +665,8 @@ routing::TensorRoutingInfoMap routing::collectTensorRoutingInfo(mlir::ModuleOp m
             info.kernelBlock = decl.getKernelBlockAttr();
             if (auto wb = op->getAttrOfType<IntegerAttr>(kScheduleWindowBytesAttr))
                 info.windowBytes = wb.getInt();
+            if (auto ba = op->getAttrOfType<IntegerAttr>(kScheduleBlockAlignAttr))
+                info.blockAlign = ba.getInt();
         } else if (op->getName().getStringRef() == "dfscheblueprint.declare_data" && op->getNumOperands() == 1) {
             // Matched by name: the routing library does not link the
             // dfscheblueprint dialect.
@@ -678,6 +680,8 @@ routing::TensorRoutingInfoMap routing::collectTensorRoutingInfo(mlir::ModuleOp m
             info.kernelBlock = op->getAttrOfType<KernelBlockAttr>(kDeclKernelBlockAttr);
             if (auto wb = op->getAttrOfType<IntegerAttr>(kDeclWindowBytesAttr))
                 info.windowBytes = wb.getInt();
+            if (auto ba = op->getAttrOfType<IntegerAttr>(kDeclBlockAlignAttr))
+                info.blockAlign = ba.getInt();
         } else {
             return;
         }
@@ -691,6 +695,11 @@ routing::TensorRoutingInfoMap routing::collectTensorRoutingInfo(mlir::ModuleOp m
 const routing::TensorRoutingInfo *routing::lookupTensorRoutingInfo(const TensorRoutingInfoMap &map, int argIdx) {
     auto it = map.find(argIdx);
     return it == map.end() ? nullptr : &it->second;
+}
+
+int64_t routing::lookupBlockAlign(const TensorRoutingInfoMap &map, int argIdx) {
+    const TensorRoutingInfo *ti = lookupTensorRoutingInfo(map, argIdx);
+    return ti ? ti->blockAlign : 0;
 }
 
 int64_t routing::lookupWindowBytes(const TensorRoutingInfoMap &map, int argIdx) {
@@ -748,6 +757,8 @@ void routing::copyTensorRoutingInfo(routing::createscheduletensor from, mlir::Op
         to->setAttr(kDeclKernelBlockAttr, a);
     if (auto a = from->getAttrOfType<IntegerAttr>(kScheduleWindowBytesAttr))
         to->setAttr(kDeclWindowBytesAttr, a);
+    if (auto a = from->getAttrOfType<IntegerAttr>(kScheduleBlockAlignAttr))
+        to->setAttr(kDeclBlockAlignAttr, a);
 }
 
 // The routing func is the module's func.func (@main, or @routing on the
@@ -845,7 +856,7 @@ mlir::func::FuncOp routingmanager::createroutingfunc(MLIRContext* ctx, int total
             // 3) I64Attr ($dim).
             IntegerAttr dimnum = builder.getI64IntegerAttr(2);
             auto tensor = builder.create<createscheduletensor>(builder.getUnknownLoc(),  subview, vals, dimnum, nullptr,
-                                                               nullptr, nullptr, nullptr, nullptr);
+                                                               nullptr, nullptr, nullptr, nullptr, nullptr);
             //
             auto hw_row_number = rnum_i32;
             IntegerAttr splitdim = builder.getI64IntegerAttr(0);//dim 0 is
