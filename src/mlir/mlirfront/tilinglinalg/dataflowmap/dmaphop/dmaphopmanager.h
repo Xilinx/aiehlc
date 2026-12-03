@@ -61,7 +61,12 @@ using namespace dmaphop;
 
 #define GET_OP_CLASSES
 #define GET_OP_DECLS
+#include "aiehlcsymbol.h"
 #include "dmaphopop.h.inc"
+namespace dmaphop {
+using port = PortOp;
+using tile = TileOp;
+} // namespace dmaphop
 #undef GET_OP_DECLS
 #undef GET_OP_CLASSEST
 

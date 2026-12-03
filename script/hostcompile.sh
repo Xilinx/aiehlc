@@ -291,7 +291,7 @@ compile_one_kernel() {
         source "${AIEHLC_ROOT}/script/setup.sh" --path-set-only
         cd "${saved_pwd}"
     fi
-    if [ -z "$XILINX_VITIS" ]; then
+    if [ -z "$XILINX_VITIS" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
         echo "Error: XILINX_VITIS environment variable not set"
         exit 1
     fi
@@ -545,7 +545,7 @@ fi
 # Restore AIEHLC_DIR after setup.sh (setup.sh overwrites it relative to script/)
 AIEHLC_DIR="${AIEHLC_ROOT}"
 
-if [ -z "${XILINX_VITIS}" ]; then
+if [ -z "${XILINX_VITIS}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
     echo "Warning: XILINX_VITIS not set. Link may fail (undefined XAie_*)."
     echo "Source script/setup.sh from repo root or set XILINX_VITIS."
 fi
@@ -599,7 +599,7 @@ if [[ "$platform" == "sim" ]]; then
     exit $?
 fi
 
-XILINX_VITIS_AIETOOLS="${XILINX_VITIS}/aietools"
+XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-${XILINX_VITIS}/aietools}"
 LOCAL_ALIB_INCLUDE="${AIEHLC_ROOT}/thirdparty/alib/include"
 if [ -d "${LOCAL_ALIB_INCLUDE}/xaiengine" ] && [ "$(ls -A ${LOCAL_ALIB_INCLUDE}/xaiengine 2>/dev/null)" ]; then
     AIETOOLS_INCLUDE_BASE="${LOCAL_ALIB_INCLUDE}"
@@ -609,12 +609,12 @@ fi
 
 ARCH_DIR="${AIEHLC_ROOT}/thirdparty/arch"
 # Support both nested workspace layout and flat bsp layout
-if [ -d "${ARCH_DIR}/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp" ]; then
+if [ -f "${ARCH_DIR}/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp/lib/libxil.a" ]; then
     ARCH_72_DIR="${ARCH_DIR}/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp"
 else
     ARCH_72_DIR="${ARCH_DIR}/psv_cortexa72_0/bsp"
 fi
-if [ -d "${ARCH_DIR}/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp" ]; then
+if [ -f "${ARCH_DIR}/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp/lib/libxil.a" ]; then
     ARCH_78_DIR="${ARCH_DIR}/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp"
 else
     ARCH_78_DIR="${ARCH_DIR}/cortexa78_0/bsp"

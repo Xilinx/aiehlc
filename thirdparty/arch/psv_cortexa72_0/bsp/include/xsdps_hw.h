@@ -1,19 +1,21 @@
 /******************************************************************************
 * Copyright (C) 2013 - 2022 Xilinx, Inc.  All rights reserved.
-* Copyright (c) 2022 - 2023 Advanced Micro Devices, Inc. All Rights Reserved.
+* Copyright (c) 2022 - 2026 Advanced Micro Devices, Inc. All Rights Reserved.
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
+
+#ifndef SD_HW_H_
+#define SD_HW_H_
 
 /*****************************************************************************/
 /**
 *
 * @file xsdps_hw.h
-* @addtogroup sdps Overview
-* @{{
+* @brief Provides the identifiers and basic hardware access macros of the
+* SDPS driver.
 *
-* The xsdps_hw.h header file contains the identifiers and basic HW access driver
-* functions (or  macros) that can be used to access the device. Other driver
-* functions are defined in xsdps.h.
+* The identifiers and basic HW access driver functions (or macros) can be used
+* to access the device. Other driver functions are defined in xsdps.h.
 *
 * <pre>
 * MODIFICATION HISTORY:
@@ -46,14 +48,20 @@
 *       sk     04/07/22 Fix typo in 'XSDPS_MMC_1_BIT_BUS_ARG' macro definition.
 * 4.1   sk     11/10/22 Add SD/eMMC Tap delay support for Versal Net.
 * 4.2   ro     06/12/23 Added support for system device-tree flow.
+* 4.3   ap     11/29/23 Add support for Sanitize feature.
+* 4.3   ap     12/22/23 Add support to read custom HS400 tap delay value from design for eMMC.
+* 4.7   tb     10/01/26 Align Doxygen comments with AMD documentation standards
 *
 * </pre>
 *
 ******************************************************************************/
 
+/**
+* @addtogroup sdps_api SDPS APIs
+* @{
+*/
+
 /** @cond INTERNAL */
-#ifndef SD_HW_H_
-#define SD_HW_H_
 
 #ifdef __cplusplus
 extern "C" {
@@ -254,7 +262,7 @@ extern "C" {
  * Read/Write except Fixed_to_0 bit (Read only)
  *
  * <b> Normal and Error Interrupt Signal Enable Register </b>
- * This register is used to select which interrupt status is
+ * This register selects which interrupt status is
  * indicated to the Host System as the interrupt.
  * Read/Write except Fixed_to_0 bit (Read only)
  *
@@ -319,8 +327,8 @@ extern "C" {
 
 /** @name Transfer Mode and Command Register
  *
- * The Transfer Mode register is used to control the data transfers and
- * Command register is used for command generation
+ * The Transfer Mode register controls the data transfers and
+ * Command register generates commands.
  * Read/Write except for reserved bits.
  * @{
  */
@@ -441,7 +449,6 @@ extern "C" {
 #define XSDPS_CAP_SPI_MODE_MASK		0x20000000U /**< SPI mode */
 #define XSDPS_CAP_SPI_BLOCK_MODE_MASK	0x40000000U /**< SPI block mode */
 
-
 /* Spec 3.0 */
 #define XSDPS_CAPS_ASYNC_INTR_MASK	0x20000000U /**< Async Interrupt
 							support */
@@ -514,7 +521,6 @@ extern "C" {
 							Capability at 3.3V */
 /** @} */
 
-
 /** @name Force Event for Auto CMD Error Status Register
  *
  * This register is write only register which contains
@@ -533,8 +539,6 @@ extern "C" {
 #define XSDPS_FE_AUTO_CMD_CNI_ERR_MASK	0x0080U /**< Command not issued by
 							Auto CMD12 Error */
 /** @} */
-
-
 
 /** @name Force Event for Error Interrupt Status Register
  *
@@ -930,18 +934,24 @@ extern "C" {
 #define EXT_CSD_PART_CONFIG_ACC_BOOT1   (0x2U)
 #define EXT_CSD_PART_CONFIG_ACC_RPMB    (0x3U)
 #define EXT_CSD_PART_CONFIG_ACC_GP0     (0x4U)
+#define EXT_CSD_SANITIZE_START		(0x1U)
 #define EXT_CSD_PART_CONFIG_BYTE	(179U)
+#define EXT_CSD_SANIT_CONFIG_BYTE	(165U)
 #define XSDPS_MMC_PART_CFG_0_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24U) \
-		| ((u32)EXT_CSD_PART_CONFIG_BYTE << 16U) \
-		| ((u32)(0U) << 8U))
+	| ((u32)EXT_CSD_PART_CONFIG_BYTE << 16U) \
+	| ((u32)(0U) << 8U))
 
 #define XSDPS_MMC_PART_CFG_1_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24U) \
-		| ((u32)EXT_CSD_PART_CONFIG_BYTE << 16U) \
-		| ((u32)EXT_CSD_PART_CONFIG_ACC_BOOT0 << 8U))
+	| ((u32)EXT_CSD_PART_CONFIG_BYTE << 16U) \
+	| ((u32)EXT_CSD_PART_CONFIG_ACC_BOOT0 << 8U))
 
 #define XSDPS_MMC_PART_CFG_2_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24U) \
-		| ((u32)EXT_CSD_PART_CONFIG_BYTE << 16U) \
-		| ((u32)EXT_CSD_PART_CONFIG_ACC_BOOT1 << 8U))
+	| ((u32)EXT_CSD_PART_CONFIG_BYTE << 16U) \
+	| ((u32)EXT_CSD_PART_CONFIG_ACC_BOOT1 << 8U))
+
+#define XSDPS_MMC_START_SANITIZE_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24U) \
+	| ((u32)EXT_CSD_SANIT_CONFIG_BYTE << 16U) \
+	| ((u32)EXT_CSD_SANITIZE_START << 8U))
 
 #define EXT_CSD_PART_SUPPORT_PART_EN    (0x1U)
 
@@ -949,35 +959,44 @@ extern "C" {
 #define EXT_CSD_CMD_SET_SECURE          (1U<<1)
 #define EXT_CSD_CMD_SET_CPSECURE        (1U<<2)
 
-#define EXT_CSD_CARD_TYPE_26    	(1U<<0)  /* Card can run at 26MHz */
-#define EXT_CSD_CARD_TYPE_52    	(1U<<1)  /* Card can run at 52MHz */
-#define EXT_CSD_CARD_TYPE_MASK  	0x3FU    /* Mask out reserved bits */
-#define EXT_CSD_CARD_TYPE_DDR_1_8V	(1U<<2)   /* Card can run at 52MHz */
+#define EXT_CSD_CARD_TYPE_26    	(1U<<0)  /**< Card can run at 26MHz. */
+#define EXT_CSD_CARD_TYPE_52    	(1U<<1)  /**< Card can run at 52MHz. */
+#define EXT_CSD_CARD_TYPE_MASK  	0x3FU    /**< Mask out reserved bits. */
+#define EXT_CSD_CARD_TYPE_DDR_1_8V	(1U<<2)   /**< Card can run at 52MHz. */
 /* DDR mode @1.8V or 3V I/O */
-#define EXT_CSD_CARD_TYPE_DDR_1_2V	(1U<<3)   /* Card can run at 52MHz */
+#define EXT_CSD_CARD_TYPE_DDR_1_2V	(1U<<3)   /**< Card can run at 52MHz. */
 /* DDR mode @1.2V I/O */
 #define EXT_CSD_CARD_TYPE_DDR_52	(EXT_CSD_CARD_TYPE_DDR_1_8V  \
-		| EXT_CSD_CARD_TYPE_DDR_1_2V)
-#define EXT_CSD_CARD_TYPE_SDR_1_8V      (1U<<4)  /* Card can run at 200MHz */
-#define EXT_CSD_CARD_TYPE_SDR_1_2V      (1U<<5)  /* Card can run at 200MHz */
+	| EXT_CSD_CARD_TYPE_DDR_1_2V)
+#define EXT_CSD_CARD_TYPE_SDR_1_8V      (1U<<4)  /**< Card can run at 200MHz. */
+#define EXT_CSD_CARD_TYPE_SDR_1_2V      (1U<<5)  /**< Card can run at 200MHz. */
 /* SDR mode @1.2V I/O */
 #define EXT_CSD_BUS_WIDTH_BYTE			183U
-#define EXT_CSD_BUS_WIDTH_1_BIT			0U	/* Card is in 1 bit mode */
-#define EXT_CSD_BUS_WIDTH_4_BIT			1U	/* Card is in 4 bit mode */
-#define EXT_CSD_BUS_WIDTH_8_BIT			2U	/* Card is in 8 bit mode */
-#define EXT_CSD_BUS_WIDTH_DDR_4_BIT		5U	/* Card is in 4 bit DDR mode */
-#define EXT_CSD_BUS_WIDTH_DDR_8_BIT		6U	/* Card is in 8 bit DDR mode */
+/** Card is in 1 bit mode. */
+#define EXT_CSD_BUS_WIDTH_1_BIT			0U
+/** Card is in 4 bit mode. */
+#define EXT_CSD_BUS_WIDTH_4_BIT			1U
+/** Card is in 8 bit mode. */
+#define EXT_CSD_BUS_WIDTH_8_BIT			2U
+/** Card is in 4 bit DDR mode. */
+#define EXT_CSD_BUS_WIDTH_DDR_4_BIT		5U
+/** Card is in 8 bit DDR mode. */
+#define EXT_CSD_BUS_WIDTH_DDR_8_BIT		6U
 
 #define EXT_CSD_HS_TIMING_BYTE		185U
 #define EXT_CSD_HS_TIMING_DEF		0U
-#define EXT_CSD_HS_TIMING_HIGH		1U	/* Card is in high speed mode */
-#define EXT_CSD_HS_TIMING_HS200		2U	/* Card is in HS200 mode */
-#define EXT_CSD_HS_TIMING_HS400		3U	/* Card is in HS200 mode */
+/** Card is in high speed mode. */
+#define EXT_CSD_HS_TIMING_HIGH		1U
+#define EXT_CSD_HS_TIMING_HS200		2U	/**< Card is in HS200 mode. */
+#define EXT_CSD_HS_TIMING_HS400		3U	/**< Card is in HS400 mode. */
 
 #define EXT_CSD_RST_N_FUN_BYTE		162U
-#define EXT_CSD_RST_N_FUN_TEMP_DIS	0U	/* RST_n signal is temporarily disabled */
-#define EXT_CSD_RST_N_FUN_PERM_EN	1U	/* RST_n signal is permanently enabled */
-#define EXT_CSD_RST_N_FUN_PERM_DIS	2U	/* RST_n signal is permanently disabled */
+/** RST_n signal is temporarily disabled. */
+#define EXT_CSD_RST_N_FUN_TEMP_DIS	0U
+/** RST_n signal is permanently enabled. */
+#define EXT_CSD_RST_N_FUN_PERM_EN	1U
+/** RST_n signal is permanently disabled. */
+#define EXT_CSD_RST_N_FUN_PERM_DIS	2U
 
 #define XSDPS_EXT_CSD_CMD_SET		0U
 #define XSDPS_EXT_CSD_SET_BITS		1U
@@ -993,44 +1012,44 @@ extern "C" {
  * SD/MMC Arguments for Bus Speed and Bus Width.
  */
 #define XSDPS_MMC_DEF_SPEED_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
-		| ((u32)EXT_CSD_HS_TIMING_DEF << 8))
+	| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
+	| ((u32)EXT_CSD_HS_TIMING_DEF << 8))
 
 #define XSDPS_MMC_HIGH_SPEED_ARG	(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
-		| ((u32)EXT_CSD_HS_TIMING_HIGH << 8))
+	| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
+	| ((u32)EXT_CSD_HS_TIMING_HIGH << 8))
 
 #define XSDPS_MMC_HS200_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
-		| ((u32)EXT_CSD_HS_TIMING_HS200 << 8))
+	| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
+	| ((u32)EXT_CSD_HS_TIMING_HS200 << 8))
 
 #define XSDPS_MMC_HS400_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
-		| ((u32)EXT_CSD_HS_TIMING_HS400 << 8))
+	| ((u32)EXT_CSD_HS_TIMING_BYTE << 16) \
+	| ((u32)EXT_CSD_HS_TIMING_HS400 << 8))
 
 #define XSDPS_MMC_1_BIT_BUS_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
-		| ((u32)EXT_CSD_BUS_WIDTH_1_BIT << 8))
+	| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
+	| ((u32)EXT_CSD_BUS_WIDTH_1_BIT << 8))
 
 #define XSDPS_MMC_4_BIT_BUS_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
-		| ((u32)EXT_CSD_BUS_WIDTH_4_BIT << 8))
+	| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
+	| ((u32)EXT_CSD_BUS_WIDTH_4_BIT << 8))
 
 #define XSDPS_MMC_8_BIT_BUS_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
-		| ((u32)EXT_CSD_BUS_WIDTH_8_BIT << 8))
+	| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
+	| ((u32)EXT_CSD_BUS_WIDTH_8_BIT << 8))
 
 #define XSDPS_MMC_DDR_4_BIT_BUS_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
-		| ((u32)EXT_CSD_BUS_WIDTH_DDR_4_BIT << 8))
+	| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
+	| ((u32)EXT_CSD_BUS_WIDTH_DDR_4_BIT << 8))
 
 #define XSDPS_MMC_DDR_8_BIT_BUS_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
-		| ((u32)EXT_CSD_BUS_WIDTH_DDR_8_BIT << 8))
+	| ((u32)EXT_CSD_BUS_WIDTH_BYTE << 16) \
+	| ((u32)EXT_CSD_BUS_WIDTH_DDR_8_BIT << 8))
 
 #define XSDPS_MMC_RST_FUN_EN_ARG		(((u32)XSDPS_EXT_CSD_WRITE_BYTE << 24) \
-		| ((u32)EXT_CSD_RST_N_FUN_BYTE << 16) \
-		| ((u32)EXT_CSD_RST_N_FUN_PERM_EN << 8))
+	| ((u32)EXT_CSD_RST_N_FUN_BYTE << 16) \
+	| ((u32)EXT_CSD_RST_N_FUN_PERM_EN << 8))
 
 #define XSDPS_MMC_DELAY_FOR_SWITCH	1000U
 
@@ -1056,7 +1075,6 @@ extern "C" {
 #define XSDPS_CARD_SDIO		3U	/**< SDIO card */
 #define XSDPS_CARD_SDCOMBO	4U	/**< SDCOMBO card */
 #define XSDPS_CHIP_EMMC		5U	/**< EMMC chip */
-
 
 /**
  *@name ADMA2 Descriptor related definitions
@@ -1197,6 +1215,8 @@ extern "C" {
 #define SD_ITAPCHGWIN			0x00000200U
 #define SD_ITAPDLYENA			0x00000100U
 #define SD_OTAPDLYENA			0x00000040U
+#define SD_OTAPDLYSEL_SD104_B0		0x00000002U
+#define SD_OTAPDLYSEL_SD104_B2		0x00000002U
 #define SD_OTAPDLYSEL_HS200_B0		0x00000007U
 #define SD_OTAPDLYSEL_HS200_B2		0x00000007U
 #define SD_OTAPDLYSEL_HS400		0x00000004U
@@ -1225,6 +1245,8 @@ extern "C" {
 #define SD_ITAPCHGWIN				0x00000200U
 #define SD_ITAPDLYENA				0x00000100U
 #define SD_OTAPDLYENA				0x00000040U
+#define SD_OTAPDLYSEL_SD104_B0		0x00000002U
+#define SD_OTAPDLYSEL_SD104_B2		0x00000002U
 #define SD_OTAPDLYSEL_HS200_B0		0x00000002U
 #define SD_OTAPDLYSEL_HS200_B2		0x00000002U
 #define SD_ITAPDLYSEL_SD50			0x0000000EU
@@ -1256,6 +1278,8 @@ extern "C" {
 #define SD1_ITAPCHGWIN				0x02000000U
 #define SD1_ITAPDLYENA				0x01000000U
 #define SD1_OTAPDLYENA				0x00400000U
+#define SD_OTAPDLYSEL_SD104_B0		0x00000003U
+#define SD_OTAPDLYSEL_SD104_B2		0x00000002U
 #define SD_OTAPDLYSEL_HS200_B0		0x00000003U
 #define SD_OTAPDLYSEL_HS200_B2		0x00000002U
 #define SD_ITAPDLYSEL_SD50			0x00000014U
@@ -1274,7 +1298,7 @@ extern "C" {
 #endif
 /** @} */
 
-#ifdef __MICROBLAZE__
+#if defined (__MICROBLAZE__) || defined (__riscv)
 #define XPS_SYS_CTRL_BASEADDR	0xFF180000U	/**< System controller Baseaddress */
 #endif
 
@@ -1295,16 +1319,17 @@ extern "C" {
 
 /****************************************************************************/
 /**
-* Read a register.
+* @brief Reads a 64-bit register.
 *
-* @param	InstancePtr is the pointer to the sdps instance.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to the target register.
+* @param[in]	InstancePtr Pointer to the XSdPs instance.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
 *
-* @return	The value read from the register.
+* @return	The 64-bit value read from the register.
 *
-* @note		C-Style signature:
-*		u32 XSdPs_ReadReg(XSdPs *InstancePtr. s32 RegOffset)
+* @note
+* C-style signature
+*	u64 XSdPs_ReadReg64(XSdPs *InstancePtr, s32 RegOffset)
 *
 ******************************************************************************/
 #define XSdPs_ReadReg64(InstancePtr, RegOffset) \
@@ -1312,17 +1337,16 @@ extern "C" {
 
 /***************************************************************************/
 /**
-* Write to a register.
+* @brief Writes to a 64-bit register.
 *
-* @param	InstancePtr is the pointer to the sdps instance.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to target register.
-* @param	RegisterValue is the value to be written to the register.
+* @param[in]	InstancePtr Pointer to the XSdPs instance.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
+* @param[in]	RegisterValue Value to be written to the register.
 *
-* @return	None.
-*
-* @note		C-Style signature:
-*		void XSdPs_WriteReg(XSdPs *InstancePtr, s32 RegOffset,
+* @note
+* C-style signature
+*	void XSdPs_WriteReg64(XSdPs *InstancePtr, s32 RegOffset,
 *		u64 RegisterValue)
 *
 ******************************************************************************/
@@ -1332,16 +1356,17 @@ extern "C" {
 
 /****************************************************************************/
 /**
-* Read a register.
+* @brief Reads a 32-bit register.
 *
-* @param	BaseAddress contains the base address of the device.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to the target register.
+* @param[in]	BaseAddress Base address of the device.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
 *
 * @return	The value read from the register.
 *
-* @note		C-Style signature:
-*		u32 XSdPs_ReadReg(UINTPTR BaseAddress. int RegOffset)
+* @note
+* C-style signature
+*	u32 XSdPs_ReadReg(UINTPTR BaseAddress, int RegOffset)
 *
 ******************************************************************************/
 #define XSdPs_ReadReg(BaseAddress, RegOffset) \
@@ -1349,17 +1374,16 @@ extern "C" {
 
 /***************************************************************************/
 /**
-* Write to a register.
+* @brief Writes to a 32-bit register.
 *
-* @param	BaseAddress contains the base address of the device.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to target register.
-* @param	RegisterValue is the value to be written to the register.
+* @param[in]	BaseAddress Base address of the device.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
+* @param[in]	RegisterValue Value to be written to the register.
 *
-* @return	None.
-*
-* @note		C-Style signature:
-*		void XSdPs_WriteReg(UINTPTR BaseAddress, int RegOffset,
+* @note
+* C-style signature
+*	void XSdPs_WriteReg(UINTPTR BaseAddress, int RegOffset,
 *		u32 RegisterValue)
 *
 ******************************************************************************/
@@ -1368,21 +1392,18 @@ extern "C" {
 
 /****************************************************************************/
 /**
-* Read a register.
+* @brief Reads a 16-bit register.
 *
-* @param	BaseAddress contains the base address of the device.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to the target register.
+* @param[in]	BaseAddress Base address of the device.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
 *
-* @return	The value read from the register.
-*
-* @note		C-Style signature:
-*		u16 XSdPs_ReadReg(UINTPTR BaseAddress. int RegOffset)
+* @return	The 16-bit value read from the register.
 *
 ******************************************************************************/
 static INLINE u16 XSdPs_ReadReg16(UINTPTR BaseAddress, u8 RegOffset)
 {
-#if defined (__MICROBLAZE__)
+#if defined (__MICROBLAZE__) || defined (__riscv)
 	u32 Reg;
 	BaseAddress += RegOffset & 0xFC;
 	Reg = XSdPs_In32(BaseAddress);
@@ -1395,24 +1416,18 @@ static INLINE u16 XSdPs_ReadReg16(UINTPTR BaseAddress, u8 RegOffset)
 
 /***************************************************************************/
 /**
-* Write to a register.
+* @brief Writes to a 16-bit register.
 *
-* @param	BaseAddress contains the base address of the device.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to target register.
-* @param	RegisterValue is the value to be written to the register.
-*
-* @return	None.
-*
-* @note		C-Style signature:
-*		void XSdPs_WriteReg(UINTPTR BaseAddress, int RegOffset,
-*		u16 RegisterValue)
+* @param[in]	BaseAddress Base address of the device.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
+* @param[in]	RegisterValue Value to be written to the register.
 *
 ******************************************************************************/
 
 static INLINE void XSdPs_WriteReg16(UINTPTR BaseAddress, u8 RegOffset, u16 RegisterValue)
 {
-#if defined (__MICROBLAZE__)
+#if defined (__MICROBLAZE__) || defined (__riscv)
 	u32 Reg;
 	BaseAddress += RegOffset & 0xFC;
 	Reg = XSdPs_In32(BaseAddress);
@@ -1426,21 +1441,18 @@ static INLINE void XSdPs_WriteReg16(UINTPTR BaseAddress, u8 RegOffset, u16 Regis
 
 /****************************************************************************/
 /**
-* Read a register.
+* @brief Reads an 8-bit register.
 *
-* @param	BaseAddress contains the base address of the device.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to the target register.
+* @param[in]	BaseAddress Base address of the device.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
 *
-* @return	The value read from the register.
-*
-* @note		C-Style signature:
-*		u8 XSdPs_ReadReg(UINTPTR BaseAddress. int RegOffset)
+* @return	The 8-bit value read from the register.
 *
 ******************************************************************************/
 static INLINE u8 XSdPs_ReadReg8(UINTPTR BaseAddress, u8 RegOffset)
 {
-#if defined (__MICROBLAZE__)
+#if defined (__MICROBLAZE__) || defined (__riscv)
 	u32 Reg;
 	BaseAddress += RegOffset & 0xFC;
 	Reg = XSdPs_In32(BaseAddress);
@@ -1452,23 +1464,17 @@ static INLINE u8 XSdPs_ReadReg8(UINTPTR BaseAddress, u8 RegOffset)
 }
 /***************************************************************************/
 /**
-* Write to a register.
+* @brief Writes to an 8-bit register.
 *
-* @param	BaseAddress contains the base address of the device.
-* @param	RegOffset contains the offset from the 1st register of the
-*		device to target register.
-* @param	RegisterValue is the value to be written to the register.
-*
-* @return	None.
-*
-* @note		C-Style signature:
-*		void XSdPs_WriteReg(UINTPTR BaseAddress, int RegOffset,
-*		u8 RegisterValue)
+* @param[in]	BaseAddress Base address of the device.
+* @param[in]	RegOffset Offset from the 1st register of the device to the
+*		target register.
+* @param[in]	RegisterValue Value to be written to the register.
 *
 ******************************************************************************/
 static INLINE void XSdPs_WriteReg8(UINTPTR BaseAddress, u8 RegOffset, u8 RegisterValue)
 {
-#if defined (__MICROBLAZE__)
+#if defined (__MICROBLAZE__) || defined (__riscv)
 	u32 Reg;
 	BaseAddress += RegOffset & 0xFC;
 	Reg = XSdPs_In32(BaseAddress);
@@ -1481,15 +1487,15 @@ static INLINE void XSdPs_WriteReg8(UINTPTR BaseAddress, u8 RegOffset, u8 Registe
 }
 /***************************************************************************/
 /**
-* Macro to get present status register
+* @brief Gets the present status register.
 *
-* @param	BaseAddress contains the base address of the device.
+* @param[in]	BaseAddress Base address of the device.
 *
-* @return	None.
+* @return	The value of the present state register.
 *
-* @note		C-Style signature:
-*		void XSdPs_WriteReg(UINTPTR BaseAddress, int RegOffset,
-*		u8 RegisterValue)
+* @note
+* C-style signature
+*	u32 XSdPs_GetPresentStatusReg(UINTPTR BaseAddress)
 *
 ******************************************************************************/
 #define XSdPs_GetPresentStatusReg(BaseAddress) \
@@ -1502,7 +1508,7 @@ static INLINE void XSdPs_WriteReg8(UINTPTR BaseAddress, u8 RegOffset, u8 Registe
 #ifdef __cplusplus
 }
 #endif
+/** @endcond */
 
 #endif /* SD_HW_H_ */
-/** @endcond */
 /** @} */

@@ -106,7 +106,7 @@ check_bsp_environment() {
     [ -z "$proc" ] && return 0
 
     local bsp_ws="${AIEHLC_DIR}/thirdparty/arch/${proc}/workspace"
-    if [ ! -d "$bsp_ws" ]; then
+    if [ ! -d "$bsp_ws" ] && [ ! -f "${AIEHLC_DIR}/thirdparty/arch/${proc}/bsp/lib/libxil.a" ]; then
         echo ""
         echo "==========================================================="
         echo "Error: AIE BSP not found -- environment is not set up."
@@ -334,7 +334,8 @@ aiehlc_alib_ensure() {
             flock -u "${AIEHLC_ALIB_LOCK_FD}"
             echo "aiehlc.sh: alib needs a rebuild (key $key); waiting for the exclusive alib lock"
             flock -x "${AIEHLC_ALIB_LOCK_FD}"   # waits for every run still using the current alib
-            if [ "$force" != 1 ] && [ "$(cat "$marker" 2>/dev/null)" = "$key" ]; then
+            if [ "$force" != 1 ] && [ "$(cat "$marker" 2>/dev/null)" = "$key" ] \
+                && [ -s "$alib/lib/$apu" ] && [ -f "$alib/include/xaiengine.h" ]; then
                 flock -u "${AIEHLC_ALIB_LOCK_FD}"   # another run built this key meanwhile
                 continue
             fi
@@ -494,9 +495,16 @@ if [ "$COMPILE_AIELIB_ONLY" -eq 0 ] && [ -z "$runtime_source_file" ]; then
     return 0
 fi
 
-# Convert runtime_source_file to absolute path (resolve relative to AIEHLC_DIR)
 if [ -n "$runtime_source_file" ] && [[ "$runtime_source_file" != /* ]]; then
-    runtime_source_file="$(cd "${AIEHLC_DIR}" && cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
+    if [ -f "${AIEHLC_DIR}/${runtime_source_file}" ]; then
+        runtime_source_file="$(cd "${AIEHLC_DIR}" && cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
+    elif [ -f "$runtime_source_file" ]; then
+        runtime_source_file="$(cd "$(dirname "$runtime_source_file")" && pwd)/$(basename "$runtime_source_file")"
+    fi
+fi
+if [ -n "$runtime_source_file" ] && [ ! -f "$runtime_source_file" ]; then
+    echo "Error: --runtime-source-file $runtime_source_file not found (relative paths resolve against ${AIEHLC_DIR}, then the current directory)."
+    return 1
 fi
 
 # EXTRA_DEFS reaches the host compile only. A macro there that the source (or a quoted file it
@@ -522,10 +530,32 @@ fi
 
 if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
     export LLVM_AIE_PATH="${AIEHLC_DIR}/thirdparty/llvm-aie-22.0.0.20261020/llvm-aie"
+    [ -x "${AIEHLC_DIR}/thirdparty/llvm-aie/bin/clang++" ] && export LLVM_AIE_PATH="${AIEHLC_DIR}/thirdparty/llvm-aie"
 fi
 
 #set up env
 run_cmd "source $SCRIPT_DIR/setup.sh --path-set-only"
+if [ -z "${XILINX_VITIS:-}" ] && [ "${AIEHLC_NO_VITIS:-0}" != "1" ]; then
+    echo "Error: no Vitis environment (XILINX_VITIS unset). Run: source script/setup.sh (see doc/setup.md)"
+    return 1
+fi
+if [ -n "${XILINX_VITIS:-}" ] && [ "$use_llvm_aie" != "true" ] && [ "${AIEHLC_USE_LLVM_AIE:-0}" != "1" ] &&
+   [ "$(cat "${AIEHLC_DIR%/}/.aiehlc_aie_license_ok" 2>/dev/null)" != "${XILINX_VITIS}" ]; then
+    echo "aiehlc.sh: WARNING: setup.sh has not confirmed an AIE compiler (xchesscc) license for this Vitis;"
+    echo "  the kernel compile fails with 'license not found' without one (doc/setup.md, Step 2)."
+fi
+if [ "${AIEHLC_USE_LLVM_AIE:-0}" = "1" ] && [ "$use_llvm_aie" != "true" ]; then
+    if [ "${AIEHLC_NO_VITIS:-0}" = "1" ]; then
+        echo "aiehlc.sh: no Vitis -- compiling the kernel with llvm-aie (${LLVM_AIE_PATH})"
+    else
+        echo "=================================================================================="
+        echo "aiehlc.sh: NOTE: the AIE compiler (xchesscc) has no license, so the kernel is compiled"
+        echo "  with the open-source llvm-aie instead (experimental). To use xchesscc, set up the"
+        echo "  license (doc/setup.md, Step 2) and rerun: source script/setup.sh"
+        echo "=================================================================================="
+    fi
+    use_llvm_aie="true"
+fi
 
 if [[ "$platform" == "sim" ]] && [ -n "$runtime_source_file" ]; then
     if ! grep -q '__global__' "$runtime_source_file" 2>/dev/null; then
@@ -557,7 +587,7 @@ KERNEL_DIR=$(pwd)/aout/
 rm -rf $KERNEL_DIR
 # Also clean build/aout/ if it exists (stale from previous runs with different CWD)
 [ -d "$(pwd)/build/aout" ] && rm -rf "$(pwd)/build/aout"
-export XILINX_VITIS_AIETOOLS=$XILINX_VITIS/aietools
+export XILINX_VITIS_AIETOOLS="${XILINX_VITIS_AIETOOLS:-$XILINX_VITIS/aietools}"
 
 # Check if local thirdparty/alib/include has xaiengine headers
 LOCAL_ALIB_INCLUDE="${AIEHLC_DIR}/thirdparty/alib/include"
@@ -575,6 +605,8 @@ ARCH_DIR=$AIEHLC_DIR/thirdparty/arch/
 ARCH_72_DIR=$ARCH_DIR/psv_cortexa72_0/workspace/platform_baremetal/psv_cortexa72_0/standalone_psv_cortexa72_0/bsp/
 ARCH_53_DIR=$ARCH_DIR/psv_cortexr5_0/workspace/platform_baremetal/psv_cortexr5_0/standalone_psv_cortexr5_0/bsp/
 ARCH_78_DIR=$ARCH_DIR/cortexa78_0/workspace/platform_baremetal/cortexa78_0/standalone_cortexa78_0/bsp/
+[ -f "${ARCH_72_DIR}lib/libxil.a" ] || ARCH_72_DIR=$ARCH_DIR/psv_cortexa72_0/bsp/
+[ -f "${ARCH_78_DIR}lib/libxil.a" ] || ARCH_78_DIR=$ARCH_DIR/cortexa78_0/bsp/
 
 # A72 
 ARCH_APU_A72_INC=${ARCH_72_DIR}/include/
@@ -757,7 +789,9 @@ if [ "$GDB_MODE" -eq 1 ]; then
     AIEHLC_RC=$?
 else
     dbg_echo "+ $LD_SO --library-path ${LIB_PATH}:${LIB_BASE_PATH} ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
-    AIEHLC_DEFINES="${USER_DEFINES}" "$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}" \
+    _aiehlc_launch=("${AIEHLC}")
+    [ -n "${LD_SO:-}" ] && _aiehlc_launch=("$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}")
+    AIEHLC_DEFINES="${USER_DEFINES}" "${_aiehlc_launch[@]}" \
         "${AIEHLC_ARGS[@]}" \
         ${runtime_source_file} -- 2> >(tee "$AIEHLC_ERRLOG" >&2)
     AIEHLC_RC=$?

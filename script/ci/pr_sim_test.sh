@@ -85,22 +85,13 @@ on_exit() {
 trap on_exit EXIT
 
 root="$(pwd)"
-llvm_dir="${LLVM_INSTALL_DIR:-}"
-if [ -z "${llvm_dir}" ] || [[ "${llvm_dir}" == /Users/* ]]; then
-    fallback="/scratch/staff/huaj/llvm-project/build"
-    if [ -x "${fallback}/bin/llvm-config" ]; then
-        llvm_dir="${fallback}"
-    else
-        echo "LLVM_INSTALL_DIR is not set."
-        exit 1
-    fi
-fi
-
 source script/setup.sh >>"$log" 2>&1
-export LLVM_INSTALL_DIR="${llvm_dir}"
 cd "${root}"
 
-cmake -S . -B build -DLLVM_INSTALL_DIR="${LLVM_INSTALL_DIR}" -DCMAKE_BUILD_TYPE=Release -Wno-dev >>"$log" 2>&1
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -Wno-dev >>"$log" 2>&1
+LLVM_INSTALL_DIR="$(sed -n 's/^LLVM_INSTALL_DIR:PATH=//p' build/CMakeCache.txt)"
+export LLVM_INSTALL_DIR
+echo "LLVM: ${LLVM_INSTALL_DIR} ($("${LLVM_INSTALL_DIR}/bin/llvm-config" --version))"
 cmake --build build -j"$(nproc)" --target aiehlc >>"$log" 2>&1
 
 source script/aiehlc.sh \

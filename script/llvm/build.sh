@@ -4,17 +4,13 @@
 # SPDX-License-Identifier: Apache-2.0
 ###############################################################################
 # Fetch and build the LLVM/MLIR/clang aiehlc links against (doc/build.md:
-# LLVM 19.1.4, RTTI on, mlir+clang).
 #   bash script/llvm/build.sh [LLVM_SRC_DIR]
-#   (default: <main checkout>/thirdparty/llvm-project, shared by all git worktrees)
-# Env: LLVM_TAG (default llvmorg-19.1.4), LLVM_JOBS (default nproc),
-#      LLVM_TARGETS (default "Native;NVPTX;AMDGPU").
 # Result: <LLVM_SRC_DIR>/build -- pass it as LLVM_INSTALL_DIR
 #      (cmake -DLLVM_INSTALL_DIR=... or export before `source script/setup.sh`).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AIEHLC_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-LLVM_TAG="${LLVM_TAG:-llvmorg-19.1.4}"
+LLVM_REF="${LLVM_REF:-fb6414db8b94deca7e74b26fe74708cd15d9fc4f}"
 # Main checkout: parent of the git common dir (same for every worktree).
 MAIN_DIR="$AIEHLC_DIR"
 if GCD="$(git -C "$AIEHLC_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
@@ -22,9 +18,9 @@ if GCD="$(git -C "$AIEHLC_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
     GCD="$(cd "$GCD" && pwd)"
     [ "$(basename "$GCD")" = ".git" ] && MAIN_DIR="$(dirname "$GCD")"
 fi
-LLVM_SRC="${1:-$MAIN_DIR/thirdparty/llvm-project}"
+LLVM_SRC="${1:-${AIEHLC_LLVM_SRC_DIR:-$MAIN_DIR/thirdparty/llvm-project-24}}"
 LLVM_JOBS="${LLVM_JOBS:-$(nproc)}"
-LLVM_TARGETS="${LLVM_TARGETS:-Native;NVPTX;AMDGPU}"
+LLVM_TARGETS="${LLVM_TARGETS:-Native;AArch64;NVPTX;AMDGPU}"
 
 # Report an unwritable target up front instead of a git/cmake permission error.
 for want in "$LLVM_SRC" "$LLVM_SRC/build"; do
@@ -39,7 +35,11 @@ for want in "$LLVM_SRC" "$LLVM_SRC/build"; do
 done
 
 if [ ! -d "$LLVM_SRC/llvm" ]; then
-    git clone --depth 1 --branch "$LLVM_TAG" https://github.com/llvm/llvm-project.git "$LLVM_SRC"
+    mkdir -p "$LLVM_SRC"
+    git -C "$LLVM_SRC" init -q
+    git -C "$LLVM_SRC" remote add origin https://github.com/llvm/llvm-project.git
+    git -C "$LLVM_SRC" fetch --depth 1 origin "$LLVM_REF"
+    git -C "$LLVM_SRC" checkout -q FETCH_HEAD
 fi
 
 CCACHE_OPT=OFF

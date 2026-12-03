@@ -9,6 +9,7 @@ Crash_Report/
 # build/binary
 aout/
 build/
+build-release*/
 .cache/
 
 # git worktrees
@@ -157,3 +158,10 @@ src/aietensorop/conv2dstem/test_conv2d_vec.cc
 # per-user Claude Code settings (permissions, local paths)
 .claude/settings.local.json
 download/
+/.aiehlc_toolchain
+/.aiehlc_aie_license_ok
+/.aiehlc_kernel_compiler
+/.aiehlc_license
+/thirdparty/arm-gnu-toolchain-*/
+/thirdparty/aie_api/
+/thirdparty/aietools-free/

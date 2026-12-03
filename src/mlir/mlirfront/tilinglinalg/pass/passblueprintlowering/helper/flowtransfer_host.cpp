@@ -1097,7 +1097,7 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
     finalEvents.push_back(launchKernelGroupOp.getEvent());
     if (p.oneBd) {
         // 4'. ONE BD walks every round (computeMultipleInputShimBd): armed once, no loop.
-        auto zero = rewriter.create<arith::ConstantIntOp>(loc, 0, rewriter.getI32Type());
+        auto zero = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), 0);
         finalEvents.push_back(emitRoundBd(zero));
         rewriter.create<dfschedule::ScheduleWaitOp>(loc, finalEvents);
         return success();
@@ -1118,19 +1118,19 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
         Value offset;
         if (halo2D) {
             auto wRoundsC =
-                rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(haloWRoundsVal), rewriter.getI32Type());
+                rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), static_cast<int32_t>(haloWRoundsVal));
             auto hc = rewriter.create<arith::DivSIOp>(loc, ivI32, wRoundsC);
             auto wc = rewriter.create<arith::RemSIOp>(loc, ivI32, wRoundsC);
-            auto hStrideC = rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(haloHStrideBytes),
-                                                                  rewriter.getI32Type());
-            auto wStrideC = rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(haloWStrideBytes),
-                                                                  rewriter.getI32Type());
+            auto hStrideC = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(),
+                                                                  static_cast<int32_t>(haloHStrideBytes));
+            auto wStrideC = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(),
+                                                                  static_cast<int32_t>(haloWStrideBytes));
             auto hOff = rewriter.create<arith::MulIOp>(loc, hc, hStrideC);
             auto wOff = rewriter.create<arith::MulIOp>(loc, wc, wStrideC);
             offset = rewriter.create<arith::AddIOp>(loc, hOff, wOff);
         } else {
             auto strideConst =
-                rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(subTileStride), rewriter.getI32Type());
+                rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), static_cast<int32_t>(subTileStride));
             offset = rewriter.create<arith::MulIOp>(loc, ivI32, strideConst);
         }
 
@@ -1224,21 +1224,21 @@ void FlowTransferConversion::emitScheduleOooOutput(FlowLoweringCtx &c) const {
                     innerProd *= rd[j].first;
                 Value comp = ivI32;
                 if (innerProd > 1) {
-                    auto divC = rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(innerProd),
-                                                                      rewriter.getI32Type());
+                    auto divC = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(),
+                                                                      static_cast<int32_t>(innerProd));
                     comp = rewriter.create<arith::DivSIOp>(loc, comp, divC);
                 }
                 if (i != 0) {
-                    auto wrapC = rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(rd[i].first),
-                                                                       rewriter.getI32Type());
+                    auto wrapC = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(),
+                                                                       static_cast<int32_t>(rd[i].first));
                     comp = rewriter.create<arith::RemSIOp>(loc, comp, wrapC);
                 }
                 comps[i] = comp;
             }
             SmallVector<Value> offs(nDims);
             for (size_t i = 0; i < nDims; i++) {
-                auto strideC = rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(rd[i].second),
-                                                                     rewriter.getI32Type());
+                auto strideC = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(),
+                                                                     static_cast<int32_t>(rd[i].second));
                 offs[i] = rewriter.create<arith::MulIOp>(loc, comps[i], strideC);
             }
             mBaseOffset = offs[0];
@@ -1252,9 +1252,9 @@ void FlowTransferConversion::emitScheduleOooOutput(FlowLoweringCtx &c) const {
             int32_t thisBdId = c.shimPerTileBdIds[t];
             int64_t perTileOffset = t * c.perTileStrideFromDims;
 
-            auto bdIdConst = rewriter.create<arith::ConstantIntOp>(loc, thisBdId, rewriter.getI32Type());
+            auto bdIdConst = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), thisBdId);
             auto perTileOffsetConst =
-                rewriter.create<arith::ConstantIntOp>(loc, static_cast<int32_t>(perTileOffset), rewriter.getI32Type());
+                rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), static_cast<int32_t>(perTileOffset));
             auto totalOffset = rewriter.create<arith::AddIOp>(loc, mBaseOffset, perTileOffsetConst.getResult());
 
             Value linkedBd = (t < numCoreTiles - 1) ? loopBdHandles[t + 1] : Value();
