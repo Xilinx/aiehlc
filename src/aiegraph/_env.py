@@ -52,6 +52,22 @@ def repo_root() -> Path:
     return root
 
 
+_PROMPTS = Path(__file__).resolve().parent / "prompts"
+
+
+def agent_doc(rel: str, fallback: str) -> tuple:
+    """``(path, text)`` of a repo document the AI helpers hand to Claude.
+
+    ``rel`` is the repo copy (``doc/...`` or ``.cursor/skills/...``), preferred when
+    present so edits to it take effect. Those trees are agent reference material and
+    may be stripped from a checkout, so ``fallback`` names the copy shipped in
+    ``aiegraph/prompts/``; the flow never depends on ``doc/`` or ``.cursor/`` existing.
+    """
+    repo = repo_root() / rel
+    path = repo if repo.is_file() else _PROMPTS / fallback
+    return path, path.read_text(encoding="utf-8")
+
+
 def _tvm_build_python() -> Path:
     return repo_root() / "thirdparty" / "tvm-0.16" / "python"
 
