@@ -927,6 +927,13 @@ kernel AND host code on x86 under ASan: ports are views of the launch's host buf
 `<<<mesh>>>` runs every core, and the outputs are byte-compared with TVM's `make TRACE=1` dump
 (else `<entry>_ref` on synthetic tensors). Skill **aioffloadprototype**.
 
+**The AI helpers do not need `doc/`, `docs/`, `.claude/` or `.cursor/`** (agent reference trees,
+also kept in SSW-SIP/aiehlc-skill). `_env.agent_doc(rel, shipped)` uses the repo copy when present
+and else `src/aiegraph/prompts/` (`kernelperfcheck.md` = the skill, `userkernel.md` = sections 2, 6-8
+of `doc/tutorial_userkernel.md`); `pyproject.toml`'s `readme` is the root `README.md`. After editing
+that skill or those sections run `python script/test/test_agent_docs.py --write` (without `--write`
+it checks sync and the fallback). Nothing in the C++ / kernel build reads those trees.
+
 ### User kernels: `--aie-kernel` / `frontend.tvmrelay.aiekernel`
 
 Bring-your-own AIE kernel for one layer or every layer a spec fits. **C:**

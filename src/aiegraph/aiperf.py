@@ -7,7 +7,8 @@
     report = emod.AI_perf_analysis("layer1")               # facts + cost model + rules + AI reading
     result = emod.AI_kernel_accelerate("layer1", report)   # AI edits a copy; gated; re-predicted
 
-Both follow skill **kernelperfcheck** (``.cursor/skills/kernelperfcheck/SKILL.md``),
+Both follow skill **kernelperfcheck** (``.cursor/skills/kernelperfcheck/SKILL.md``, or the
+copy shipped in ``aiegraph/prompts/`` when the checkout has no ``.cursor/``),
 which is handed to Claude verbatim. What Claude says is never the verdict:
 
 * the **facts** are read here, deterministically -- the layer's measured ms
@@ -42,6 +43,12 @@ from .report import KernelOptResult, PerfReport
 __all__ = ["layer_facts", "cost_model", "rule_findings", "perf_analysis", "kernel_accelerate"]
 
 SKILL = ".cursor/skills/kernelperfcheck/SKILL.md"
+_SKILL_SHIPPED = "kernelperfcheck.md"  # aiegraph/prompts/, used when SKILL is absent
+
+
+def _skill_block() -> str:
+    path, text = _env.agent_doc(SKILL, _SKILL_SHIPPED)
+    return f"----- {path}\n{text}\n-----"
 WRITE_NS = 372.0        # doc/performance/register_write_cost.md
 CTRL_NS = 2.9           # per word over control packets
 _WORDS = {"__Runtime_dma_bd_config": 8, "__Runtime_dma_bd_config_multidim_ooo": 12,
@@ -283,14 +290,11 @@ def _json_block(text: str):
 
 
 def _analysis_prompt(f: dict, m: dict, rules: list) -> str:
-    repo = _env.repo_root()
     return f"""Analyze why one AIE-offloaded layer of an int8 network is slow, and suggest fixes.
 
 Follow this skill exactly (it has the evidence map, the measured cost constants,
 the checklist and the report format):
------ {repo / SKILL}
-{(repo / SKILL).read_text()}
------
+{_skill_block()}
 
 Facts collected for {f['layer']} ({f['op']}) -- deterministic, trust them:
 {json.dumps(f, indent=1)}
@@ -348,9 +352,7 @@ def _op_prompt(f: dict, report: PerfReport, entry: Path, check_cmd: str) -> str:
     return f"""Make one AIE-offloaded layer faster by editing its kernel source.
 
 Skill (method, constants, checklist -- follow it):
------ {repo / SKILL}
-{(repo / SKILL).read_text()}
------
+{_skill_block()}
 
 Layer {f['layer']} ({f['op']}), measured {f['run']['measured_ms']} ms per call.
 Facts: {json.dumps({k: f[k] for k in ('src', 'host', 'elf', 'lst', 'aiehlc')}, indent=1)}
