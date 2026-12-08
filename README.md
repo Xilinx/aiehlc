@@ -4,10 +4,13 @@ AIEHLC (AIE High-Level Compiler) compiles **one C++ file** -- a host `main()` pl
 AIE kernel -- into an ELF that runs on an AMD Versal AI Engine array: VCK190 (AIE), VEK280 (AIE-ML),
 VEK385 (AIE2PS); bare metal or Linux.
 
-**Get started** ([setup guide](doc/setup.md)):
-[1. with Vitis](doc/setup.md#1-user-setup-with-vitis) (full flow) ·
-[2. without Vitis](doc/setup.md#2-user-setup-without-vitis) (open-source tools, reduced flow) ·
-[3. developer setup](doc/setup.md#3-developer-setup) (build aiehlc itself)
+**Get started** (setup guide `doc/setup.md`): 1. with Vitis (full flow) ·
+2. without Vitis (open-source tools, reduced flow) · 3. developer setup (build aiehlc itself)
+
+> The documentation under `doc/` (setup guide, reference pages, design documents) is kept in a
+> separate repository. `bash script/loadclaudemd.sh <git repo>` clones it into `claudemd/` and
+> links `doc/` (and `docs/`, `CLAUDE.md`, `.cursor/`, `.claude/`) into this checkout; the `doc/...`
+> paths below are files of that tree.
 
 - **No DMA, routing or scheduling to write.** The kernel says what each core computes and which block
   of each tensor it reads and writes (`aie::load_buffer` / `aie::store_buffer`, indexed by
@@ -84,7 +87,7 @@ board); [tutorial 1b](tutorial/aieprogram/01_contraction/conv2d.md) walks throug
 
 ## Quick start
 
-After [setup](doc/setup.md):
+After setup (`doc/setup.md`):
 
 ```bash
 source script/setup.sh
@@ -93,8 +96,8 @@ source script/aiehlc.sh --aie-version 5 \
 ```
 
 `--aie-version`: `1` VCK190, `2` VEK280, `5` VEK385. Running it on the simulator or a board:
-[doc/setup.md](doc/setup.md#step-4-run-it); other platforms (PetaLinux, llvm-aie):
-[doc/reference/build_and_run.md](doc/reference/build_and_run.md).
+`doc/setup.md` ("Step 4: run it"); other platforms (PetaLinux, llvm-aie):
+`doc/reference/build_and_run.md`.
 
 ## Learn
 
@@ -103,15 +106,13 @@ source script/aiehlc.sh --aie-version 5 \
 | [tutorial/aieprogram](tutorial/aieprogram/README.md) | The programming model by operator family (GEMM, conv2d, elementwise, reduction, data movement, indexing), then GEMM optimization step by step |
 | [tutorial/compilerinside](tutorial/compilerinside/README.md) | One GEMM from 0.01 % to 85 % of peak, one source change per step, with the compiler IR at each level |
 | [tutorial/model](tutorial/model/README.md) | Whole models on the AIE: ResNet18, yolov26, tiny SD UNet |
-| [doc/tutorial_aiegraph.md](doc/tutorial_aiegraph.md) | `aiegraph`: ONNX / PyTorch model -> int8 C, AIE-offloaded layers, board ELF |
-| [doc/tutorial_userkernel.md](doc/tutorial_userkernel.md) | Plugging your own AIE kernel into one layer of a model |
+| `doc/tutorial_aiegraph.md` | `aiegraph`: ONNX / PyTorch model -> int8 C, AIE-offloaded layers, board ELF |
+| `doc/tutorial_userkernel.md` | Plugging your own AIE kernel into one layer of a model |
 | [tutorial/hip2aie](tutorial/hip2aie/README.md), [tutorial/cuda2aie](tutorial/cuda2aie/README.md) | Bringing a HIP or CUDA GEMM to the AIE |
 | [tutorial/aiednn](tutorial/aiednn/howto/templatekernel.md) | Writing a library ML kernel for AIEDNN |
 | [tutorial/tutorial.md](tutorial/tutorial.md) | The low-level driver API: one kernel loaded, routed and run by hand |
 
 ## How it works
-
-![architecture: 6 MLIR dialects](doc/diagram/autorouting_ir_architecture.png)
 
 1. **Kernel analysis.** The kernel runs once per core on x86; every `load_buffer` / `store_buffer` is
    recorded and fitted to `base * program_id + step * loop index`, which is a DMA pattern (broadcast
@@ -123,7 +124,7 @@ source script/aiehlc.sh --aie-version 5 \
    AIE compiler builds the kernel, which is embedded in the host ELF.
 
 Every stage with real IR: [tutorial 1a, section 5](tutorial/aieprogram/01_contraction/gemm.md#5-what-the-compiler-made-of-it);
-the passes: [doc/tilinglinalg.md](doc/tilinglinalg.md).
+the passes: `doc/tilinglinalg.md`.
 
 ## Supported
 
@@ -143,28 +144,28 @@ the passes: [doc/tilinglinalg.md](doc/tilinglinalg.md).
 | int8 GEMM, 7680 x 512 x 2560, 4 x 4 mesh | **85.5 %** of the array's int8 peak on a VEK385, bit-exact ([gemm_plan.cc](example/tileprogram/ccode/gemm_plan/gemm_plan.cc)) |
 | HIP / CUDA GEMM -> AIE | 85.3 % (HIP MFMA) and 87.1 % (CUDA `__dp4a`) of peak with `hip2aie` / `cuda2aie` |
 | Qwen3.5-9B, int4 weights, one VEK385 | 14.7 tok/s decode with speculative decoding, bare metal ([src/APP/qwen](src/APP/qwen/README.md)) |
-| conv2d stem over the control-packet plane | 185 us per launch ([conv2dstem](doc/performance/conv2dstem_perf_review.md)) |
+| conv2d stem over the control-packet plane | 185 us per launch (`doc/performance/conv2dstem_perf_review.md`) |
 
 At these sizes control often dominates a launch: a register write over AXI-MM costs ~372 ns, through
-a control packet ~2.9 ns ([measured](doc/performance/register_write_cost.md)). More numbers:
-[doc/reference/performance.md](doc/reference/performance.md); a launch-time predictor that needs no
+a control packet ~2.9 ns (measured: `doc/performance/register_write_cost.md`). More numbers:
+`doc/reference/performance.md`; a launch-time predictor that needs no
 board: [src/costmodel](src/costmodel/README.md).
 
 ## Reference
 
 | Topic | |
 |---|---|
-| Setup and building aiehlc | [doc/setup.md](doc/setup.md), [doc/build.md](doc/build.md) |
-| Build and run: platforms, llvm-aie, simulator | [doc/reference/build_and_run.md](doc/reference/build_and_run.md) |
-| `aiehlc.sh` options | [doc/reference/build_options.md](doc/reference/build_options.md) |
-| Pragmas: debug level, core trace, control plane, kernel config offload | [debug level](doc/reference/runtime_debug_level.md), [core trace](doc/reference/core_trace.md), [control plane](doc/reference/control_plane_pragmas.md), [config offload](doc/reference/kernel_config_offload_pragma.md) |
-| Debug tools (`aiediag`, the debug UI) | [doc/reference/debug_tools.md](doc/reference/debug_tools.md) |
-| Design documents | [doc/](doc) |
+| Setup and building aiehlc | `doc/setup.md`, `doc/build.md` |
+| Build and run: platforms, llvm-aie, simulator | `doc/reference/build_and_run.md` |
+| `aiehlc.sh` options | `doc/reference/build_options.md` |
+| Pragmas: debug level, core trace, control plane, kernel config offload | `doc/reference/runtime_debug_level.md`, `core_trace.md`, `control_plane_pragmas.md`, `kernel_config_offload_pragma.md` |
+| Debug tools (`aiediag`, the debug UI) | `doc/reference/debug_tools.md` |
+| Design documents | `doc/design/` |
 
 ## Contributing
 
 `source script/setup.sh --dev` installs the clang-format pre-commit hook; see the
-[developer setup](doc/setup.md#3-developer-setup).
+developer setup in `doc/setup.md`.
 
 ## License
 
