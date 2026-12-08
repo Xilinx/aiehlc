@@ -229,7 +229,7 @@ Rules:
 - Keep the backbone: ports and aie::shape, the mesh partition, the block loop and its
   load_buffer/store_buffer/release/commit, the tile sizes, AIEK_ENTRY and AIEK_SPEC. All
   reads of a block before its release/commit.
-- aiehlc source rules ({repo / 'doc/tutorial_userkernel.md'} sections 2, 6-8): helpers the
+- aiehlc source rules ({_env.agent_doc('doc/tutorial_userkernel.md', 'userkernel.md')[0]} sections 2, 6-8): helpers the
   kernel body calls must be #define macros; never put the kernel keyword or the triple-angle
   launch token in a comment or string; nothing reaching the launch is declared above the kernel.
 - int32 accumulators; the epilogue exactly as the reference / TVM C rounds.

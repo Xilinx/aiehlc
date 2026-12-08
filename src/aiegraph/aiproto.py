@@ -33,6 +33,7 @@ __all__ = ["offload_ai_proto"]
 
 _COPY = {".cc", ".cpp", ".c", ".h", ".hpp", ".inc", ".txt", ".md"}
 _DOC = "doc/tutorial_userkernel.md"
+_DOC_SHIPPED = "userkernel.md"          # aiegraph/prompts/, used when _DOC is absent
 
 
 def _digest(path: Path) -> str:
@@ -95,7 +96,7 @@ dtypes, value requirements), runs it bit-exact against TVM (calibrate) and the
 whole network with it swapped in (emulate), all on x86.
 
 Rules:
-- Read {repo / _DOC} first (sections 2, 6, 7, 8): the AIEK_ENTRY/AIEK_SPEC contract,
+- Read {_env.agent_doc(_DOC, _DOC_SHIPPED)[0]} first (sections 2, 6, 7, 8): the AIEK_ENTRY/AIEK_SPEC contract,
   the reference file, and the source rules lint enforces.
 - Rename the AIEK_ENTRY / AIEK_SPEC name and the spec's "kernel" line to {entry.stem}
   so it can coexist with the original kernel.

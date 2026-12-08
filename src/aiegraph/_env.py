@@ -52,6 +52,28 @@ def repo_root() -> Path:
     return root
 
 
+_PROMPTS = Path(__file__).resolve().parent / "prompts"
+
+
+def agent_doc(rel: str, fallback: str) -> tuple:
+    """``(path, text)`` of a repo document the AI helpers hand to Claude.
+
+    ``rel`` is the document's place in the agent reference trees (``doc/...`` or
+    ``.cursor/skills/...``). Those trees live in a separate repository and may be absent,
+    so each location is checked and the first that has the file is loaded:
+
+    1. ``<repo>/<rel>`` -- the tree in the checkout, or the link ``script/loadclaudemd.sh`` made;
+    2. ``<repo>/claudemd/<rel>`` -- the clone ``loadclaudemd.sh`` keeps, when it is not linked;
+    3. ``aiegraph/prompts/<fallback>`` -- the copy shipped with the package (no tree at all).
+    """
+    root = repo_root()
+    for path in (root / rel, root / "claudemd" / rel):
+        if path.is_file():
+            return path, path.read_text(encoding="utf-8")
+    path = _PROMPTS / fallback
+    return path, path.read_text(encoding="utf-8")
+
+
 def _tvm_build_python() -> Path:
     return repo_root() / "thirdparty" / "tvm-0.16" / "python"
 
