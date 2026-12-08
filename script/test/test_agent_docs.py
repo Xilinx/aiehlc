@@ -5,9 +5,10 @@
 ###############################################################################
 """The AI helpers must run without doc/ and .cursor/ (agent reference trees).
 
-aiegraph ships copies in src/aiegraph/prompts/ and uses them when the repo copy is
-missing (``_env.agent_doc``). This checks the copies are in sync with the repo
-originals (when those exist) and that the fallback is taken when they do not.
+``_env.agent_doc`` checks each location and loads the first that has the file: the tree
+in the checkout (or the link script/loadclaudemd.sh made), the claudemd/ clone, then the
+copy shipped in src/aiegraph/prompts/. This checks the shipped copies are in sync with
+the originals (when those exist) and that lookup order.
 
     python script/test/test_agent_docs.py           # check
     python script/test/test_agent_docs.py --write   # regenerate the shipped copies
@@ -79,7 +80,8 @@ def check_sync(write: bool) -> list:
 
 
 def check_fallback() -> list:
-    """Point AIEHLC_ROOT at a fake checkout without doc/ / .cursor/; the shipped copies load."""
+    """Lookup order of ``_env.agent_doc`` in a fake checkout (AIEHLC_ROOT): no tree -> the
+    shipped copy; then ``claudemd/<rel>``; then ``<root>/<rel>``."""
     sys.path.insert(0, str(REPO / "src"))
     from aiegraph import _env
     errs = []
@@ -95,6 +97,14 @@ def check_fallback() -> list:
                 path, text = _env.agent_doc(rel, name)
                 if path != PROMPTS / name or needle not in text:
                     errs.append(f"fallback for {rel}: got {path}")
+                # each location that has the file wins over the ones after it
+                for base in ("claudemd", "."):
+                    here = Path(tmp) / base / rel
+                    here.parent.mkdir(parents=True, exist_ok=True)
+                    here.write_text(f"from {base}")
+                    path, text = _env.agent_doc(rel, name)
+                    if path != Path(tmp) / base / rel or text != f"from {base}":
+                        errs.append(f"{base}/{rel} exists but agent_doc loaded {path}")
         finally:
             if old is None:
                 os.environ.pop("AIEHLC_ROOT", None)

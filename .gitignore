@@ -165,3 +165,18 @@ download/
 /thirdparty/arm-gnu-toolchain-*/
 /thirdparty/aie_api/
 /thirdparty/aietools-free/
+
+# Agent reference material lives in a separate repository; script/loadclaudemd.sh <git repo>
+# clones it into claudemd/ and links these paths to it (no trailing slash: they are symlinks).
+/claudemd/
+/CLAUDE.md
+/doc
+/docs
+/.cursor
+/.claude
+/claudemd.bak.*
+/CLAUDE.md.bak.*
+/doc.bak.*
+/docs.bak.*
+/.cursor.bak.*
+/.claude.bak.*
