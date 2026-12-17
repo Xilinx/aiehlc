@@ -70,7 +70,7 @@ CF=(-O2 -g -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fno-delete-null-point
     -Delf_patch_exit=old_elf_patch_exit -c "${W}/old/elfload.c" -o "${W}/old_elfload.o" || fail "build old elfload"
 "${CC}" "${CF[@]}" -Werror -I"${NB}/test/host" -I"${NB}/supervisor" -I"${NB}" \
     "${NB}/test/streamload_test.c" "${NB}/supervisor/elfload.c" "${NB}/supervisor/sha256.c" \
-    "${NB}/supervisor/server.c" "${NB}/supervisor/launch.c" "${W}/old_elfload.o" -o "${W}/streamload_test" ||
+    "${NB}/supervisor/server.c" "${NB}/supervisor/launch.c" "${NB}/supervisor/msgbox.c" "${NB}/client/nb_client.c" "${W}/old_elfload.o" -o "${W}/streamload_test" ||
     fail "build streamload_test"
 
 # ---------------------------------------------------------------- 1. identity
@@ -93,6 +93,7 @@ cap "${W}/big.req" load "${BIG}" --reply-timeout 300
 cap "${W}/rerun2.req" rerun
 cap "${W}/rerun1.req" rerun --proto 1
 cap "${W}/status.req" status
+cap "${W}/msg.req" msg "hi there" --tag 3
 cmp -s <(tail -c +65 "${W}/v2.req") "${BASE}" || fail "v2 capture payload != ELF"
 cmp -s <(tail -c +65 "${W}/corrupt.req") "${BASE}" && fail "NETLOAD_CORRUPT_AT did not change the payload"
 cmp -s <(head -c 64 "${W}/corrupt.req") <(head -c 64 "${W}/v2.req") || fail "NETLOAD_CORRUPT_AT changed the header/sha"
@@ -111,11 +112,17 @@ CORRUPT="$(sed -n 's/.*corrupt=\([A-Z_]*\).*/\1/p' <<<"${SERVE}")"
 RERUN="$(sed -n 's/.*rerun_big=\([A-Z_]*\).*/\1/p' <<<"${SERVE}")"
 SFAILS="$(sed -n 's/.*fails=\([0-9]*\).*/\1/p' <<<"${SERVE}")"
 
-SUMMARY="identical=${K}/${N} mismatched=${MIS} corrupt=${CORRUPT} rerun_big=${RERUN} proto=${PROTO} machine=$(uname -m)"
+# ---------------------------------------------------------------- 3. message box
+"${W}/streamload_test" msgbox v2="${W}/v2.req" msg="${W}/msg.req" status="${W}/status.req" \
+    rerun2="${W}/rerun2.req" | tee "${W}/msgbox.log"
+MBFAILS="$(sed -n 's/^MSGBOX RESULT fails=\([0-9]*\).*/\1/p' "${W}/msgbox.log")"
+[ -n "${MBFAILS}" ] || fail "message-box run crashed"
+
+SUMMARY="identical=${K}/${N} mismatched=${MIS} corrupt=${CORRUPT} rerun_big=${RERUN} proto=${PROTO} msgbox=${MBFAILS}fail machine=$(uname -m)"
 if [ "${K}" = "${N}" ] && [ "${MIS}" = 0 ] && [ "${CORRUPT}" = REJECT ] && [ "${RERUN}" = NEED_RELOAD ] &&
-    [ "${PROTO}" = "v1,v2" ] && [ "${SFAILS}" = 0 ] && [ "${RUNLINES}" -ge 3 ]; then
+    [ "${PROTO}" = "v1,v2" ] && [ "${SFAILS}" = 0 ] && [ "${RUNLINES}" -ge 3 ] && [ "${MBFAILS}" = 0 ]; then
     echo "STREAMLOAD X86 PASS ${SUMMARY}"
     exit 0
 fi
-echo "STREAMLOAD X86 FAIL ${SUMMARY} serve_fails=${SFAILS} run_lines=${RUNLINES}"
+echo "STREAMLOAD X86 FAIL ${SUMMARY} serve_fails=${SFAILS} run_lines=${RUNLINES} msgbox_fails=${MBFAILS}"
 exit 1

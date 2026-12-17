@@ -74,10 +74,40 @@ static int link_up(void) {
     return s_emacpsif->eth_link_status == ETH_LINK_UP || s_emacpsif->eth_link_status == ETH_LINK_UNDEFINED;
 }
 
+/* NETBOOT_GEM=1 (T10 m1a1440): a 1000 Mb/s link is reported by the PHY but never carries a frame to the farm host
+ * (cable / host side); 100 Mb/s does. Withdraw the 1000BASE-T advertisement (MII reg 9) and renegotiate: autoneg
+ * stays on (a forced speed makes the host guess half duplex and the link flaps). */
+static u32_t phy_no_gigabit(u32_t speed) {
+#if defined(NETBOOT_GEM) && NETBOOT_GEM == 1
+    if (speed != 1000)
+        return speed;
+    u16_t v = 0;
+    XEmacPs_PhyRead(s_emacps, phyaddrforemac, 9, &v);
+    XEmacPs_PhyWrite(s_emacps, phyaddrforemac, 9, (u16_t)(v & ~0x0300U)); /* 1000BASE-T full / half */
+    XEmacPs_PhyRead(s_emacps, phyaddrforemac, 0, &v);
+    XEmacPs_PhyWrite(s_emacps, phyaddrforemac, 0, (u16_t)(v | 0x1200U)); /* autoneg enable + restart */
+    for (int i = 0; i < 100; i++) {                                      /* up to 10 s */
+        usleep(100000);
+        XEmacPs_PhyRead(s_emacps, phyaddrforemac, NB_BMSR, &v);
+        XEmacPs_PhyRead(s_emacps, phyaddrforemac, NB_BMSR, &v); /* (link status latches low) */
+        if ((v & (NB_BMSR_LINK | NB_BMSR_ANEG_DONE)) == (NB_BMSR_LINK | NB_BMSR_ANEG_DONE)) {
+            xil_printf("[netboot] gigabit withdrawn: renegotiated at 100 Mb/s\r\n");
+            return 100;
+        }
+    }
+    return (u32_t)XST_FAILURE;
+#else
+    return speed;
+#endif
+}
+
 static int phy_setup(void) {
     u32_t speed = phy_setup_emacps(s_emacps, phyaddrforemac);
+    if (speed != (u32_t)XST_FAILURE)
+        speed = phy_no_gigabit(speed);
     if (speed == (u32_t)XST_FAILURE)
         return 0;
+    apu_gem_clock((unsigned)speed);
     XEmacPs_SetOperatingSpeed(s_emacps, (u16)speed);
     s_emacpsif->eth_link_status = ETH_LINK_UP;
     netif_set_link_up(&s_netif);
@@ -113,6 +143,33 @@ static void link_poll(void) {
         say_ready();
 }
 
+/* NETBOOT_GEM=1: the board wires its PHY to GEM1 (T10 m1a1440 with an SE11 card: GEM1 RGMII on PS MIO 12-23,
+ * MDIO on PMC MIO 50-51); default GEM0 */
+#ifndef NETBOOT_GEM_BASE
+#if defined(NETBOOT_GEM) && NETBOOT_GEM == 1
+/* T10's GEM1 sits at 0xF1A70000; the VEK385 BSP this is built against has GEM1 elsewhere (0xED920000, coherent):
+ * its config entry is rewritten before lwIP looks it up */
+#define NETBOOT_GEM_BASE 0xF1A70000UL
+#include "xemacps.h"
+extern XEmacPs_Config XEmacPs_ConfigTable[];
+static void gem_config_fixup(void) {
+    /* GEM1's own clock id (lwIP retunes it per link speed) and interrupt stay; address, coherency and the PHY
+     * interface come from GEM0's entry (rgmii-id) */
+    XEmacPs_Config *g1 = &XEmacPs_ConfigTable[1];
+    const XEmacPs_Config *g0 = &XEmacPs_ConfigTable[0];
+    g1->BaseAddress = NETBOOT_GEM_BASE;
+    g1->IsCacheCoherent = 0;
+    g1->PhyType = g0->PhyType;
+    g1->PhyAddr = g0->PhyAddr;
+    g1->MdioProducerBaseAddr = 0;
+    g1->GmiitoRgmiiConvPhyAddr = g0->GmiitoRgmiiConvPhyAddr;
+}
+#else
+#define NETBOOT_GEM_BASE XPAR_XEMACPS_0_BASEADDR
+static void gem_config_fixup(void) {}
+#endif
+#endif
+
 static int net_init(void) {
     ip4_addr_t ip, mask, gw;
     NB_IP4(&ip, NETBOOT_IP);
@@ -121,8 +178,9 @@ static int net_init(void) {
     /* Xilinx OUI; one board per lab segment. */
     unsigned char mac[6] = {0x00, 0x0a, 0x35, 0x00, 0x1b, 0x55};
     dma_map();
+    gem_config_fixup();
     lwip_init();
-    if (!xemac_add(&s_netif, &ip, &mask, &gw, mac, XPAR_XEMACPS_0_BASEADDR)) {
+    if (!xemac_add(&s_netif, &ip, &mask, &gw, mac, NETBOOT_GEM_BASE)) {
         xil_printf("[netboot] xemac_add failed\r\n");
         return -1;
     }

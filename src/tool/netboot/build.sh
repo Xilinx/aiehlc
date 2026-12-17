@@ -52,6 +52,9 @@ CFLAGS=(-O2 -g -mcpu=cortex-a78 -std=gnu11 -ffunction-sections -fdata-sections
 # -mcmodel=large: ADRP reaches only +-4 GB, the DMA memory is ~38 GB above the image.
 [ -n "${NETBOOT_DMA_BASE}" ] && CFLAGS+=(-mcmodel=large -DNETBOOT_DMA_BASE="${NETBOOT_DMA_BASE}ULL")
 
+# NETBOOT_GEM=1: the PHY is on GEM1 (T10 m1a1440 with an SE11 card). A CFLAG, not a DEF: lwIP's topology table
+# (lwip/xtopology_g.c, in liblwip) needs it too, and the library cache is keyed on CFLAGS.
+[ -n "${NETBOOT_GEM:-}" ] && CFLAGS+=(-DNETBOOT_GEM="${NETBOOT_GEM}")
 # ---------------------------------------------------------------- liblwip.a
 LWIP_SRCS=()
 for f in "${LWIP}"/src/core/*.c "${LWIP}"/src/core/ipv4/*.c "${LWIP}"/src/netif/ethernet.c; do
@@ -114,6 +117,8 @@ DEFS=(-DNETBOOT_IP="$(ipdef "${NETBOOT_IP}")" -DNETBOOT_MASK="$(ipdef "${NETBOOT
 # NETBOOT_TEST_LINK_DOWN=1|2: test build that forces the Ethernet link down after
 # init, to exercise the PHY-setup retry (1) or the main-loop link poll (2) on a
 # board whose link always comes up. Never stage one for normal use.
+# NETBOOT_NO_PM=1 (T10): no xilpm calls; the bootstrap parks the app core over JTAG
+[ -n "${NETBOOT_NO_PM:-}" ] && DEFS+=(-DNETBOOT_NO_PM=1)
 [ -n "${NETBOOT_TEST_LINK_DOWN:-}" ] && DEFS+=(-DNB_TEST_LINK_DOWN="${NETBOOT_TEST_LINK_DOWN}")
 OBJS=()
 for s in "${APP_SRCS[@]}"; do
@@ -132,10 +137,22 @@ done
 
 # Refuse an image that strays outside [0x7800_0000, 0x7A20_0000): below is the
 # app's, above is staging.
+# (python, not awk: strtonum and hex constants are gawk-only, and mawk is the awk of Ubuntu hosts)
 "${CROSS}readelf" -lW "${OUT}/netboot.elf" |
-    awk -v dma="${NETBOOT_DMA_BASE:-0}" '$1=="LOAD"{ lo=strtonum($3); hi=lo+strtonum($6)
-        d=strtonum(dma); if (d && strtonum($5)==0 && lo >= d && hi <= d + 0x80000000) next   # NOLOAD DMA/BD
-        if (lo < 0x78000000 || hi > 0x7A200000) bad=1 } END{ exit bad }' ||
+    python3 -c '
+import sys
+d = int(sys.argv[1], 0)
+bad = 0
+for l in sys.stdin:
+    f = l.split()
+    if not f or f[0] != "LOAD":
+        continue
+    lo = int(f[2], 16); hi = lo + int(f[5], 16)
+    if d and int(f[4], 16) == 0 and lo >= d and hi <= d + 0x80000000:  # NOLOAD DMA/BD
+        continue
+    if lo < 0x78000000 or hi > 0x7A200000:
+        bad = 1
+sys.exit(bad)' "${NETBOOT_DMA_BASE:-0}" ||
     die "netboot.elf has a PT_LOAD outside 0x7800_0000..0x7A20_0000 (would collide with the app or staging)"
 "${CROSS}size" "${OUT}/netboot.elf"
 echo "[netboot] built ${OUT}/netboot.elf  (IP ${NETBOOT_IP}, port 5155${NETBOOT_DMA_BASE:+, GEM DMA at ${NETBOOT_DMA_BASE}})"

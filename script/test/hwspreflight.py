@@ -138,8 +138,7 @@ class Preflight:
     def before_run(self, mode, defer_netload=False):
         if mode not in (NETLOAD, FULL, ATTACH):
             raise ValueError(f"unknown mode {mode!r}")
-        if mode == NETLOAD and defer_netload:
-            self.out("[hws] netload: hw_server is checked only if the supervisor needs JTAG")
+        if mode == NETLOAD and defer_netload:  # silent: checked only if the run needs JTAG
             return
         if mode == FULL and self.btype == "palmyra":
             self.out("[hws] palmyra full mode: taking hws down for this run (back up afterwards)")

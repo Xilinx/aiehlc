@@ -192,7 +192,7 @@ def test_deferred_netload_touches_nothing_before_jtag(board, btype):
     pf, fake, lines = make(board, btype, smoke=lambda: ran.append(1) or (True, ""))
     pf.before_run(hp.NETLOAD, defer_netload=True)
     assert fake.ops() == [] and ran == []
-    assert any("only if the supervisor needs JTAG" in s for s in lines)
+    assert lines == []  # silent: a deferred netload run touches hws only when it needs to
 
 
 @BOTH

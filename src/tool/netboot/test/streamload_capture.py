@@ -53,7 +53,7 @@ def capture(out, argv):
         magic, ver, cmd, flags, size, max_ms, _res, _sha = struct.unpack(nl.REQ_FMT, hdr)
         if ver >= 2:
             c.sendall(struct.pack(nl.ACK_FMT, nl.ACK_MAGIC, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0))
-        payload = _recv_exact(c, size) if cmd == nl.CMDS["load"] else b""
+        payload = _recv_exact(c, size) if cmd in (nl.CMDS["load"], nl.CMDS.get("msg"), nl.CMDS.get("data")) else b""
         c.sendall(struct.pack(nl.REP_FMT, nl.REP_MAGIC, 0, len(payload), 0, 0, 0, 0, 0, 0, 0))
         c.close()
         with open(out, "wb") as f:

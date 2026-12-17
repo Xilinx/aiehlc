@@ -33,6 +33,18 @@ static int s_powered;        /* woken by us and not stopped since */
 static enum stop_how s_stop; /* how the last kill stopped it */
 static int s_can_stop = 2;   /* 1 a PLM stop worked, 0 the PLM refused one, 2 none tried yet */
 
+#ifdef NETBOOT_NO_PM
+/* NETBOOT_NO_PM (T10: its PDI gives the A78s no IPI channel, so every xilpm call blocks forever): no PLM at
+ * all. The bootstrap (apppaltest) starts the app core over JTAG in nb_park, so every load is a mailbox
+ * release; a core that does not come back cannot be stopped from here -- the next bootstrap frees it. */
+int apu_init(void) {
+    s_ready = 1;
+    s_powered = 1; /* parked by the bootstrap: apu_parked() holds once nb_park stores state = 1 */
+    s_can_stop = 0;
+    xil_printf("[netboot] no PLM (NETBOOT_NO_PM): app core parked over JTAG\r\n");
+    return 0;
+}
+#else
 int apu_init(void) {
     XIpiPsu_Config *cfg = XIpiPsu_LookupConfig(XPAR_XIPIPSU_0_BASEADDR);
     if (!cfg)
@@ -46,6 +58,29 @@ int apu_init(void) {
     xil_printf("[netboot] RequestNode(app core) rc %d\r\n", (int)st);
     s_ready = 1;
     return 0;
+}
+
+#endif
+
+/* GEM1's reference clock for the negotiated speed (NETBOOT_GEM=1, T10): lwIP retunes the GEM clock only for the GEM
+ * addresses of the families it knows, so on T10 it keeps the PDI's 125 MHz (NPLL 1 GHz / 8), right for 1 Gb/s
+ * only -- the m1a1440 link runs at 100 Mb/s (RGMII needs 25 MHz): 5 x the PDI's divider (50 x for 10 Mb/s). */
+int apu_gem_clock(unsigned speed) {
+#if defined(NETBOOT_GEM) && NETBOOT_GEM == 1 && !defined(NETBOOT_NO_PM)
+    if (!s_ready)
+        return -1;
+    static u32 base; /* the PDI's divider: 125 MHz, the 1 Gb/s rate; 100 / 10 Mb/s need 5 / 50 times that */
+    if (!base && (XPm_ClockGetDivider(PM_CLK_GEM1_REF, &base) != XST_SUCCESS || !base))
+        return -2;
+    const u32 div = speed >= 1000 ? base : speed >= 100 ? 5U * base : 50U * base;
+    const XStatus st = XPm_ClockSetDivider(PM_CLK_GEM1_REF, div);
+    xil_printf("[netboot] GEM1 reference clock: divider %u (PDI %u) for %u Mb/s (rc %d)\r\n", (unsigned)div,
+               (unsigned)base, speed, (int)st);
+    return st == XST_SUCCESS ? 0 : (int)st;
+#else
+    (void)speed;
+    return 0;
+#endif
 }
 
 int apu_available(void) { return s_ready; }
@@ -89,6 +124,9 @@ int apu_busy(void) { return s_powered; }
 int apu_kill(void) {
     if (!s_ready)
         return -1;
+#ifdef NETBOOT_NO_PM
+    return s_powered ? -1 : 0;
+#endif
     if (!s_powered)
         return 0;
     XStatus fp = XPm_ForcePowerDown(NETBOOT_APP_CORE, REQUEST_ACK_BLOCKING);
@@ -123,6 +161,9 @@ int apu_start(uint64_t entry) {
     }
     if (s_powered && apu_kill() != 0)
         return -2;
+#ifdef NETBOOT_NO_PM
+    return -3;
+#endif
     XStatus st = XPm_RequestWakeUp(NETBOOT_APP_CORE, 1, entry, REQUEST_ACK_BLOCKING);
     if (s_stop == STOP_RST_WARM || s_stop == STOP_RST_COLD) {
         /* The wake set the start address; let the core out of the reset we hold. */
