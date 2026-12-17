@@ -25,6 +25,9 @@
 #include "xil_cache.h"
 
 #define AREA 0x80000000ULL /* DDR_LOW0 */
+#include "../client/nb_client.h"
+extern struct nb_msg_info_t nb_msg_info; /* client/nb_client.c */
+
 #define PARK 0x78001234ULL /* stand-in nb_park address for the direct comparisons */
 
 int old_elf_place(const uint8_t *img, uint64_t size, uint64_t *entry, char *msg, size_t msglen);
@@ -60,6 +63,7 @@ int apu_parked(int32_t *rc) {
 }
 int apu_can_stop(void) { return 1; }
 void nb_park(void) {}
+void nb_aux_fill(struct nb_aux_info_t *info) { memset(info, 0, sizeof(*info)); }
 void Xil_DCacheFlushRange(INTPTR adr, INTPTR len) { (void)adr, (void)len, s_dflush++; }
 void Xil_DCacheFlush(void) {}
 void Xil_ICacheInvalidate(void) { s_icache++; }
@@ -87,6 +91,8 @@ err_t tcp_write(struct tcp_pcb *pcb, const void *p, u16_t len, u8_t fl) {
     return ERR_OK;
 }
 err_t tcp_output(struct tcp_pcb *pcb) { return (void)pcb, ERR_OK; }
+u16_t tcp_sndbuf(struct tcp_pcb *pcb) { return (void)pcb, 8192; }
+u16_t tcp_sndqueuelen(struct tcp_pcb *pcb) { return (void)pcb, 0; }
 err_t tcp_close(struct tcp_pcb *pcb) { return pcb->closed = 1, ERR_OK; }
 void tcp_abort(struct tcp_pcb *pcb) { pcb->closed = 1; }
 void tcp_recved(struct tcp_pcb *pcb, u16_t len) { (void)pcb, (void)len; }
@@ -198,6 +204,8 @@ static int cmd_ident(int argc, char **argv) {
 /* ------------------------------------------------------------ serve */
 struct result {
     int version, acked, verdict, rc;
+    uint64_t bytes_rx, entry;
+    uint32_t body_len;
     char msg[512];
 };
 
@@ -276,6 +284,9 @@ static void run_request(const uint8_t *req, uint64_t n, struct result *r) {
         return;
     }
     r->rc = rep.rc;
+    r->bytes_rx = rep.bytes_rx;
+    r->entry = rep.entry;
+    r->body_len = rep.msg_len;
     snprintf(r->msg, sizeof(r->msg), "%.*s", (int)rep.msg_len, (const char *)s_out + sizeof(rep));
 }
 
@@ -407,12 +418,166 @@ static int cmd_serve(int argc, char **argv) {
     return fails ? 1 : 0;
 }
 
+/* ------------------------------------------------------------ message box */
+static uint8_t s_req[sizeof(struct netboot_req) + NB_MSG_INBOX + 8192];
+
+static uint64_t make_req(uint32_t cmd, uint32_t flags, uint64_t size, uint32_t wait, uint32_t tag, const void *payload,
+                         uint64_t n) {
+    struct netboot_req h;
+    memset(&h, 0, sizeof(h));
+    h.magic = NETBOOT_REQ_MAGIC;
+    h.version = 2;
+    h.cmd = cmd;
+    h.flags = flags;
+    h.elf_size = size;
+    h.max_run_ms = wait;
+    h.reserved = tag;
+    memcpy(s_req, &h, sizeof(h));
+    if (n)
+        memcpy(s_req + sizeof(h), payload, n);
+    return sizeof(h) + n;
+}
+
+/* The reply a waiting request (NETBOOT_F_WAIT) sends once server_poll sees the app's answer. */
+static void finish_wait(struct result *r) {
+    server_poll();
+    struct netboot_rep rep;
+    r->rc = 997;
+    if (s_outlen < sizeof(rep))
+        return;
+    memcpy(&rep, s_out, sizeof(rep));
+    r->rc = rep.rc;
+    r->entry = rep.entry;
+    snprintf(r->msg, sizeof(r->msg), "%.*s", (int)rep.msg_len, (const char *)s_out + sizeof(rep));
+}
+
+static int cmd_msgbox(int argc, char **argv) {
+    nb_host_mem = area();
+    fill(nb_host_mem);
+    server_init();
+    struct result r;
+    int fails = 0;
+    uint64_t n;
+    struct nb_msg_info_t info;
+    msgbox_fill(&info);
+    struct nb_msgbox *box = (struct nb_msgbox *)(uintptr_t)info.box;
+
+    /* an app runs (LOAD_RUN), not yet using the box */
+    uint8_t *q = load_file(arg(argc, argv, "v2"), &n);
+    run_request(q, n, &r);
+    free(q);
+    CHECK("LOAD_RUN starts the app", r.rc == 0 && g_nb.state == NETBOOT_ST_RUNNING && box->magic == NB_MSG_MAGIC);
+    n = make_req(NETBOOT_CMD_MSG, 0, 5, 0, 0, "hello", 5);
+    run_request(s_req, n, &r);
+    CHECK("MSG before open: busy while the app starts", r.verdict == NETBOOT_ACK_BUSY && strstr(r.msg, "not opened"));
+    s_ms += 40000; /* past the grace */
+    run_request(s_req, n, &r);
+    CHECK("MSG before open refused after the grace",
+          r.verdict == NETBOOT_ACK_REJECT && strstr(r.msg, "nb_client_open"));
+
+    struct nb_note nt;
+    CHECK("nb_client_open before the patch fails", nb_client_open() == -1 && nb_client_poll(&nt) == -1);
+    nb_msg_info = info; /* what elfload.c patch_msg_info writes into the placed app */
+    CHECK("nb_client_open", nb_client_open() == 0 && box->app_ready == 1);
+    nb_client_data_buffer((void *)(uintptr_t)0x100000, 4096); /* an app address: NB_PHYS maps it here */
+    CHECK("nothing posted yet", nb_client_poll(&nt) == 0 && nb_client_wait(&nt, 1) == 0);
+    n = make_req(NETBOOT_CMD_MSG, 0, 5, 0, 7, "hello", 5);
+    run_request(s_req, n, &r);
+    CHECK("MSG posted", r.rc == 0 && box->seq == 1 && box->type == NB_NOTE_MSG && box->len == 5 && box->tag == 7 &&
+                            memcmp(box->inbox, "hello", 5) == 0 && r.entry == 1);
+    q = load_file(arg(argc, argv, "msg"), &n); /* netload.py msg "hi there" --tag 3 */
+    run_request(q, n, &r);
+    free(q);
+    CHECK("next MSG busy until the app took it", r.verdict == NETBOOT_ACK_BUSY && box->seq == 1);
+    CHECK("nb_client_poll gets the MSG", nb_client_poll(&nt) == 1 && nt.type == NB_NOTE_MSG && nt.len == 5 &&
+                                             nt.tag == 7 && nt.seq == 1 && memcmp(nt.data, "hello", 5) == 0);
+    nb_client_done(&nt);
+    q = load_file(arg(argc, argv, "msg"), &n);
+    run_request(q, n, &r);
+    free(q);
+    CHECK("netload.py msg posted",
+          r.rc == 0 && box->seq == 2 && box->tag == 3 && box->len == 8 && memcmp(box->inbox, "hi there", 8) == 0);
+    nb_client_wait(&nt, 0);
+    nb_client_done(&nt);
+
+    uint8_t blob[3000];
+    for (unsigned i = 0; i < sizeof(blob); i++)
+        blob[i] = (uint8_t)(i * 7 + 1);
+    n = make_req(NETBOOT_CMD_DATA, 0, sizeof(blob), 0, 9, blob, sizeof(blob));
+    run_request(s_req, n, &r);
+    CHECK("DATA into the app's buffer", r.rc == 0 && box->type == NB_NOTE_DATA && box->len == sizeof(blob) &&
+                                            memcmp(nb_host_mem + 0x100000, blob, sizeof(blob)) == 0);
+    CHECK("nb_client_wait gets the DATA", nb_client_wait(&nt, 0) == 1 && nt.type == NB_NOTE_DATA && nt.tag == 9 &&
+                                              nt.len == sizeof(blob) && (uintptr_t)nt.data == 0x100000);
+    nb_client_done(&nt);
+    n = make_req(NETBOOT_CMD_DATA, 0, 5000, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("DATA larger than the buffer refused", r.verdict == NETBOOT_ACK_REJECT && box->seq == 3);
+
+    n = make_req(NETBOOT_CMD_QUIT, NETBOOT_F_WAIT, 0, 50, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    int waiting = r.rc == 997 && box->type == NB_NOTE_QUIT && box->seq == 4;
+    int got = nb_client_poll(&nt) == 1 && nt.type == NB_NOTE_QUIT; /* the app takes it while the reply waits */
+    nb_client_done(&nt);
+    finish_wait(&r);
+    CHECK("QUIT --ack replies once taken", waiting && got && r.rc == 0 && strstr(r.msg, "taken"));
+
+    /* output: the app writes, the host reads (from the last position), the ring wraps */
+    CHECK("nb_client_send", nb_client_send("answer-1", 8, 0) == 8 && box->out_head == 8);
+    n = make_req(NETBOOT_CMD_RECV, 0, UINT64_MAX, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("RECV the app's output", r.rc == 0 && r.body_len == 8 && strcmp(r.msg, "answer-1") == 0 && r.bytes_rx == 8 &&
+                                       r.entry == 8 && box->out_read == 0);
+    run_request(s_req, n, &r);
+    CHECK("RECV again continues after it", r.rc == 0 && r.body_len == 0 && box->out_read == 8);
+    n = make_req(NETBOOT_CMD_RECV, 0, 8, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("RECV at the end: nothing new", r.rc == 0 && r.body_len == 0 && box->out_read == 8);
+    box->out_read = NB_MSG_OUT - 3; /* the ring wraps */
+    box->out_head = NB_MSG_OUT + 3;
+    memcpy(box->out + NB_MSG_OUT - 3, "abc", 3);
+    memcpy(box->out, "def", 3);
+    n = make_req(NETBOOT_CMD_RECV, 0, NB_MSG_OUT - 3, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("RECV across the ring's end", r.rc == 0 && strcmp(r.msg, "abcdef") == 0 && r.bytes_rx == NB_MSG_OUT + 3);
+    n = make_req(NETBOOT_CMD_RECV, 0, NB_MSG_OUT + 9, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("RECV past what was written refused", r.rc == -1);
+
+    q = load_file(arg(argc, argv, "status"), &n);
+    run_request(q, n, &r);
+    free(q);
+    CHECK("STATUS names the open box", r.rc == 0 && strstr(r.msg, "message box open"));
+
+    /* the app returns: leftover output still drains, notifications are refused, the next run starts closed */
+    nb_client_puts("zz");
+    app_exits();
+    n = make_req(NETBOOT_CMD_RECV, 0, UINT64_MAX, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("RECV drains after the app returned", r.rc == 1 && strcmp(r.msg, "zz") == 0);
+    n = make_req(NETBOOT_CMD_MSG, 0, 1, 0, 0, "x", 1);
+    run_request(s_req, n, &r);
+    CHECK("MSG after the app returned refused", r.verdict == NETBOOT_ACK_REJECT);
+    q = load_file(arg(argc, argv, "rerun2"), &n);
+    run_request(q, n, &r);
+    free(q);
+    CHECK("RERUN unchanged, box reset", r.rc == 0 && box->app_ready == 0 && box->seq == 0 && box->out_head == 0);
+    n = make_req(NETBOOT_CMD_KILL, 0, 0, 0, 0, NULL, 0);
+    run_request(s_req, n, &r);
+    CHECK("KILL unchanged", r.rc == 0 && g_nb.state == NETBOOT_ST_KILLED);
+
+    printf("MSGBOX RESULT fails=%d\n", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 2 && strcmp(argv[1], "ident") == 0)
         return cmd_ident(argc - 2, argv + 2);
     if (argc >= 2 && strcmp(argv[1], "serve") == 0)
         return cmd_serve(argc - 2, argv + 2);
+    if (argc >= 2 && strcmp(argv[1], "msgbox") == 0)
+        return cmd_msgbox(argc - 2, argv + 2);
     fprintf(stderr, "usage: %s ident ELF... | serve k=v...\n", argv[0]);
     return 2;
 }

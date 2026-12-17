@@ -9,6 +9,7 @@ console output stays on the board UART (com0) and is collected by
 
 ```
 src/tool/netboot/
+  netboot_serve.h       INFER mailbox shared with a resident serving app (yolo engine -DYE_SERVE)
   build.sh              builds lwIP 2.2 + Xilinx GEM port for the A78 SDT BSP, then netboot.elf
   netboot_proto.h       wire protocol v2: 64 B request, 48 B ack (before the payload), 48 B reply + text
   netload.py            host client: load | rerun | kill | status (stdlib only); direct TCP on PALIP,
@@ -129,7 +130,7 @@ these board differences, each learned on vek385-3 (skill **vek385netboot**):
 |---|---|---|
 | systest | `/bin/systest` + `become` | `systest-client` only, prompt must be `[vek385-N]` |
 | JTAG | `conn` | the farm host's running hw_server, `connect -url TCP:<host>:3121` |
-| boot image | `~/palboard/BOOT.BIN` | `~/aiehlc/netboot/vek385_netboot.BIN` (rev A), or boot + PLD PDI (`-board-rev b`) |
+| boot image | `~/aiehlc/vek385_2/BOOT.BIN` (T10: `~/aiehlc/t10/t10_n85_{boot,pld}.pdi`) | `~/aiehlc/netboot/vek385_netboot.BIN` (rev A), or boot + PLD PDI (`-board-rev b`) |
 | console | com0 | com3 |
 | supervisor | `build/netboot.elf` | `build/vek385/netboot.elf`, `NETBOOT_DMA_BASE=0xA00000000`, staged as `netboot_vek385.elf` |
 | reset before `device program` | power cycle | power cycle, then PMC `rst -system` (`targets -filter {name =~ "PMC"}` -- exact: `*PMC*` also matches the ASU target) |
@@ -254,6 +255,23 @@ lost later prints `Ethernet link lost` and recovers the same way. `apppaltest
 --netload` re-bootstraps once if `ready` never comes. Test builds that force the
 link down: `NETBOOT_TEST_LINK_DOWN=1|2` (see `build.sh`).
 
+## App mailbox (`MEM_WRITE` / `MEM_READ`, cmd 5 / 6)
+
+`INFER` (the serving mailbox of `netboot_serve.h`, used by the yolo engine's `-DYE_SERVE`) is command 7. It
+was 5 on the yolo branches before they merged the app mailbox commands: a supervisor and an `aie_serve.py`
+from different sides of that merge do not understand each other.
+
+While an app runs, a host can write into and read from **that app's** `nb_mailbox` object and nothing else.
+`netboot_req.reserved` = byte offset in the object, `elf_size` = byte count.
+
+- **Address and size:** the supervisor takes them from the ELF's symbol at load time (`elf_find_mailbox`, at most
+  256 MiB, inside the app area), and clears them when the next app is placed.
+- **Write:** the payload lands there, then the range is cleaned to DDR.
+- **Read:** the 48 B reply (rc 0, `bytes_rx` = count) is followed by the raw bytes.
+- **Rejected at admission:** no running app with a mailbox, or a range outside the object.
+- **Older supervisors** answer rc -1 "unknown command".
+- **User:** `app/kernelonly/magika/web/magika_resident.py` (the magika demo's resident app).
+
 ## Auxiliary app cores (`supervisor/park_aux.S`, `aux.c`)
 
 An app may wake more A78 cores itself (xilpm `RequestWakeUp` works for clusters 1..3 on VEK385_2;
@@ -266,5 +284,66 @@ once the next ELF is placed (measured: it overwrote the next app's memory). So a
 gets it filled at load (`magic` = "NBAX"; the launch line says `aux cores park in the supervisor`), and
 each of its aux cores, when done, empties its private caches and branches to `park` with x0 = its slot:
 it sits there, MMU and caches off, until a later app bumps the slot's `seq` with a new `entry`. Apps
-without the symbol are untouched. Client: `src/APP/multicampose/board/smpcore/` (`smp_start` /
+without the symbol are untouched. Client: `app/kernelonly/multicampose/board/smpcore/` (`smp_start` /
 `smp_join`; it refuses to wake a core when the supervisor has no park).
+
+## Message box: messages and data to a running app (`client/nb_client.h`)
+
+netload can talk to an app that is already running: a resident app keeps its state (a model's KV cache,
+loaded weights) between requests instead of being loaded again per request. The supervisor keeps a
+message box in its own memory (`nb_msgbox.h`, `supervisor/msgbox.c`); an app that links
+`client/nb_client.c` defines `nb_msg_info`, which the supervisor fills at load time like `nb_aux_info`
+(the launch line says `message box linked`). Four more commands, all protocol version 2, none of which
+touches the app core -- LOAD_RUN / RERUN / KILL / STATUS, the watchdog, parking and the bootstrap are
+unchanged, and an app without the symbol is untouched:
+
+| netload | cmd | what the app sees |
+|---|---|---|
+| `msg "text"` / `msg --file f` | MSG 5 | `NB_NOTE_MSG`, the bytes (<= 64 KiB) in the box's inbox |
+| `data blob.bin` | DATA 6 | `NB_NOTE_DATA`, the bytes written into the buffer it registered (`nb_client_data_buffer`) |
+| `quit` | QUIT 7 | `NB_NOTE_QUIT`: return from main (the core parks as usual) |
+| `recv [--follow SEC]` | RECV 8 | -- reads what the app wrote with `nb_client_send` (a 256 KiB ring) |
+
+`--tag N` puts a number in the notification; `--ack` makes the reply wait until the app took it.
+Every app sees one API:
+
+```c
+#include "nb_client.h"                       /* -I src/tool/netboot/client, add nb_client.c */
+if (nb_client_open() == 0) {                 /* -1: JTAG run or older supervisor: run as before */
+    nb_client_data_buffer(buf, sizeof buf);  /* optional, for DATA */
+    struct nb_note n;
+    while (nb_client_wait(&n, 0) > 0 && n.type != NB_NOTE_QUIT) {
+        ... n.type / n.data / n.len / n.tag ...
+        nb_client_done(&n);                  /* the host may post the next one */
+        nb_client_send(reply, len, 0);
+    }
+    nb_client_close();
+}
+```
+
+From Python, `netload.AppChannel(host, via=...)` wraps the same requests: `send(text, tag)`, `data(blob)`,
+`quit()`, `recv(wait_ms)`, `recv_until(marker, timeout_s, on_bytes)`. With `persistent=True` (and `via`) every request
+goes through ONE relay, `ssh <via> netboot_proxy.py --mux` (`netload.ProxyMux`: framed open / data / half-close /
+close, one connection at a time), so a host that talks to a resident app often pays the ssh session once
+(~2 ms per request through the relay on one machine, instead of 0.4-1.2 s for an ssh per request). User:
+`app/kernelonly/qwen/common/web/qwen_web.py --resident`.
+
+Rules the supervisor enforces (each answered in the ack, before any payload): MSG / DATA / QUIT need a
+running app that called `nb_client_open()` (in the first 30 s of a run `busy: the app has not opened the
+message box yet`, so a message sent right after `load` waits for the app's init; later `rejected: no app has
+the message box open`); one
+notification at a time (`busy: the app has not taken notification N yet`, retried by `--wait`, `AppChannel`
+by default); MSG <= 64 KiB, DATA <= the registered buffer. RECV also drains output left after the app
+returned. Every launch resets the box. A resident app still has a max run time: load it with a long
+`--max-run-ms` (apppaltest `--netload-max-run-ms`), end it with `quit` (or `kill`) before loading another.
+
+Measured on palmyra-14 (2026-12-04, `test/nbecho.c`): from the lab host a MSG + RECV round trip is
+**1.1 ms** (200/200 answers right), 1 MB of DATA reaches the app's buffer and is acknowledged in 14 ms (byte sum
+matches); through `--via` each request also pays an ssh session (~1.2 s per round trip, ~0.37 s with an
+`-o ControlMaster` connection), so a host that talks to a resident app often should run next to the board.
+A message sent the moment `load` returned waited for the app's `nb_client_open()` and was answered;
+`quit` ended the app and its core parked; LOAD_RUN / STATUS / RERUN of `nbspin5.elf` on the same supervisor
+behaved as before.
+
+Test app: `test/build.sh echo` -> `build/nbecho.elf` (answers MSG / DATA, ends on QUIT); x86 test of
+supervisor + client together: `test/streamload_x86.sh` (section 3, `MSGBOX RESULT`).

@@ -38,6 +38,10 @@ void tcp_arg(struct tcp_pcb *pcb, void *arg);
 void tcp_recv(struct tcp_pcb *pcb, tcp_recv_fn recv);
 void tcp_err(struct tcp_pcb *pcb, tcp_err_fn err);
 err_t tcp_write(struct tcp_pcb *pcb, const void *dataptr, u16_t len, u8_t apiflags);
+/* send-buffer view used by the MEM_READ pump: the stub never runs out of room */
+#define TCP_SND_QUEUELEN 64
+u16_t tcp_sndbuf(struct tcp_pcb *pcb);
+u16_t tcp_sndqueuelen(struct tcp_pcb *pcb);
 err_t tcp_output(struct tcp_pcb *pcb);
 err_t tcp_close(struct tcp_pcb *pcb);
 void tcp_abort(struct tcp_pcb *pcb);

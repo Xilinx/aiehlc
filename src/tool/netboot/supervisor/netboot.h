@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "netboot_proto.h"
+#include "nb_msgbox.h"
 
 /* Memory map, doc/design/lwip_elf_bootloader.md section 3 (as measured on the
  * board): on the PDI the supervisor was built for, the design's "unused DDR_LOW1" at
@@ -41,6 +42,7 @@ extern uint8_t *nb_host_mem;
 uint64_t nb_now_ms(void);
 
 /* apu.c: the app core, driven through the PLM (xilpm). */
+int apu_gem_clock(unsigned speed); /* NETBOOT_GEM=1: GEM1 reference clock for the link speed */
 int apu_init(void);
 int apu_start(uint64_t entry);
 int apu_kill(void);
@@ -64,10 +66,25 @@ struct nb_aux_info_t {
 void nb_park_aux(void);
 void nb_aux_fill(struct nb_aux_info_t *info);
 
+/* msgbox.c: the message box (nb_msgbox.h). An app that defines `nb_msg_info` (client/nb_client.c) gets it
+ * filled at load; without the symbol nothing changes. */
+void msgbox_reset(void); /* every launch, before the app core starts */
+void msgbox_fill(struct nb_msg_info_t *info);
+int msgbox_is_open(void);
+int msgbox_admit(uint32_t cmd, uint64_t len, uint8_t **dst, uint32_t *retry_ms, char *msg, size_t n);
+uint32_t msgbox_post(uint32_t type, const uint8_t *data, uint64_t len, uint32_t tag);
+int msgbox_acked(uint32_t seq);
+int64_t msgbox_read(uint64_t offset, uint8_t *buf, uint64_t cap, uint64_t *head);
+uint64_t msgbox_read_pos(void);
+void msgbox_describe(char *msg, size_t n);
+
 /* elfload.c */
 int elf_place(const uint8_t *img, uint64_t size, uint64_t *entry, char *msg, size_t msglen);
 int elf_patch_exit(const uint8_t *img, uint64_t size, uint64_t park_addr);
 int elf_patch_aux_info(const uint8_t *img, uint64_t size); /* 1 = the app has nb_aux_info (filled) */
+/* the app's `nb_mailbox` object (address, symbol size), 0 when it has none or it is out of bounds */
+uint64_t elf_find_mailbox(const uint8_t *img, uint64_t size, uint64_t *mbox_size);
+int elf_patch_msg_info(const uint8_t *img, uint64_t size); /* 1 = the app has nb_msg_info (filled) */
 
 /* Streaming placement (elfload.c): LOAD_RUN bytes go straight to their
  * PT_LOAD destination as they arrive. The ELF and program headers are buffered
@@ -114,6 +131,8 @@ int elf_stream_feed(struct nb_stream *s, const uint8_t *data, uint64_t len); /* 
 int elf_stream_finish(struct nb_stream *s, const uint8_t want_sha[32], uint64_t *entry, char *msg, size_t msglen);
 int elf_stream_patch_exit(struct nb_stream *s, uint64_t park_addr);
 int elf_stream_patch_aux_info(struct nb_stream *s);
+uint64_t elf_stream_find_mailbox(struct nb_stream *s, uint64_t *mbox_size);
+int elf_stream_patch_msg_info(struct nb_stream *s);
 /* Before the jump: Xil_DCacheFlushRange over every PT_LOAD, then I-cache invalidate. */
 void elf_stream_sync(struct nb_stream *s);
 
@@ -133,6 +152,7 @@ struct nb_state {
     uint64_t run_start_ms;
     uint32_t timeout_ms;
     uint32_t runs;
+    uint64_t mbox_base, mbox_size; /* the running app's nb_mailbox (MEM_WRITE / MEM_READ window), 0 = none */
 };
 extern struct nb_state g_nb;
 

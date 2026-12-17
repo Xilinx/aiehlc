@@ -7,8 +7,13 @@
 #include "netif/xtopology.h"
 #include "xparameters.h"
 
+#if defined(NETBOOT_GEM) && NETBOOT_GEM == 1 /* T10 m1a1440 (SE11): the PHY is on GEM1 at 0xF1A70000 */
+#define NB_TOPO_GEM_BASE 0xF1A70000UL
+#else
+#define NB_TOPO_GEM_BASE XPAR_XEMACPS_0_BASEADDR
+#endif
 struct xtopology_t xtopology[] = {
-    {XPAR_XEMACPS_0_BASEADDR, xemac_type_emacps},
+    {NB_TOPO_GEM_BASE, xemac_type_emacps},
     {0, xemac_type_unknown},
 };
 

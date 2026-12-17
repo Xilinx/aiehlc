@@ -29,6 +29,7 @@ int nb_stream_prepare(char *msg, size_t msglen) {
         snprintf(msg, msglen, "PLM/IPI unavailable: cannot drive the app core");
         return -10;
     }
+    g_nb.mbox_base = g_nb.mbox_size = 0; /* the old app's mailbox goes with it */
     if (!apu_parked(NULL))
         nb_kill("replaced by a new run");
     if (apu_busy() && !apu_parked(NULL)) {
@@ -47,6 +48,7 @@ static int nb_start(uint64_t entry, uint32_t max_run_ms, int stream, uint64_t el
     g_nb.runs++;
     g_nb.timeout_ms = max_run_ms ? max_run_ms : NB_DEFAULT_TIMEOUT_MS;
     g_nb.app_valid = 1;
+    msgbox_reset(); /* a new run starts with a closed, empty box */
     /* Last supervisor line before the app owns the console: anything printed
      * after the wake interleaves with the app's own output on the shared UART. */
     xil_printf("[netboot] run %u: %s, start app core at 0x%llx (watchdog %u ms) stream=%d elf_size=%llu\r\n",
@@ -80,12 +82,18 @@ int nb_launch(uint32_t max_run_ms, uint32_t *place_ms, char *msg, size_t msglen)
     }
     int patched = elf_patch_exit(NB_PHYS(NB_STAGING_BASE), g_nb.staged_size, (uint64_t)(uintptr_t)nb_park);
     int aux = elf_patch_aux_info(NB_PHYS(NB_STAGING_BASE), g_nb.staged_size);
+    g_nb.mbox_base = elf_find_mailbox(NB_PHYS(NB_STAGING_BASE), g_nb.staged_size, &g_nb.mbox_size);
+    int box = elf_patch_msg_info(NB_PHYS(NB_STAGING_BASE), g_nb.staged_size);
     *place_ms = (uint32_t)(nb_now_ms() - t0);
     size_t n0 = strlen(msg);
     snprintf(msg + n0, msglen - n0, patched ? ", _exit -> park" : ", _exit NOT patched (core stays busy after exit)");
     if (aux) {
         n0 = strlen(msg);
         snprintf(msg + n0, msglen - n0, ", aux cores park in the supervisor");
+    }
+    if (box) {
+        n0 = strlen(msg);
+        snprintf(msg + n0, msglen - n0, ", message box linked");
     }
     return nb_start(entry, max_run_ms, 0, g_nb.staged_size, msg, msglen);
 }
@@ -96,6 +104,8 @@ int nb_launch_streamed(struct nb_stream *s, uint64_t entry, uint32_t max_run_ms,
     uint64_t t0 = nb_now_ms();
     int patched = elf_stream_patch_exit(s, (uint64_t)(uintptr_t)nb_park);
     int aux = elf_stream_patch_aux_info(s);
+    g_nb.mbox_base = elf_stream_find_mailbox(s, &g_nb.mbox_size);
+    int box = elf_stream_patch_msg_info(s);
     elf_stream_sync(s); /* Xil_DCacheFlushRange over every PT_LOAD, then I-cache invalidate */
     *place_ms += (uint32_t)(nb_now_ms() - t0);
     size_t n0 = strlen(msg);
@@ -103,6 +113,15 @@ int nb_launch_streamed(struct nb_stream *s, uint64_t entry, uint32_t max_run_ms,
     if (aux) {
         n0 = strlen(msg);
         snprintf(msg + n0, msglen - n0, ", aux cores park in the supervisor");
+    }
+    if (g_nb.mbox_size) {
+        n0 = strlen(msg);
+        snprintf(msg + n0, msglen - n0, ", mailbox 0x%llx +%llu", (unsigned long long)g_nb.mbox_base,
+                 (unsigned long long)g_nb.mbox_size);
+    }
+    if (box) {
+        n0 = strlen(msg);
+        snprintf(msg + n0, msglen - n0, ", message box linked");
     }
     return nb_start(entry, max_run_ms, 1, s->size, msg, msglen);
 }

@@ -1,0 +1,4 @@
+magika_data.h
+# generated / downloaded beside the app: demo sets, engines, logs (MKS_DEMO) and the model files (MAGIKA_MODEL_DIR)
+demo/
+model/

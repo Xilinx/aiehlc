@@ -32,6 +32,7 @@ import shlex
 import devwatch  # self-watchdog: progress + stall exit (see devwatch.py)
 import hws  # hw_server service (hws.py), used through hwspreflight
 import hwspreflight  # hws preflight before every run (see hwspreflight.py)
+import ssh_pexpect  # key-only ssh check before the run (check_key_login, BATCH_OPTS)
 
 # Configure logging with timestamps so we can see where things get stuck
 logging.basicConfig(
@@ -129,7 +130,10 @@ PALBOARD_SCRIPTS_DIR = f"/proj/xsjsswstaff/{username}/palboard_scripts"
 # vek385-N there, `-board vek385-3` only that one. The farm host already serves
 # hw_server, so xsdb attaches with `connect -url` (HW_SERVER_URL) in both modes.
 # -board-rev b (or VEK385_REV=b) programs rev B's boot + PLD PDI pair, as appvek385.py.
-IS_VEK385 = boardname.lower().startswith("vek385")
+# A T10 board (xc2ve3358, "m1a1440-N"): the VEK385 farm flow with T10's segmented boot + PLD PDI pair
+# (T10_BOOT_PDI / T10_PLD_PDI, default the 8533 all-GMIO pair for the SE11 card, t10_n85: Ethernet on GEM1).
+IS_T10 = boardname.lower().startswith("m1a1440")
+IS_VEK385 = boardname.lower().startswith("vek385") or IS_T10
 # A VEK385_2 in the board farm ("palmyra-N" on its farm host, -board palmyra-14 -host gomphus12): the farm flow of
 # the VEK385 (systest-client bound to the host's board, no `become`, connect -url, PMC reset, the farm hws backend)
 # with VEK385_2's boot image, console and netboot supervisor.
@@ -138,13 +142,16 @@ IS_FARM = IS_VEK385 or IS_FARM_PALMYRA
 BOARD_REV = (_cli.board_rev or os.environ.get("VEK385_REV") or "a").lower()
 if os.environ.get("BOOT_IMAGE"):
     BOOT_IMAGES = [os.environ["BOOT_IMAGE"]]
+elif IS_T10:
+    BOOT_IMAGES = [os.environ.get("T10_BOOT_PDI") or f"/home/{username}/aiehlc/t10/t10_n85_boot.pdi",
+                   os.environ.get("T10_PLD_PDI") or f"/home/{username}/aiehlc/t10/t10_n85_pld.pdi"]
 elif IS_VEK385 and BOARD_REV == "b":
     BOOT_IMAGES = [os.environ.get("VEK385_BOOT_PDI") or f"/home/{username}/aiehlc/vek385revb_boot.pdi",
                    os.environ.get("VEK385_PLD_PDI") or f"/home/{username}/aiehlc/vek385revb_pld.pdi"]
 elif IS_VEK385:
     BOOT_IMAGES = [os.environ.get("VEK385PDI") or f"/home/{username}/aiehlc/netboot/vek385_netboot.BIN"]
 else:
-    BOOT_IMAGES = [f"/home/{username}/palboard/BOOT.BIN"]
+    BOOT_IMAGES = [f"/home/{username}/aiehlc/vek385_2/BOOT.BIN"]  # VEK385_2 (palmyra): the 8533 PDI
 HW_SERVER_URL = os.environ.get("HW_SERVER_URL") or f"TCP:{palip}:3121"
 
 
@@ -155,7 +162,8 @@ def board_matches(found):
     return found == want or found.startswith(want + "-")
 
 
-CONSOLE_PORT = os.environ.get("PAL_CONSOLE") or (os.environ.get("VEK385_CONSOLE", "com3") if IS_VEK385 else "com0")
+CONSOLE_PORT = os.environ.get("PAL_CONSOLE") or (os.environ.get("VEK385_CONSOLE", "com3") if IS_VEK385 and not IS_T10
+                                                   else "com0")  # T10 (m1a1440, SE11): UART0 = com0
 PLM_SETTLE_S = 15 if IS_VEK385 else 5
 #XSDB_ALT_PATH = "/everest/set_vnc_bkup/vnc/t50/es1/tools/Labtools/9999.0/bin/xsdb"
 XSDB_ALT_PATH = "/proj/xbuilds/2025.2_daily_latest/installs/lin64/HEAD/Vitis/bin/xsdb"
@@ -484,7 +492,7 @@ def setup_first_connection(nonreboot=False):
     print(f"[Connection 1] Connecting to {host}...")
 
     # Start SSH with X forwarding
-    child = pexpect.spawn(f"ssh -X {host}", encoding='utf-8', codec_errors='replace', timeout=60)
+    child = pexpect.spawn(f"ssh -o BatchMode=yes -X {host}", encoding='utf-8', codec_errors='replace', timeout=60)
     child.logfile_read = sys.stdout
 
     # Wait for shell prompt
@@ -609,7 +617,7 @@ def setup_second_connection():
     # connect com0), so it needs no X GUI. Dropping -X also avoids the tcsh
     # login-script X11 setup (Xinventory/xauth), which could intermittently
     # stall a second concurrent -X session and hang the prompt wait below.
-    child = pexpect.spawn(f"ssh {host}", encoding='utf-8', codec_errors='replace', timeout=60)
+    child = pexpect.spawn(f"ssh -o BatchMode=yes {host}", encoding='utf-8', codec_errors='replace', timeout=60)
     # Mirror connection 1 so this connection's raw output is visible; otherwise a
     # prompt-wait hang shows nothing after "waiting for shell prompt".
     child.logfile_read = sys.stdout
@@ -735,7 +743,7 @@ def publish_elf_aliases(dest_dir, dest_elf):
         alias_path = os.path.join(dest_dir, alias)
         try:
             subprocess.run(
-                ["ssh", host,
+                ["ssh", *ssh_pexpect.BATCH_OPTS, host,
                  f"cp -f {shlex.quote(dest_elf)} {shlex.quote(alias_path)}"],
                 check=True, capture_output=True, text=True, timeout=60
             )
@@ -764,12 +772,12 @@ def copy_elf_to_remote(local_elf):
     try:
         # Ensure remote directory exists
         subprocess.run(
-            ["ssh", host, f"mkdir -p {dest_dir}"],
+            ["ssh", *ssh_pexpect.BATCH_OPTS, host, f"mkdir -p {dest_dir}"],
             check=True, capture_output=True, text=True, timeout=30
         )
         # SCP the file
         result = subprocess.run(
-            ["scp", local_elf, f"{host}:{dest_elf}"],
+            ["scp", *ssh_pexpect.BATCH_OPTS, local_elf, f"{host}:{dest_elf}"],
             check=True, capture_output=True, text=True, timeout=120
         )
         print(">>> ELF file copied successfully via SCP")
@@ -798,13 +806,18 @@ NETBOOT_READY_TIMEOUT_S = 120
 NETBOOT_BOOTSTRAP_TRIES = 2  # full bootstraps per run when the supervisor comes up without a network
 # Supervisor variant per board: (build dir, NETBOOT_DMA_BASE, name staged on the lab
 # host). /home is shared between the farm hosts, so the variants get distinct names.
-NETBOOT_DMA_BASE = os.environ.get("NETBOOT_DMA_BASE", "0xA00000000") if IS_VEK385 else ""
-NETBOOT_BUILD_DIR = os.path.join(NETBOOT_LOCAL_DIR, "build", "vek385") if IS_VEK385 \
+NETBOOT_DMA_BASE = os.environ.get("NETBOOT_DMA_BASE", "0xA00000000") if IS_VEK385 and not IS_T10 else ""
+NETBOOT_BUILD_DIR = os.path.join(NETBOOT_LOCAL_DIR, "build", "t10" if IS_T10 else "vek385") if IS_VEK385 \
     else os.path.join(NETBOOT_LOCAL_DIR, "build")
-NETBOOT_REMOTE_ELF = "netboot_vek385.elf" if IS_VEK385 else "netboot.elf"
+NETBOOT_REMOTE_ELF = "netboot_t10.elf" if IS_T10 else "netboot_vek385.elf" if IS_VEK385 else "netboot.elf"
+# T10 (m1a1440 with an SE11 card): the PHY is on GEM1 (NETBOOT_GEM=1). NETBOOT_NO_PM=1 is for a PDI that gives the
+# A78s no IPI channel (the first T10 PDIs, PS_GEN_IPI0_ENABLE=0: every xilpm call blocks): the supervisor is then
+# built without the PLM and the bootstrap starts the cores over JTAG (t10_park_cores).
+NETBOOT_NO_PM = os.environ.get("NETBOOT_NO_PM", "") if IS_T10 else ""
+NETBOOT_GEM = os.environ.get("NETBOOT_GEM", "1") if IS_T10 else ""
 # One persistent ssh connection to the lab host, reused by every netload ssh/scp:
 # a fresh connection costs 0.55-0.85 s here, a multiplexed one a few tens of ms.
-SSH_MUX = ["-o", "ControlMaster=auto", "-o", "ControlPersist=4h", "-o", f"ControlPath=/tmp/apppal-{username}-%C"]
+SSH_MUX = [*ssh_pexpect.BATCH_OPTS, "-o", "ControlMaster=auto", "-o", "ControlPersist=4h", "-o", f"ControlPath=/tmp/apppal-{username}-%C"]
 
 
 def ensure_netboot_built():
@@ -824,7 +837,8 @@ def ensure_netboot_built():
         return
     why = "missing" if not os.path.isfile(elf) else "older than its sources"
     print(f"[netload] netboot.elf {why}: building it (src/tool/netboot/build.sh)...")
-    env = dict(os.environ, NETBOOT_OUT=NETBOOT_BUILD_DIR, NETBOOT_DMA_BASE=NETBOOT_DMA_BASE)
+    env = dict(os.environ, NETBOOT_OUT=NETBOOT_BUILD_DIR, NETBOOT_DMA_BASE=NETBOOT_DMA_BASE, NETBOOT_NO_PM=NETBOOT_NO_PM,
+               NETBOOT_GEM=NETBOOT_GEM)
     with devwatch.quiet(1800 + 60, "building netboot.elf"):
         r = subprocess.run(["bash", os.path.join(NETBOOT_LOCAL_DIR, "build.sh")], capture_output=True, text=True,
                            timeout=1800, env=env)
@@ -1033,14 +1047,46 @@ def netboot_park_app_core(park_addr):
             child.close(force=True)
 
 
-def netboot_park_symbol():
-    """Address of nb_park in the staged supervisor ELF (local build)."""
+def netboot_park_symbol(name="nb_park"):
+    """Address of nb_park (or another text symbol) in the staged supervisor ELF (local build)."""
     elf = os.path.join(NETBOOT_BUILD_DIR, "netboot.elf")
     out = subprocess.run(["nm", elf], capture_output=True, text=True, check=True).stdout
-    m = re.search(r"^([0-9a-fA-F]+) T nb_park$", out, re.M)
+    m = re.search(rf"^([0-9a-fA-F]+) T {name}$", out, re.M)
     if not m:
-        raise RuntimeError(f"nb_park not found in {elf}")
+        raise RuntimeError(f"{name} not found in {elf}")
     return int(m.group(1), 16)
+
+
+T10_AUX_CORES = ["#1.0", "#1.1", "#2.0", "#2.1", "#3.0", "#3.1"]
+
+
+def t10_park_cores(conn1, ip):
+    """T10 bootstrap (no PLM): start A78 #0.1 in nb_park and #1.0 .. #3.1 in nb_park_aux (x0 = slot) over JTAG.
+    Each core: select, stop, rst -proc (a clean EL3 reset state, MMU off), pc, x0, con."""
+    try:
+        cores = [("#0.1", netboot_park_symbol("nb_park"), 0)]
+        aux = netboot_park_symbol("nb_park_aux")
+        cores += [(c, aux, i) for i, c in enumerate(T10_AUX_CORES)]
+        for name, pc, x0 in cores:
+            xsdb_run(conn1, f'targets -set -nocase -filter {{name =~ "*A78*{name}*"}}', 30, f"select A78 {name}")
+            xsdb_run(conn1, "catch {stop}", 30)
+            xsdb_run(conn1, "catch {rst -proc}", 30, f"rst -proc ({name})")
+            xsdb_run(conn1, "catch {stop}", 30)
+            xsdb_run(conn1, f"rwr pc 0x{pc:x}", 30, f"pc ({name})")
+            xsdb_run(conn1, f"rwr x0 {x0}", 30, f"x0 ({name})")
+            xsdb_run(conn1, "con", 30, f"continue ({name})")
+        print(f"[netload] t10: A78 #0.1 parked at nb_park, {len(T10_AUX_CORES)} aux cores at nb_park_aux 0x{aux:x}",
+              flush=True)
+        xsdb_run(conn1, 'targets -set -nocase -filter {name =~ "*A78*#0.0*"}', 30, "select A78 #0.0")
+    except (RuntimeError, subprocess.CalledProcessError, pexpect.ExceptionPexpect) as e:
+        print(f"\n[ERROR] t10: JTAG park of the A78 cores failed: {e}")
+        return False
+    time.sleep(0.5)
+    st_rc, st = netload_remote(["status", "--host", ip, "--connect-timeout", "3"], timeout=30)
+    if st_rc != 0:
+        print(f"\n[ERROR] t10: supervisor stopped answering after the park ({st.strip().splitlines()[-1] if st else 'no answer'})")
+        return False
+    return True
 
 
 def vek385_park_app_core(conn1, ip):
@@ -1199,7 +1245,7 @@ def netboot_bootstrap(why, ip, load_argv, collected):
         if not download_elf_and_continue(conn1, netboot_stage_supervisor()):
             return conn1, conn2, th, False
         if drain_until("[netboot] ready", NETBOOT_READY_TIMEOUT_S, collected):
-            if IS_FARM and not vek385_park_app_core(conn1, ip):
+            if IS_FARM and not (t10_park_cores(conn1, ip) if IS_T10 and NETBOOT_NO_PM else vek385_park_app_core(conn1, ip)):
                 return conn1, conn2, th, False
             rc, out = netload_remote(load_argv, live=True)
             if rc != 2:
@@ -1392,6 +1438,14 @@ def main():
         return
     if args.hws:
         sys.exit(hws_passthrough(args))
+    if not IS_FARM:
+        # The lab host's hws (and everything after it) needs key-only ssh: check it once, so a
+        # refused key stops here instead of prompting for a password per ssh/scp call. A farm
+        # host takes the key only once hws holds its board: _farm_ssh_access, after the preflight.
+        ok, msg = ssh_pexpect.check_key_login(host)
+        if not ok:
+            print(f"Error: {msg}")
+            sys.exit(hws.RC_UNREACHABLE)
     if args.no_lock:
         print("[devlock] WARNING: --no-lock, not serialising with other runs on this device")
         with _watchdog(args, None):
@@ -1480,24 +1534,48 @@ def hws_need_jtag(why):
         return False
 
 
+def _farm_ssh_access(pf):
+    """A farm host takes our key only while we hold its board through systest (skill
+    farmsshhold). Assume the board is held (the usual case between runs): check the key once,
+    and only if it is refused make hws take the hold, then wait for the key. A board held by
+    someone else fails there. Exits on failure (never a password prompt: every ssh/scp of
+    the run is BatchMode)."""
+    up = (lambda: pf.need_jtag("the farm host refuses our key")) if pf else None
+    try:
+        ok, msg = ssh_pexpect.ensure_key_login(host, bring_up=up)
+    except hwspreflight.PreflightError as e:
+        print(f"\n{e.msg}")
+        print("=" * 60 + "\nTest FAILED (hws preflight)\n" + "=" * 60)
+        sys.exit(e.rc)
+    if not ok:
+        print(f"Error: {msg}")
+        sys.exit(hws.RC_UNREACHABLE)
+
+
 def _run_with_preflight(args, lk):
     """hws preflight (inside the lock), the run, then palmyra full mode's hws up."""
     global _preflight
     if args.skip_preflight:
         print("[hws] --skip-preflight: not checking hw_server")
+        if IS_FARM:
+            _farm_ssh_access(None)
         return _main(args)
     pf = hwspreflight.Preflight(palip, HWS_TYPE, lock=lk, smoke=lambda: hws_smoke(args),
                                 max_restarts=args.hws_restarts, quiet=devwatch.quiet)
     mode = preflight_mode(args)
-    print(f"[hws] preflight ({HWS_TYPE}, {mode}) on {palip}")
+    deferred = mode == hwspreflight.NETLOAD and not args.hws_eager
+    if not deferred:  # a deferred netload run touches hws only when it needs to (JTAG / a refused key)
+        print(f"[hws] preflight ({HWS_TYPE}, {mode}) on {palip}")
     try:
-        pf.before_run(mode, defer_netload=not args.hws_eager)
+        pf.before_run(mode, defer_netload=deferred)
     except hwspreflight.PreflightError as e:
         print(f"\n{e.msg}")
         print("=" * 60 + "\nTest FAILED (hws preflight)\n" + "=" * 60)
         sys.exit(e.rc)
     _preflight = pf
     try:
+        if IS_FARM:
+            _farm_ssh_access(pf)
         return _main(args)
     finally:
         _preflight = None

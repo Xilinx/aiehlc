@@ -157,7 +157,9 @@ int elf_place(const uint8_t *img, uint64_t size, uint64_t *entry, char *msg, siz
 }
 
 /* The placed address of symbol `name` (exact match), or 0. */
-static uint64_t find_sym(const struct elf_src *src, const char *name) {
+static uint64_t find_sym_sz(const struct elf_src *src, const char *name, uint64_t *size);
+static uint64_t find_sym(const struct elf_src *src, const char *name) { return find_sym_sz(src, name, NULL); }
+static uint64_t find_sym_sz(const struct elf_src *src, const char *name, uint64_t *size) {
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)src_at(src, 0, sizeof(Elf64_Ehdr));
     if (!eh || eh->e_shoff == 0 || eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > src->size)
         return 0;
@@ -177,8 +179,11 @@ static uint64_t find_sym(const struct elf_src *src, const char *name) {
             return 0;
         for (uint64_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Sym); k++)
             if (sym[k].st_name < st->sh_size && st->sh_size - sym[k].st_name >= nl &&
-                memcmp(strs + sym[k].st_name, name, nl) == 0)
+                memcmp(strs + sym[k].st_name, name, nl) == 0) {
+                if (size)
+                    *size = sym[k].st_size;
                 return sym[k].st_value;
+            }
     }
     return 0;
 }
@@ -193,6 +198,39 @@ static int patch_aux_info(const struct elf_src *src) {
     memcpy((void *)NB_PHYS(a), &info, sizeof info);
     Xil_DCacheFlushRange((INTPTR)NB_PHYS(a), sizeof info);
     return 1;
+}
+
+/* The app's mailbox for MEM_WRITE / MEM_READ: an object `nb_mailbox` wholly inside the app area. */
+static uint64_t find_mailbox(const struct elf_src *src, uint64_t *mbox_size) {
+    uint64_t n = 0;
+    const uint64_t a = find_sym_sz(src, "nb_mailbox", &n);
+    *mbox_size = 0;
+    if (!a || !n || n > NETBOOT_MBOX_MAX || a < 0x100000ULL || a + n > NB_APP_LIMIT)
+        return 0;
+    *mbox_size = n;
+    return a;
+}
+
+uint64_t elf_find_mailbox(const uint8_t *img, uint64_t size, uint64_t *mbox_size) {
+    struct elf_src src = {img, NULL, size};
+    return find_mailbox(&src, mbox_size);
+}
+
+/* Fill the app's `nb_msg_info` (client/nb_client.c) when it has one: where the message box is. */
+static int patch_msg_info(const struct elf_src *src) {
+    const uint64_t a = find_sym(src, "nb_msg_info");
+    if (!a || (a & 7) || a + sizeof(struct nb_msg_info_t) > NB_APP_LIMIT)
+        return 0;
+    struct nb_msg_info_t info;
+    msgbox_fill(&info);
+    memcpy((void *)NB_PHYS(a), &info, sizeof info);
+    Xil_DCacheFlushRange((INTPTR)NB_PHYS(a), sizeof info);
+    return 1;
+}
+
+int elf_patch_msg_info(const uint8_t *img, uint64_t size) {
+    struct elf_src src = {img, NULL, size};
+    return patch_msg_info(&src);
 }
 
 int elf_patch_aux_info(const uint8_t *img, uint64_t size) {
@@ -442,6 +480,16 @@ int elf_stream_patch_exit(struct nb_stream *s, uint64_t park_addr) {
 int elf_stream_patch_aux_info(struct nb_stream *s) {
     struct elf_src src = {NULL, s, s->size};
     return patch_aux_info(&src);
+}
+
+uint64_t elf_stream_find_mailbox(struct nb_stream *s, uint64_t *mbox_size) {
+    struct elf_src src = {NULL, s, s->size};
+    return find_mailbox(&src, mbox_size);
+}
+
+int elf_stream_patch_msg_info(struct nb_stream *s) {
+    struct elf_src src = {NULL, s, s->size};
+    return patch_msg_info(&src);
 }
 
 void elf_stream_sync(struct nb_stream *s) {

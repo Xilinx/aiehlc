@@ -1,0 +1,265 @@
+<!doctype html>
+<!-- Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+     SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en"><head><meta charset="utf-8"><title>magika file scan on VEK385 (AIE)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#1d1f21;--panel:#16181a;--fg:#e8e8e8;--mut:#9b9b9b;--acc:#10a37f;--bad:#e4572e;--warn:#e6c229;--line:#2c2f33}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif;display:flex;height:100vh}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+header{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header b{font-size:16px}.tag{font-size:12px;color:var(--mut);border:1px solid #444;border-radius:10px;padding:1px 8px}
+#ctl{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+#ctl select,#ctl input[type=text],#ctl input[type=number]{background:#2a2a2a;color:var(--fg);border:1px solid #444;border-radius:6px;padding:4px 6px}
+#ctl input[type=text]{width:300px}#ctl input[type=number]{width:80px}
+button{background:var(--acc);color:#fff;border:none;border-radius:8px;padding:6px 14px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+#sum{padding:8px 18px;display:flex;gap:10px;flex-wrap:wrap}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px;min-width:120px}
+.card .v{font-size:20px;font-weight:600}.card .k{font-size:11px;color:var(--mut)}
+#tblwrap{flex:1;overflow:auto;padding:0 18px 18px}
+table{width:100%;border-collapse:collapse;font-size:13px}th{position:sticky;top:0;background:var(--bg);text-align:left;color:var(--mut);font-weight:500;border-bottom:1px solid #444;padding:5px 6px;cursor:pointer}
+td{padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.trick td{background:rgba(230,194,41,.08)}tr.miss td{background:rgba(228,87,46,.12)}
+.ok{color:var(--acc);font-weight:700}.no{color:var(--bad);font-weight:700}.mut{color:var(--mut)}
+.lab{font-family:ui-monospace,Menlo,Consolas,monospace}
+.flag{font-size:11px;color:#111;background:var(--warn);border-radius:4px;padding:0 5px;margin-left:6px;white-space:nowrap}
+.conf{display:inline-block;width:48px;height:6px;background:#333;border-radius:3px;vertical-align:middle;margin-left:4px;overflow:hidden}.conf i{display:block;height:100%;background:var(--acc)}
+#side{width:600px;background:var(--panel);border-left:1px solid var(--line);padding:12px 14px;overflow-y:auto;font-size:13px}
+#side h3{margin:6px 0 8px;font-size:14px}.sub{color:var(--mut);font-size:12px}
+.kv{width:100%;border-collapse:collapse}.kv td{border-bottom:1px solid #26292c;padding:3px 2px}.kv td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.bar{height:14px;background:#2a2a2a;border-radius:4px;overflow:hidden;margin:2px 0 8px;position:relative}.bar i{display:block;height:100%}
+.bar span{position:absolute;left:6px;top:-1px;font-size:11px;color:#fff;text-shadow:0 1px 1px #000}
+#log{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;white-space:pre-wrap;color:#b8b8b8;max-height:240px;overflow:auto;background:#0f1012;border-radius:6px;padding:6px}
+#prog{padding:8px 18px;border-bottom:1px solid var(--line);display:none}
+#phases{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.ph{font-size:11px;border:1px solid #444;border-radius:10px;padding:1px 8px;color:var(--mut)}
+.ph.on{border-color:var(--acc);color:var(--fg);animation:pulse 1s infinite}.ph.ok{border-color:#2c6;color:#8d8}
+@keyframes pulse{50%{background:rgba(16,163,127,.25)}}
+.pb{height:10px;background:#2a2a2a;border-radius:5px;overflow:hidden;position:relative}
+.pb i{display:block;height:100%;width:0;background:linear-gradient(90deg,#1f6f8b,#10a37f);transition:width .08s linear}
+.pb.ind i{width:30%!important;position:absolute;animation:slide 1.1s infinite linear}@keyframes slide{from{left:-30%}to{left:100%}}
+#flip{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#flipname{color:#7fd}#flipcnt{color:var(--mut);margin-left:8px}
+tr.new td{animation:flash 1.2s}@keyframes flash{from{background:rgba(16,163,127,.35)}}
+#hero{background:linear-gradient(160deg,#0f2a24,#16181a 70%);border:1px solid #1f5f4f;border-radius:10px;padding:10px 12px 12px;margin-bottom:12px}
+#hero .hk{font-size:12px;color:#9fd;letter-spacing:.3px}
+#hero .hv{font-size:46px;font-weight:800;color:#2fe0a8;line-height:1.05;font-variant-numeric:tabular-nums;text-shadow:0 0 18px rgba(47,224,168,.35)}
+#hero .hu{font-size:16px;font-weight:600;color:#9fd}
+.ctx{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;margin:8px 0 4px}.ctx div{font-size:12px;color:var(--mut)}.ctx b{color:var(--fg);font-size:14px}
+.cmp{margin-top:8px}.cmp .r{display:flex;align-items:center;gap:6px;font-size:11px;margin:3px 0}.cmp .r .n{width:88px;color:var(--mut);flex:none}
+.cmp .r .b{flex:1;height:12px;background:#24272a;border-radius:3px;overflow:hidden}.cmp .r .b i{display:block;height:100%;background:#1f6f8b}
+.cmp .r.cur .b i{background:#2fe0a8}.cmp .r .v{width:78px;text-align:right;font-variant-numeric:tabular-nums;flex:none}
+#hero .tops{margin-top:8px}#hero .tl{font-size:46px;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}#hero .tk{color:#9fd;font-size:46px}#hero .tv{color:#2fe0a8}
+#hero .tops .big{font-size:30px;font-weight:800;color:#7fd;line-height:1.05;font-variant-numeric:tabular-nums}
+#hero .tops .pk{font-size:13px;color:var(--mut)}#hero .tops .pct{font-size:26px;font-weight:800;color:#e6c229;line-height:1.05}
+#hero .pcts{font-size:12px;color:var(--mut);margin-top:4px;line-height:1.5}#hero .pcts b{color:var(--fg)}
+#drop{border:1px dashed #555;border-radius:8px;padding:4px 10px;color:var(--mut)}#drop.hot{border-color:var(--acc);color:var(--fg)}
+</style></head><body>
+<div id="main">
+ <header><b>magika file-type scan</b><span class="tag">standard_v3_3 · 214 types · int8 conv on the AIE + A78 prefix / tail</span>
+  <span class="tag" id="boardtag">board</span><span class="tag" id="restag">board app: not loaded</span><button id="release" style="display:none;padding:2px 10px;background:#555">release board</button><span class="tag" id="st">idle</span></header>
+ <div id="ctl">
+  <label>source <select id="src"><option value="C">demo C: tricky files</option><option value="A">demo A: magika test files (labelled)</option>
+   <option value="B">demo B: everyday files of this machine</option><option value="D">demo D: 1000 stress files (renamed, no extension, truncated, tiny, mixed)</option><option value="all">all demo sets</option>
+   <option value="dir">a directory on the server…</option><option value="upload">upload files or archives…</option></select></label>
+  <input type="text" id="dir" placeholder="/path/on/the/server" style="display:none">
+  <label id="drop" style="display:none" title=".zip, .tar, .tar.gz/.tgz, .tar.bz2, .tar.xz are expanded and every member is scanned">drop files or archives here or <input type="file" id="up" multiple></label>
+  <label title="the board type; each has its own engines (meshes)">device <select id="device"></select></label>
+  <label>mesh <select id="mesh"></select></label>
+  <label title="after the scan the board repeats the same files this many times to measure steady-state files/s (0: off)">steady files <input type="number" id="steady" value="4960" min="0" step="62"></label>
+  <button id="go">Scan on the board</button>
+  <label class="sub" title="load the board app once per mesh and keep it running; each scan moves only the byte ids in and the labels out (the board stays locked until released or idle)"><input type="checkbox" id="resident" checked> resident board app</label>
+  <label class="sub" title="replay the board's per-file results over >= 1.5 s so the eye can follow (the board itself labels a batch in a few ms)"><input type="checkbox" id="slowrep"> slow replay</label>
+  <label class="sub" title="local comparison: after the board answers, also run official magika 0.6.3 and the numpy fp32 reference on this host (x86) on the same files"><input type="checkbox" id="compare"> compare with official magika (x86)</label>
+  <label class="sub"><input type="checkbox" id="onlybad"> only differences / traps</label>
+ </div>
+ <div id="prog"><div id="phases"></div><div class="pb" id="pb"><i id="pbf"></i></div>
+  <div id="flip"><span id="fliplab">scanning:</span> <b id="flipname"></b><span id="flipcnt"></span></div><div id="flipnote" class="sub"></div></div>
+ <div id="sum"></div>
+ <div id="tblwrap"><table id="tbl"><thead><tr><th data-k="name">file</th><th data-k="ext">ext</th><th data-k="board">board label</th><th data-k="board_score">conf.</th>
+  <th data-k="official">official magika</th><th>=</th><th data-k="truth">ground truth</th><th data-k="how">how</th><th data-k="size">bytes</th></tr></thead><tbody></tbody></table>
+  <p class="sub" id="hint">Pick a source and press "Scan on the board". The page links one small object with the files' 2 KB byte-id
+  features into the prebuilt board ELF, runs it with netload on the board (one scan at a time); with "compare" it also
+  compares every label with official magika 0.6.3 on x86. Files under 8 bytes (or under 8 bytes after whitespace stripping) and empty files get
+  magika's rule label on the host, as in the official tool.</p></div>
+</div>
+<div id="side">
+ <div id="hero"><div class="hk" id="herok">Steady throughput on the AIE</div>
+  <div class="hv"><span id="herov">–</span> <span class="hu">files/s</span></div>
+  <div class="tops" id="herotops"></div><div class="pcts" id="heropcts"></div>
+  <div class="sub" id="herosub">no measurement yet</div><div class="ctx" id="heroctx"></div>
+  <div class="cmp" id="x86cmp"></div><div class="cmp" id="strip"></div></div>
+ <h3>Performance <span class="sub" id="pmesh"></span></h3>
+ <div class="sub">board-side numbers from the console (A78 timer, AIE core cycle stamps); latency is host wall time.</div>
+ <table class="kv" id="perf"><tr><td class="sub">no scan yet</td><td></td></tr></table>
+ <h3>Where the time goes (steady state, per file)</h3>
+ <div id="split" class="sub">-</div>
+ <h3>Board console</h3>
+ <div id="log"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);let INFO={},RES=null,SORT=null;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// ---- device + mesh: each device has its own engines (GET /api/info devices.<d>.meshes) and its own board ----
+const SEENBY={};const dev=()=>$('device').value||INFO.device||'palmyra';const seen=(d)=>SEENBY[d||dev()]||(SEENBY[d||dev()]={});
+const devMeshes=()=>((INFO.devices||{})[dev()]||{meshes:INFO.meshes||[]}).meshes;
+function fillMeshes(){const D=(INFO.devices||{})[dev()]||{meshes:[],mesh:null,board:null,resident:false},sel=$('mesh');sel.innerHTML='';
+ for(const m of D.meshes){const o=document.createElement('option');o.value=o.textContent=m;if(m==D.mesh)o.selected=true;sel.appendChild(o)}
+ if(!D.meshes.length){const o=document.createElement('option');o.value='';o.textContent='no engines built';sel.appendChild(o)}
+ $('boardtag').textContent='board: '+(D.board||'not configured');$('resident').disabled=!D.resident;if(!D.resident)$('resident').checked=false;
+ $('go').disabled=!D.meshes.length||!D.board;const m=sel.value;if(m)$('steady').step=31*(+m.split('x')[0]);hero(m||'-',m?seen()[m]:null,false)}
+fetch('/api/info').then(r=>r.json()).then(i=>{INFO=i;
+ for(const [d,D] of Object.entries(i.devices||{palmyra:{meshes:i.meshes,mesh:i.mesh,board:i.board,resident:true}})){const o=document.createElement('option');o.value=d;
+  o.textContent=d+(D.meshes.length?` (${D.meshes.length} mesh${D.meshes.length>1?'es':''})`:' (no engines)')+(D.board?'':' (no board)');if(d==(i.device||'palmyra'))o.selected=true;$('device').appendChild(o)}
+ for(const k of ['A','B','C','D'])for(const o of $('src').options)if(o.value==k)o.textContent+=` (${i.sets[k].n})`;
+ fillMeshes();resTag(i.resident);});
+$('device').onchange=()=>fillMeshes();
+$('src').onchange=()=>{$('dir').style.display=$('src').value=='dir'?'':'none';$('drop').style.display=$('src').value=='upload'?'':'none'};
+$('mesh').onchange=()=>{const m=$('mesh').value;$('steady').step=31*(+m.split('x')[0]);hero(m,seen()[m],false)};
+let FILES=[];$('up').onchange=e=>{FILES=[...e.target.files];$('st').textContent=FILES.length+' file(s) chosen'};
+const dz=$('drop');dz.ondragover=e=>{e.preventDefault();dz.classList.add('hot')};dz.ondragleave=()=>dz.classList.remove('hot');
+dz.ondrop=e=>{e.preventDefault();dz.classList.remove('hot');FILES=[...e.dataTransfer.files];$('st').textContent=FILES.length+' file(s) dropped'};
+const b64=f=>new Promise((ok,ko)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]||'');r.onerror=ko;r.readAsDataURL(f)});
+function log(t){const l=$('log');l.textContent+=t+'\n';l.scrollTop=1e9}
+const MACF=332922880;
+// the AIE clock (GHz) and the cores of the whole array of the selected device (/api/info devices.<d>)
+function arrOf(){const D=(INFO.devices||{})[dev()]||{};return {clk:D.clock_ghz||1.0,cores:D.cores||144}}
+function topsOf(mesh,sd){const {clk,cores}=arrOf(),[r,c]=mesh.split('x').map(Number),fps=sd.files_per_s,ach=fps*MACF*2/1e12,peak=r*c*512*2*clk/1e3,full=cores*512*2*clk/1e3;
+ return {ach,peak,full,e2e:100*ach/peak,core:sd.aie_pct_mesh_peak,arr:100*ach/full}}
+function heroTops(mesh,sd){if(!sd||!sd.files_per_s){$('herotops').innerHTML=`<div class="tl"><span class="tk">PEAK:</span> <span class="tv">— TOPS</span></div><div class="tl"><span class="tk">PERF:</span> <span class="tv">— TOPS</span> <span class="tv" style="color:#e6c229">—% OF PEAK</span></div><div class="pk">filled from the steady pass of the next scan on ${mesh}</div>`;$('heropcts').innerHTML='';return}const t=topsOf(mesh,sd);
+ const [r,c]=mesh.split('x').map(Number),tiles=r*c,fps=Math.round(sd.files_per_s).toLocaleString();
+ $('herotops').innerHTML=`<div class="tl"><span class="tk">PEAK:</span> <span class="tv">${t.peak.toFixed(1)} TOPS</span></div>
+  <div class="pk">${tiles} AIE tiles (${r}×${c}) × 512 int8 MAC/cycle × 2 ops × ${arrOf().clk.toFixed(2)} GHz</div>
+  <div class="tl"><span class="tk">PERF:</span> <span class="tv">${t.ach.toFixed(1)} TOPS</span> <span class="tv" style="color:#e6c229">${t.e2e.toFixed(1)}% OF PEAK</span></div>
+  <div class="pk">end to end: ${fps} files/s (steady) × 332.9 M MAC/file × 2 ops/MAC; % OF PEAK = ${t.ach.toFixed(1)} / ${t.peak.toFixed(1)} TOPS</div>`;
+ $('heropcts').innerHTML=`AIE-core % of the mesh peak (core cycles per file, from the log): <b>${t.core!=null?t.core.toFixed(1)+' %':'-'}</b> · % of the full ${arrOf().cores}-tile array (${t.full.toFixed(1)} TOPS): <b>${t.arr.toFixed(1)} %</b><br>real conv MACs only (508 × 512 × 1280 per file), prefix not counted; AIE clock ${arrOf().clk.toFixed(2)} GHz on ${dev()}`}
+// ---- hero: steady files/s, all figures from the board's MKS STEADY line (and x86_bench.json, measured on this host) ----
+let HERO_ANIM=null; // steady passes measured by scans on this page, per device (SEENBY; nothing before a scan)
+function hero(mesh,sd,fresh,nosteady){const v=$('herov');if(HERO_ANIM)cancelAnimationFrame(HERO_ANIM);
+ if(!sd||!sd.files_per_s){v.textContent='—';$('herok').textContent=`Steady throughput on the AIE (${mesh})`;$('herosub').textContent=nosteady?'this scan had no steady pass (steady files = 0): no throughput numbers':'not measured yet: the numbers come from the steady pass of a scan on this page';$('heroctx').innerHTML='';heroTops(mesh,null);strip(mesh);x86cmp(null);return}
+ const fps=sd.files_per_s,t0=performance.now(),D=fresh?1600:0;
+ const step=()=>{const k=D?Math.min(1,(performance.now()-t0)/D):1,e=1-Math.pow(1-k,3);v.textContent=Math.round(fps*e).toLocaleString();if(k<1)HERO_ANIM=requestAnimationFrame(step)};step();
+ $('herok').textContent=`Steady throughput on the AIE (${mesh}, ${sd.host_cores||7} A78 host cores)`;
+ $('herosub').textContent=`${Math.round(sd.slots||sd.files).toLocaleString()} files through the whole pipeline (prefix + AIE conv + tail), measured on the board${sd.measured?' · '+sd.measured:''}`;
+ const us=x=>(1000*x).toFixed(1)+' µs',mph=fps*3600/1e6;
+ $('heroctx').innerHTML=`<div>AIE time per file<br><b>${us(sd.aie_ms_per_file)}</b></div><div>wall time per file<br><b>${(1e6/fps).toFixed(1)} µs</b></div>
+  <div>AIE % of the ${mesh} mesh peak<br><b>${sd.aie_pct_mesh_peak.toFixed(1)} %</b></div><div>files per hour<br><b>≈ ${mph>=10?Math.round(mph):mph.toFixed(1)} million</b></div>
+  <div>1 million files in<br><b>${(1e6/fps).toFixed(1)} s</b></div><div>1 billion files in<br><b>${(1e9/fps/3600).toFixed(1)} h</b></div>`;
+ heroTops(mesh,sd);x86cmp(fps,mesh);strip(mesh)}
+function x86cmp(fps,mesh){const x=INFO.x86;if(!x||!fps){$('x86cmp').innerHTML='';return}const xf=x.files_per_s_median,m=Math.max(fps,xf);
+ $('x86cmp').innerHTML=`<div class="sub">vs official magika on x86, measured on ${esc(x.host)}: ${esc(x.cpu)}, 1 process, onnxruntime default threads (${x.logical_cpus} logical CPUs, shared host, load ${x.loadavg_1min_before.toFixed(0)}), ${x.files} demo files, median of ${x.reps}</div>
+  <div class="r cur"><span class="n">AIE ${mesh}</span><span class="b"><i style="width:${100*fps/m}%"></i></span><span class="v">${Math.round(fps).toLocaleString()}</span></div>
+  <div class="r"><span class="n">x86 magika</span><span class="b"><i style="width:${100*xf/m}%;background:#8a6d3b"></i></span><span class="v">${Math.round(xf).toLocaleString()}</span></div>
+  <div class="sub">${(fps/xf).toFixed(0)}× the x86 rate (board: steady state, same files repeated; x86: identify_paths over the set)</div>`}
+function strip(mesh){const S=seen(),ms=[...new Set([...devMeshes(),...Object.keys(S)])].sort((a,b)=>{const p=s=>s.split('x').map(Number);const [a1,a2]=p(a),[b1,b2]=p(b);return a1*a2-b1*b2||a1-b1});
+ const m=Math.max(1,...ms.map(k=>S[k]?S[k].files_per_s:0));
+ $('strip').innerHTML='<div class="sub">steady files/s per mesh, measured by scans on this page (— = not scanned yet) · achieved / peak TOPS · end-to-end % · AIE-core %</div>'+ms.map(k=>`<div class="r ${k==mesh?'cur':''}"><span class="n">${k} (${k.split('x').reduce((a,b)=>a*b,1)} tiles)</span><span class="b"><i style="width:${S[k]?100*S[k].files_per_s/m:0}%"></i></span><span class="v">${S[k]?Math.round(S[k].files_per_s).toLocaleString():'—'}</span><span class="v" style="width:150px">${S[k]?(()=>{const t=topsOf(k,S[k]);return `${t.ach.toFixed(1)} / ${t.peak.toFixed(1)} TOPS · ${t.e2e.toFixed(0)} % e2e · ${t.core!=null?t.core.toFixed(0):'-'} % core`})():''}</span></div>`).join('')}
+const refreshInfo=()=>fetch('/api/info').then(r=>r.json()).then(i=>{INFO=i;resTag(i.resident);return i});
+function resTag(r){const t=$('restag');if(r){t.textContent=`board app: resident since ${r.since} (${r.mesh}) · auto-release after ${Math.round(r.idle_release_s/60)} min idle`;t.style.borderColor='#2c6';$('release').style.display=''}
+ else{t.textContent='board app: not loaded (loads on the next resident scan)';t.style.borderColor='#444';$('release').style.display='none'}}
+setInterval(()=>refreshInfo(),15000);
+$('release').onclick=()=>fetch('/api/release',{method:'POST'}).then(r=>r.json()).then(j=>{$('st').textContent=j.released?`released the ${j.released} board app`:'nothing to release';refreshInfo()});
+// ---- live progress: the phases are the server's (host features, link, board lock, ELF load, board run, references) ----
+const PH=[['features','host: read files + features'],['link','link scan ELF'],['lock','board lock'],['load','ELF netload'],['transfer','byte ids in (mailbox)'],['board','board run'],['refs','official magika + fp32 (x86)'],['done','done']];
+let P=null;
+function phase(p,t){if(!P)return;const now=performance.now();if(P.cur)P.dur[P.cur]=(now-P.t[P.cur])/1000;P.cur=p;P.t[p]=now;drawPh();
+ const pb=$('pb');pb.classList.toggle('ind',['link','lock','load','refs'].includes(p));
+ if(p=='link'){$('fliplab').textContent='linking:';$('flipname').textContent='scan.S (.incbin of the byte ids) + prebuilt engine objects';$('flipcnt').textContent=''}
+ if(p=='lock'){$('fliplab').textContent='waiting for the board lock:';$('flipname').textContent='';}
+ if(p=='load'){$('fliplab').textContent='loading to the board:';$('flipname').textContent='netload of the scan ELF';$('flipcnt').textContent=''}
+ if(p=='board'){$('fliplab').textContent='board running:';$('flipname').textContent='prefix + pack on 7 A78, conv on the AIE, tail on the A78';}
+ if(p=='refs'){$('fliplab').textContent='x86 references:';$('flipname').textContent='official magika 0.6.3 + numpy fp32 on the same files';$('flipcnt').textContent=''}
+ if(p=='done'){$('fliplab').textContent='done';$('flipname').textContent='';pb.classList.remove('ind');$('pbf').style.width='100%'}}
+function drawPh(){const now=performance.now();$('phases').innerHTML=PH.filter(([k])=>k!='refs'||P.cmp).map(([k,n])=>{const on=P.cur==k,d=on?(now-P.t[k])/1000:P.dur[k];
+ return `<span class="ph ${on&&k!='done'?'on':d!=null||(P.cur=='done')?'ok':''}">${n}${d!=null&&k!='done'?' '+d.toFixed(1)+' s':''}</span>`}).join('')}
+setInterval(()=>{if(P&&P.cur=='lock'&&!P.lockq){P.lockq=1;fetch('/api/info').then(r=>r.json()).then(i=>{P.lockq=0;const L=i.lock;if(!L||P.cur!='lock')return;
+  $('flipnote').textContent=`board lock held by ${L.mine?'this page\'s resident app':esc(L.user)+' pid '+L.pid+' on '+esc(L.host)} for ${Math.floor(L.age_s/60)}m${String(L.age_s%60).padStart(2,'0')}s`+(L.eta_max_s!=null?`, free in at most ${L.eta_max_s} s (its max run time)`:'')+`: ${L.cmd.split('/').pop().slice(0,120)}`}).catch(()=>{P.lockq=0})}},2000);
+setInterval(()=>{if(P&&P.cur&&P.cur!='done'){drawPh();if(['lock','load','board'].includes(P.cur)&&!P.replay)$('flipcnt').textContent=` ${((performance.now()-P.t[P.cur])/1000).toFixed(1)} s`}},100);
+function addRows(fs){const tb=$('tbl').tBodies[0];for(const f of fs){P.rows.push(f);const tr=document.createElement('tbody');tr.innerHTML=rowHtml(f,true);const r=tr.firstElementChild;r.classList.add('new');tb.prepend(r)}}
+// board rows: the board labels the whole batch in a few ms and its console lines arrive in one burst; they are
+// replayed at the board's measured rate, slowed to >= 1.5 s total so the eye can follow (the slow-down is stated)
+function replay(){const R=P.replay,now=performance.now(),k=Math.min(R.q.length,Math.floor((now-R.t0)/R.per));
+ if(k>R.done){addRows(R.q.slice(R.done,k));R.done=k;const f=R.q[k-1];$('fliplab').textContent='board labelled:';
+  $('flipname').textContent=`${f.name} → ${f.board}${f.ext_mismatch?'  (extension lies!)':''}`;$('flipcnt').textContent=` ${P.rows.length}/${P.n}`;
+  $('pbf').style.width=(100*P.rows.length/P.n)+'%'}
+ if(R.done<R.q.length||!R.closed)requestAnimationFrame(replay);else P.replay=null}
+function handle(m){
+ if(m.type=='status'){$('st').textContent=m.text;log('# '+m.text)}
+ else if(m.type=='phase')phase(m.phase,m.t);
+ else if(m.type=='feat'){P.n=m.n;$('fliplab').textContent='reading:';$('flipname').textContent=m.name;$('flipcnt').textContent=` ${m.i}/${m.n}`;$('pbf').style.width=(100*m.i/m.n)+'%'}
+ else if(m.type=='file')addRows([m.f]);
+ else if(m.type=='boardscan'){const sc=m.scan;P.scan=sc;const n=sc.files,wall=sc.wall_ms,slow=$('slowrep').checked,disp=slow?Math.max(wall,1500):wall;
+  P.replay={q:[],done:0,t0:performance.now(),per:disp/Math.max(1,n),closed:false};$('pbf').style.width=(100*P.rows.length/P.n)+'%';$('pb').classList.remove('ind');
+  $('flipnote').textContent=`measured on the board: ${n} files in ${wall.toFixed(2)} ms = ${Math.round(sc.files_per_s).toLocaleString()} files/s (scan pass, incl. pipeline fill), AIE ${sc.aie_ms_per_file.toFixed(4)} ms/file`+(slow&&disp>wall?`; replayed ${(disp/wall).toFixed(0)}× slower so you can watch it`:'');
+  requestAnimationFrame(replay)}
+ else if(m.type=='files'){if(P.replay)P.replay.q.push(...m.fs);else addRows(m.fs)}
+ else if(m.type=='board')log(m.text);
+ else if(m.type=='skipped')for(const s of m.items)log(`skipped ${s.path}: ${s.reason}`);
+ else if(m.type=='error'){$('st').textContent='error';log('ERROR '+m.text);alert(m.text)}
+ else if(m.type=='board_result'){const fin=()=>{if(P.replay){setTimeout(fin,50);return}RES=m.res;render();
+   $('st').textContent=`board answered in ${((performance.now()-P.t0)/1000).toFixed(2)} s`+(RES.compare?'; official magika / fp32 on x86 filling in':'');resTag(m.resident)};fin()}
+ else if(m.type=='result'){if(P.replay)P.replay.closed=true;const fin=()=>{if(P.replay){setTimeout(fin,100);return}RES=m.res;render();phase('done');resTag(RES.resident_info);
+   const sd=(RES.board||{}).steady,S=seen(RES.device);if(sd)S[RES.mesh]=Object.assign({measured:'this scan, '+new Date().toLocaleTimeString()},sd);refreshInfo().then(()=>hero(RES.mesh,sd?S[RES.mesh]:null,!!sd,!sd))};fin();
+  $('st').textContent=`done in ${((performance.now()-P.t0)/1000).toFixed(1)} s`}}
+$('go').onclick=async()=>{
+ const src=$('src').value,body={device:dev(),mesh:$('mesh').value,steady_files:+$('steady').value,resident:$('resident').checked,compare:$('compare').checked};
+ if(src=='dir')body.dir=$('dir').value;else if(src=='upload'){if(!FILES.length){alert('choose files first');return}
+  $('st').textContent='reading the chosen files in the browser';body.uploads=await Promise.all(FILES.map(async f=>({name:f.name,b64:await b64(f)})))}else body.set=src;
+ $('go').disabled=true;$('log').textContent='';$('st').textContent='starting';RES=null;$('sum').innerHTML='';$('tbl').tBodies[0].innerHTML='';$('hint').style.display='none';
+ P={t0:performance.now(),t:{},dur:{},cur:null,rows:[],n:0,replay:null,cmp:body.compare};$('prog').style.display='block';$('flipnote').textContent='';$('pbf').style.width='0';drawPh();
+ const x=new XMLHttpRequest();let seen=0,buf='';x.open('POST','/api/scan');x.setRequestHeader('Content-Type','application/json');
+ x.upload.onprogress=e=>{if(e.lengthComputable&&body.uploads){$('fliplab').textContent='uploading:';$('flipname').textContent=`${(e.loaded/1e6).toFixed(1)} / ${(e.total/1e6).toFixed(1)} MB`;$('pbf').style.width=(100*e.loaded/e.total)+'%'}};
+ const pump=()=>{buf+=x.responseText.slice(seen);seen=x.responseText.length;let i;
+  while((i=buf.indexOf('\n\n'))>=0){const ev=buf.slice(0,i);buf=buf.slice(i+2);if(ev.startsWith('data: '))handle(JSON.parse(ev.slice(6)))}};
+ x.onprogress=pump;x.onloadend=()=>{pump();$('go').disabled=false;if(!RES&&P.cur!='done')$('st').textContent='ended without a result'};
+ x.send(JSON.stringify(body))};
+document.querySelectorAll('th[data-k]').forEach(th=>th.onclick=()=>{const k=th.dataset.k;SORT=SORT&&SORT[0]==k?[k,-SORT[1]]:[k,1];render()});
+$('onlybad').onchange=()=>render();
+function rowHtml(f,live){const cmp=!!(RES&&RES.compare),same=f.board==f.official,tr=f.truth?f.board==f.truth:null;
+  const flag=f.ext_mismatch?`<span class="flag">${esc(f.name)} → actually ${esc(f.board)}</span>`:(f.no_ext&&f.board?`<span class="flag">no extension → ${esc(f.board)}</span>`:'');
+  const cls=(f.ext_mismatch||f.set=='C'?'trick ':'')+(cmp&&!live&&!same||tr===false?'miss':'');
+  const conf=f.board_score!=null?`${(100*f.board_score).toFixed(1)}%<span class="conf"><i style="width:${100*f.board_score}%"></i></span>`:'-';
+  const dl=f.board_dl&&f.board_dl!=f.board?` <span class="mut">(model: ${esc(f.board_dl)})</span>`:'';
+  const odl=f.official_dl&&f.official_dl!=f.official&&f.official_dl!='undefined'?` <span class="mut">(${esc(f.official_dl)} ${(100*f.official_score).toFixed(1)}%)</span>`:'';
+  return `<tr class="${cls}"><td title="${esc(f.note||f.path)}">${esc(f.rel||f.path)}${flag}</td><td>${esc(f.ext)}</td><td class="lab">${esc(f.board??'?')}${dl}</td><td class="num">${conf}</td>
+   <td class="lab">${!cmp?'<span class="mut">-</span>':live?'<span class="mut">…</span>':esc(f.official??'-')+odl}</td><td>${!cmp||live?'':same?'<span class="ok">✓</span>':'<span class="no">✗</span>'}</td>
+   <td class="lab">${f.truth?esc(f.truth)+(tr?' <span class="ok">✓</span>':' <span class="no">✗</span>'):'<span class="mut">-</span>'}</td><td class="mut">${f.how}</td><td class="num">${f.size}</td></tr>`}
+function card(v,k,cls){return `<div class="card"><div class="v ${cls||''}">${v}</div><div class="k">${k}</div></div>`}
+const pct=(a,b)=>b?(100*a/b).toFixed(1)+' %':'-';
+function render(){if(!RES)return;const pend=!RES.summary,s=RES.summary||{files:RES.files.length,model:RES.n_model,rule:RES.n_rule},b=RES.board||{},t=RES.timing||{},sc=b.scan||{},sd=b.steady||{};
+ let h=card(s.files,'files')+card(s.model+' / '+s.rule,'model / rule (tiny, empty)');
+ if(pend){const tr=RES.files.filter(f=>f.truth&&f.board);if(tr.length)h+=card(pct(tr.filter(f=>f.board==f.truth).length,tr.length),`board vs ground truth (${tr.filter(f=>f.board==f.truth).length}/${tr.length})`);
+  if(RES.compare)h+=card('…','official magika on x86: computing')}else{
+ if(s.truth_n)h+=card(pct(s.truth_ok,s.truth_n),`board vs ground truth (${s.truth_ok}/${s.truth_n})`+(RES.compare?`; official ${s.official_truth_ok}/${s.truth_n}`:''),s.truth_ok==s.truth_n?'ok':'');
+ if(RES.compare){h+=card(pct(s.agree_output,s.compared),`board = official magika (${s.agree_output}/${s.compared})`,s.agree_output==s.compared?'ok':'no');
+ h+=card(s.score_delta_max.toFixed(4),'max |score − official| (same label)');}}
+ h+=card(((t.scan_latency_idle_ms??t.scan_latency_ms)/1000).toFixed(2)+' s',(RES.resident?'scan latency (resident app: byte ids in, board run, labels out; not throughput)':'scan latency (one-time: link + ELF load + run; not throughput)')+(t.lock_wait_ms>1000?` (+${(t.lock_wait_ms/1000).toFixed(0)} s board-lock wait)`:''));
+ if(sd.files_per_s)h=card(Math.round(sd.files_per_s).toLocaleString()+' files/s','steady throughput on the AIE ('+RES.mesh+')','ok')+h;
+ $('sum').innerHTML=h;
+ let fs=RES.files.slice();if($('onlybad').checked)fs=fs.filter(f=>RES.compare&&f.board!=f.official||(f.truth&&f.board!=f.truth)||f.ext_mismatch||f.set=='C');
+ if(SORT)fs.sort((x,y)=>{const a=x[SORT[0]],c=y[SORT[0]];return (a>c?1:a<c?-1:0)*SORT[1]});
+ $('hint').style.display='none';
+ $('tbl').tBodies[0].innerHTML=fs.map(f=>rowHtml(f,pend)).join('');
+ const row=(k,v)=>`<tr><td>${k}</td><td>${v}</td></tr>`,f3=v=>v==null?'-':(+v).toFixed(4);
+ $('pmesh').textContent=`mesh ${RES.mesh} (${sd.host_cores||sc.host_cores||7} A78 cores)`;
+ $('perf').innerHTML=row('scan latency (host wall, total)',(t.scan_latency_ms/1000).toFixed(2)+' s')+row('scan latency without the lock wait',((t.scan_latency_idle_ms??t.scan_latency_ms)/1000).toFixed(2)+' s')+row(' · features + rules (host)',(t.features_ms).toFixed(0)+' ms')
+  +(RES.resident?row(' · resident app'+(t.resident_start?' (loaded by this scan)':' (already loaded)'),t.resident_start?(t.resident_start.start_s.toFixed(2)+' s load'+(t.resident_start.bootstrap?' incl. supervisor bootstrap':'')):'0 ms')
+   +row(' · byte ids in ('+((t.in_bytes||0)/1e3).toFixed(0)+' KB, mailbox write)',(t.transfer_in_ms||0).toFixed(1)+' ms')+row(' · board run + labels out (doorbell → answer read)',(t.board_wait_ms||0).toFixed(1)+' ms')
+   +row(' · on the board: decode + scan pass + check',((b.decode?b.decode.ms:0)+(sc.wall_ms||0)).toFixed(1)+' + '+(b.total?(b.total.total_ms-(sc.wall_ms||0)).toFixed(1):'-')+' ms'):'')
+  +row(' · link the scan ELF',(t.link_ms||0).toFixed(0)+' ms')+row(' · waiting for the board lock (other jobs)',((t.lock_wait_ms||0)/1000).toFixed(2)+' s')+row(' · board session after the lock (boot check, ELF netload, run)',(((t.board_session_ms||0)-(t.lock_wait_ms||0))/1000).toFixed(2)+' s')
+  +row(' · on the board: init',(b.init?b.init.init_ms.toFixed(1):'-')+' ms')+row(' · on the board: scan pass ('+(sc.files||0)+' files)',(sc.wall_ms!=null?sc.wall_ms.toFixed(2):'-')+' ms')
+  +row('AIE core ms / file (scan pass)',f3(sc.aie_ms_per_file))+row('steady files/s ('+(sd.slots||0)+' files)',sd.files_per_s?Math.round(sd.files_per_s).toLocaleString():'-')
+  +row('AIE core ms / file (steady)',f3(sd.aie_ms_per_file))+row('AIE % of the mesh peak (steady)',sd.aie_pct_mesh_peak!=null?sd.aie_pct_mesh_peak.toFixed(1)+' %':'-')
+  +row('launch overhead ms / file',f3(sd.launch_overhead_ms_per_file))+row('A78 core-ms / file (prefix+pack+tail)',f3(sd.a78_core_ms_per_file))
+  +row('DDR traffic (steady)',sd.ddr_gbs!=null?sd.ddr_gbs.toFixed(2)+' GB/s':'-')
+  +row('bit-exact check (AIE vs ARM int8 ref)',b.check?`${b.check.exact}/${b.check.n}`:'-')+row('ELF size',RES.elf_bytes?(RES.elf_bytes/1e6).toFixed(2)+' MB':'-');
+ if(sd.wall_ms){const per=1000/sd.files_per_s,aie=Math.min(1,sd.aie_ms_per_file/per),a78=sd.a78_core_ms_per_file!=null?Math.min(1,sd.a78_core_ms_per_file/(per*(sd.host_cores||7))):null,ddr=Math.min(1,sd.ddr_gbs/INFO.ddr_peak_gbs);
+  const bar=(v,c,t)=>`<div class="bar"><i style="width:${100*v}%;background:${c}"></i><span>${t}</span></div>`;
+  $('split').innerHTML=`wall ${per.toFixed(4)} ms per file<br>`+bar(aie,'#1f6f8b',`AIE cores busy ${(100*aie).toFixed(0)} %  (${sd.aie_ms_per_file.toFixed(4)} ms)`)
+   +(a78!=null?bar(a78,'#2ca25f',`A78 ×${sd.host_cores} busy ${(100*a78).toFixed(0)} %  (${sd.a78_core_ms_per_file.toFixed(4)} core-ms)`):'')
+   +bar(ddr,'#e4572e',`DDR ${sd.ddr_gbs.toFixed(1)} GB/s of ~${INFO.ddr_peak_gbs} GB/s`)
+   +`<div class="sub">AIE: slowest core's cycles per launch; A78: prefix + pack + tail busy time summed over the cores; DDR: activations written by the A78 + re-read by the AIE + outputs + weights, computed per file × files/s (not a counter).</div>`;}
+}
+</script></body></html>

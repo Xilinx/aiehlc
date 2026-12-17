@@ -31,10 +31,33 @@ enum netboot_cmd {
     NETBOOT_CMD_RERUN = 2,    /* re-place the staged ELF and start again */
     NETBOOT_CMD_KILL = 3,     /* force the app core down */
     NETBOOT_CMD_STATUS = 4,
+    /* App mailbox (the running app's `nb_mailbox` object, its symbol size = the window; nothing else is reachable):
+     * netboot_req.reserved = byte offset inside the mailbox, elf_size = byte count. Only while the app that defines
+     * it runs. WRITE: the payload is copied there, then the range is cleaned to DDR. READ: the reply (rc 0,
+     * bytes_rx = count, msg_len 0) is followed by count raw bytes. A supervisor without these answers rc -1
+     * "unknown command". */
+    NETBOOT_CMD_MEM_WRITE = 5,
+    NETBOOT_CMD_MEM_READ = 6,
+    /* the message box (nb_msgbox.h), for a running app that opened it with the client library; never change
+     * the app core's state. Version 2 only. */
+    NETBOOT_CMD_MSG = 7,   /* payload (<= NB_MSG_INBOX) -> the box's inbox, notification NB_NOTE_MSG; reserved = tag */
+    NETBOOT_CMD_DATA = 8,  /* payload -> the app's registered data buffer, notification NB_NOTE_DATA; reserved = tag */
+    NETBOOT_CMD_QUIT = 9,  /* notification NB_NOTE_QUIT, no payload: the app should return from main */
+    NETBOOT_CMD_RECV = 10, /* the app's output: elf_size = bytes already consumed (UINT64_MAX = right after
+                            * what the last RECV returned); reply msg = the next bytes (binary), bytes_rx = the new
+                            * offset, entry = what the app has written in all */
+    NETBOOT_CMD_INFER = 11, /* payload (elf_size bytes) -> the serving app's mailbox (netboot_serve.h);
+                             * reply: rc = app status, place_ms = app inference us, msg = its output.
+                             * Was 5, then 7, before the app mailbox commands took 5 and 6 and the message box
+                             * 7..10: a supervisor and a client (aie_serve.py) must come from the same tree. */
 };
+#define NETBOOT_MBOX_MAX 0x10000000ULL /* largest accepted nb_mailbox (256 MiB) */
 
 /* netboot_req.flags */
 #define NETBOOT_F_FORCE 0x1U /* terminate an app that ran past its max_run_ms to take the core */
+#define NETBOOT_F_WAIT                                                                                                 \
+    0x2U /* MSG / DATA / QUIT: reply once the app took the notification; RECV: wait for output.                        \
+          * max_run_ms = how long to wait (0 = 1 s) */
 
 enum netboot_state {
     NETBOOT_ST_IDLE = 0,
