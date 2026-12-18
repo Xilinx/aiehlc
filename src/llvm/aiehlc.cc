@@ -2254,6 +2254,9 @@ public:
                                         pti.shape = {macroDimK, macroDimN};
                                     else // Gather/Scatter -> C
                                         pti.shape = {macroDimM, macroDimN};
+                                } else if (pti.policyResolved && pti.tdD1.base > 0 && pti.tdD2.base > 0 &&
+                                           pti.tdD3.base <= 0) {
+                                    pti.shape = {(int64_t)pti.tdD1.base, (int64_t)pti.tdD2.base};
                                 }
 
                                 // 3D conv OUTPUT shape: when the output port's GemmSpace
