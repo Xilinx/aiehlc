@@ -46,6 +46,7 @@
 #include "routingmanager.h"
 #include "convautotile/conv_desugar.h"
 #include "convautotile/kernel_trace.h"
+#include "convautotile/text_cond.h"
 #include "convautotile/kernel_template.h"
 #include "convautotile/kernel_front.h"
 #include "convautotile/gemm_autotile.h"
@@ -3965,6 +3966,26 @@ class AieControlPacketModePragmaHandler : public clang::PragmaHandler {
     }
 };
 
+static bool inCommentOrDirective(const std::string &s, size_t pos) {
+    size_t ls = 0;
+    if (pos > 0) {
+        size_t nl = s.rfind('\n', pos - 1);
+        if (nl != std::string::npos)
+            ls = nl + 1;
+    }
+    size_t fp = s.find_first_not_of(" \t", ls);
+    if (fp != std::string::npos && fp < pos) {
+        if (s[fp] == '#' || s[fp] == '*' || s.compare(fp, 2, "//") == 0 || s.compare(fp, 2, "/*") == 0)
+            return true;
+    }
+    size_t lc = s.rfind("//", pos);
+    if (lc != std::string::npos && lc >= ls)
+        return true;
+    size_t open = s.rfind("/*", pos);
+    size_t close = s.rfind("*/", pos);
+    return open != std::string::npos && (close == std::string::npos || close < open);
+}
+
 class MyFrontendAction : public ASTFrontendAction {
 public:
 		MyFrontendAction() {
@@ -4482,6 +4503,7 @@ public:
                 checkSourceIncludes(SourceCodeString);
                 injectUserDefines(SourceCodeString);
                 inlineSourceIncludes(SourceCodeString);
+                convautotile::resolveConditionals(SourceCodeString);
                 applyKernelTemplates(SourceCodeString);
                 applyGemmAutoTiling(SourceCodeString);
                 applyConvAutoTiling(SourceCodeString);
@@ -4625,6 +4647,7 @@ public:
 							}
                             // replace
                             //  Handle explicit policy binding: __global__(<policyVar>)
+                            const size_t kwStart = KeywordPos;
                             bool didPolicyReplace = false;
                             if (KeywordToReplace == "__global__") {
                                 size_t afterKw = KeywordPos + KeywordToReplace.size();
@@ -4657,7 +4680,7 @@ public:
                             }
 
                             // For __global__ functions, wrap body with #ifdef KERNEL_COMPILE
-                            if (KeywordToReplace == "__global__") {
+                            if (KeywordToReplace == "__global__" && !inCommentOrDirective(SourceCodeString, kwStart)) {
                                 // Find the opening brace of the function body
                                 auto openBracePos = SourceCodeString.find("{", KeywordPos);
                                 if (openBracePos != std::string::npos) {
