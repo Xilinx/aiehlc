@@ -481,9 +481,13 @@ def cmd_quant(a):
         cands[f"p{q}"] = np.percentile(xs, q)
     print("calib |x| stats:", {k: round(float(v), 4) for k, v in cands.items()})
     refc = np.stack([forward_fp32(P, f) for f in Fc]).argmax(1)
+    sx_min = max(np.abs(P["ln0_g"]).max() * 2 ** QG / 32767, np.abs(P["ln0_b"]).max() * 2 ** (QZ + QG) / 2 ** 28)
     best = None
     for k, v in cands.items():
         sx = float(v) / 127.0
+        if sx < sx_min:
+            print(f"  calib {k:8s} sx={sx:.6f}: skipped (below {sx_min:.6f}, the fixed-point prefix's int16 G)")
+            continue
         lab = np.array([forward_int8(P, f, sx, Wq, sw).argmax() for f in Fc])
         acc = float((lab == refc).mean())
         print(f"  calib {k:8s} sx={sx:.6f}: top-1 agreement with fp32 on {len(Fc)} calib files = {acc * 100:.2f}%")
