@@ -18,7 +18,7 @@
  * See docs/plans row-control-connection design doc. */
 
 #define ACR_MAX_ROWS 16
-#define ACR_MAX_OPS 256
+#define ACR_MAX_OPS 512 /* one row chain: ~10.5 ops per column + head; 256 ran out past ~23 columns (4 x 32) */
 #define ACR_NUM_SLOTS RT_RES_NUM_SLOTS     /* NumSlaveSlots per port (xaie_ss.c:755) */
 #define ACR_MAX_ROW_IDX RT_RES_MAX_ROW_IDX /* target row index lives in id[1:0] (0..3 => up to 4 rows) */
 
