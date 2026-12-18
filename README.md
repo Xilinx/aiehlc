@@ -25,9 +25,14 @@ Steps from [Riallto](https://riallto.ai/prerequisites-aie-license.html) and
    export LM_LICENSE_FILE=/opt/Xilinx.lic
    ```
 
+A license already set up for Vitis (`XILINXD_LICENSE_FILE`, a license server, or `~/.Xilinx`)
+works as it is.
+
 ### 2. Vitis
 
-**Already have Vitis (2026.1 or newer, with the Versal devices)?** Source it:
+**Already have Vitis (2026.1 or newer, with the Versal devices)?** Nothing to do if it is in
+the AMD default location (`/tools/Xilinx/<version>/Vitis`) or in `/opt/Xilinx` / `~/Xilinx`: step 3
+finds the newest one. Anywhere else, source it first:
 
 ```bash
 source <your Vitis install>/settings64.sh
