@@ -197,6 +197,8 @@ LogicalResult FlowTransferConversion::matchAndRewrite(dfscheblueprint::FlowTrans
                      << "): shim DMA + schedule replaced by the plan\n";
     } else if (c.useOOO && c.numCoreTiles > 1) {
         emitShimBdOoo(c);
+        if (failed(checkOooGather(c)))
+            return failure();
     } else {
         emitShimBdNonOoo(c);
     }

@@ -512,6 +512,7 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
     // Kernel-only input: shim BD length / addressing from the kernel's blocks.
     void applyKernelBlockShim(FlowLoweringCtx &c) const;
     void emitShimBdOoo(FlowLoweringCtx &c) const;
+    LogicalResult checkOooGather(FlowLoweringCtx &c) const;
     void emitShimBdNonOoo(FlowLoweringCtx &c) const;
     void classifyScheduleMode(FlowLoweringCtx &c) const;
     LogicalResult emitScheduleMultipleInput(FlowLoweringCtx &c) const;
