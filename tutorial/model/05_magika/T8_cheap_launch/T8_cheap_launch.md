@@ -9,7 +9,8 @@ The same kernel, the same bits, with a launch cut from 93 ms to under 2 ms.
 In T7 the ARM core programs the array through the configuration bus at every launch: it loads
 the kernel on each core, writes the buffer descriptors of every DMA channel (each core reads 992
 rounds per launch), and feeds them while the cores run. The cores wait for it. Eight `#pragma`s
-at the top of the main file (six rows below) move that work off the bus:
+at the top of the main file move that work off the bus (the table has six rows: its second row
+holds three pragmas):
 
 | Pragma | What changes |
 |---|---|
@@ -125,6 +126,9 @@ built work/t8.elf from ./T8_cheap_launch/T6_8_main.cc (mesh 2x4; log work/build_
 
 - The counts must be complete and `0 values differ` twice.
 - `AIE core` is now within 10 % of `launch wall`: a launch is the cores computing, and little else.
+- `AIE core` fell from 1.03 ms to 0.10 ms per file with the same kernel. The figure is the time from
+  a core's start to its last result. In T7 that time included the core's waits for the ARM core
+  (see 1. Purpose); now the cores no longer wait for it.
 - The rate printed here is the conv alone. The prefix and the tail still run on one ARM core,
   outside the timed part.
 - In `work/`: `t8.elf`, `build_t8.log`, `run_t8.log`.

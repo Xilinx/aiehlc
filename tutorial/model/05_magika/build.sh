@@ -7,6 +7,8 @@
 #   5        T5_c_stages/T5_x86.c                        -> work/t5_x86 (PC)
 #   6 .. 11  the main file of the stage (T6_main.cc, T6_7_main.cc, ... T6_11_main.cc) -> work/t<stage>.elf;
 #            rows cols = the mesh (default 2 4)
+#   12       T12_deploy_network/T6_12_main.cc + T12_net.c + lwIP -> work/t12.elf; the board's address comes from the
+#            environment: MK_NET_IP (default 10.10.70.50), MK_NET_MASK, MK_NET_GW, MK_NET_PORT (5201)
 # NAME=VALUE becomes a #define (MK_FR=2 MK_FILES=8 ...); an argument that starts with -- goes to aiehlc.sh
 # (--gen-only: stop after the kernel analysis and the code generation, about 12 s, no ELF).
 set -e
@@ -48,7 +50,25 @@ case "$STAGE" in
 9) SRC=./T9_worker_cores/T6_9_main.cc ;;
 10) SRC=./T10_mesh_4x4/T6_10_main.cc ;;
 11) SRC=./T11_scan/T6_11_main.cc ;;
-*) echo "build.sh: stage 3 .. 11 (got $STAGE)"; exit 2 ;;
+12) SRC=./T12_deploy_network/T6_12_main.cc
+   NB="$AIEHLC_DIR/src/tool/netboot"
+   ( source "$AIEHLC_DIR/script/setup.sh" --path-set-only >/dev/null 2>&1
+     # lwIP 2.2 and its driver for the board's Ethernet controller, from the Vitis sources -> work/lwip/liblwip_a78.a
+     NETBOOT_OUT="$PWD/work/lwip" bash "$NB/build.sh" --lwip-only
+     VITIS="${VITIS:-/proj/custbuilds/SWIP/2026.1_0616_1700/installs/lin64/2026.1/Vitis}"
+     LWIP="${LWIP_SRC:-$VITIS/data/embeddedsw/ThirdParty/sw_services/lwip220_v1_4/src/lwip-2.2.0}"
+     ip() { echo "$1" | tr . ,; }
+     mkdir -p work/net_a78
+     # the server (T12_net.c) is plain C against lwIP's headers: compiled here, linked into the ELF as a library
+     aarch64-none-elf-gcc -O2 -mcpu=cortex-a78 -std=gnu11 -Wall -DSDT -DPROCESSOR_LITTLE_ENDIAN \
+         -DMK_NET_IP="$(ip "${MK_NET_IP:-10.10.70.50}")" -DMK_NET_MASK="$(ip "${MK_NET_MASK:-255.255.255.0}")" \
+         -DMK_NET_GW="$(ip "${MK_NET_GW:-10.10.70.101}")" -DMK_NET_PORT="${MK_NET_PORT:-5201}" \
+         -I"$NB/lwip" -I"$LWIP/contrib/ports/xilinx/include" -I"$LWIP/src/include" \
+         -I"$AIEHLC_DIR/thirdparty/arch/cortexa78_0/bsp/include" \
+         -c T12_deploy_network/T12_net.c -o work/net_a78/T12_net.o
+     rm -f work/net_a78/libmk_net.a && aarch64-none-elf-ar rcs work/net_a78/libmk_net.a work/net_a78/T12_net.o )
+   export AIEHLC_HOST_LIBS=-lmk_net,-llwip_a78 AIEHLC_HOST_LDFLAGS="-L$PWD/work/net_a78 -L$PWD/work/lwip" ;;
+*) echo "build.sh: stage 3 .. 12 (got $STAGE)"; exit 2 ;;
 esac
 if [ "$STAGE" -ge 6 ]; then
     for d in MK_MR=$R MK_MC=$C "$@"; do

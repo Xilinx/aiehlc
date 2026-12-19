@@ -55,7 +55,8 @@ $(cat work/tvm_python) -I T4_tvm_c/T4_tvm.py
 **Run it on the PC and on the board.** aiehlc compiles a source that holds a kernel, so
 `T4_tvm_main.cc` includes the hello kernel of T3 (`#include "../T3_first_elf/T3_hello.cc"`) and
 runs it first as a self-test. The board runs the first 16 test files: one file takes a third of a
-second on an A78 core.
+second on an A78 core. `build.sh 4` builds both programs: `work/t4_x86` for the PC and `work/t4.elf`
+for the board.
 
 ```bash
 bash build.sh 4
@@ -66,7 +67,7 @@ bash run.sh 4
 ## 3. Results
 
 `T4_setup_tvm.sh`, when a TVM is already there (the path is the one of the machine the page was
-written on):
+written on; with `MK_TVM_PYTHON` set it is that Python, which can be outside the tutorial directory):
 
 ```text
 found: <tutorial dir>/tvmenv/bin/python (TVM 0.16.0 with LLVM) -> work/tvm_python
