@@ -215,6 +215,29 @@ def stage_11():
     return bad
 
 
+def stage_12():
+    d, err = load("t12.json")  # written by T12_client.py
+    if err:
+        return [err]
+    bad = []
+    if not d.get("files") or d.get("agree") != d.get("files"):
+        bad.append(f"labels over TCP equal to fp32: {d.get('agree')}/{d.get('files')}, need all")
+    log = os.path.join(WORK, "run_t12.log")
+    if not os.path.isfile(log):
+        return bad + ["work/run_t12.log is missing: bash T12_deploy_network/T12_run.sh"]
+    text = open(log, errors="replace").read().replace("\r", "")
+    if not re.search(r"\[mk\] NET listening on \S+ port \d+", text):
+        bad.append("the board log has no '[mk] NET listening' line")
+    m = re.search(r"\[mk\] RESULT stage 12 mesh \S+ (\d+) requests, (\d+) files served over TCP", text)
+    if not m:
+        bad.append("the board log has no RESULT line of stage 12")
+    elif int(m.group(1)) != d.get("requests"):
+        bad.append(f"the board served {m.group(1)} requests, the client sent {d.get('requests')}")
+    if "reply NOT sent" in text:
+        bad.append("the board could not send a reply")
+    return bad
+
+
 def stage_a():
     net, err = load(os.path.join("net", "magika.net.json"))
     if err:
@@ -247,10 +270,10 @@ def stage_a():
 
 
 def main():
-    stages = {str(i): globals()[f"stage_{i}"] for i in range(12)}
+    stages = {str(i): globals()[f"stage_{i}"] for i in range(13)}
     stages["a"] = stage_a
     if len(sys.argv) != 2 or sys.argv[1] not in stages:
-        sys.exit("usage: check.py <stage 0..11 | a>")
+        sys.exit("usage: check.py <stage 0..12 | a>")
     bad = stages[sys.argv[1]]()
     for b in bad:
         print("FAIL", b)

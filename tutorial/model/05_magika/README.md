@@ -1,9 +1,10 @@
-# magika on the AIE, step by step: 12 tutorials
+# magika on the AIE, step by step: 12 tutorials and one on deployment
 
 Google's magika (`standard_v3_3`, 214 file types) tells the type of a file from its first and
 last 1024 bytes. These twelve tutorials put it on an AMD Versal AI Engine array with the
 **kernel-only** programming model of aiehlc. They start from the ONNX file and end at 18,000
-files per second on a 4x4 mesh of AIE cores. Each takes about 10 minutes.
+files per second on a 4x4 mesh of AIE cores. Each takes about 10 minutes. A thirteenth, T12, explains
+what is loaded on the board and gives the program a network port.
 
 | Tutorial | Purpose | Runs on | Result |
 |---|---|---|---|
@@ -19,6 +20,7 @@ files per second on a 4x4 mesh of AIE cores. Each takes about 10 minutes.
 | [T9 worker cores](T9_worker_cores/T9_worker_cores.md) | prefix and tail on the worker A78 cores | board | end-to-end files per second |
 | [T10 mesh 4x4](T10_mesh_4x4/T10_mesh_4x4.md) | 4x4 mesh, a faster prefix | board | 18,000 files per second |
 | [T11 scan](T11_scan/T11_scan.md) | scan your own files | board | labels equal to the magika package |
+| [T12 deploy and network](T12_deploy_network/T12_deploy_network.md) | what is built and loaded (boot image + ELF); a TCP port in the ELF with lwIP | board, host | a host application sends files to the board's fixed address and gets the labels |
 
 Every tutorial ends with a check against the one before it:
 
@@ -40,14 +42,15 @@ The code grows stage by stage, and the file names say where a file comes from:
 | `TM_N_<name>` | the file `TM_<name>` of stage M as stage N changes it; it lives in stage N's directory | `T7_vector_kernel/T6_7_main.cc` is `T6_main.cc` with T7's changes: the kernel it includes and the kernel it launches |
 
 A stage uses the files of the stages before it where they are (`#include "../T5_c_stages/T5_stages.h"`), so
-nothing is copied forward unchanged. Each tutorial shows the `diff` of every file it changes.
+nothing is copied forward unchanged. Each tutorial shows the `diff` of every file it changes. The `diff`
+command in the header comment of a main file is meant to be run in that file's directory.
 
 Three tools serve all stages and sit here, next to this README:
 
 | Tool | Use |
 |---|---|
 | `build.sh <stage> [rows cols]` | builds the stage (from T3 on): `work/t<stage>.elf`, or a PC program for T4 and T5 |
-| `run.sh <stage>` | loads `work/t<stage>.elf` on the board, keeps the console in `work/run_t<stage>.log`, shows the `[mk]` lines |
+| `run.sh <stage>` | loads `work/t<stage>.elf` on the board, keeps the console in `work/run_t<stage>.log`, shows the `[mk]` lines. The log holds the loader's own messages too, and some console lines twice; what `run.sh` prints is the program's output. The board is shared: a run waits when someone else is running (up to 30 minutes). A run that ends without its `[mk] END` line (`the run failed`, or `Max wait ... reached` in the log) was interrupted, for example by someone who restarted the board: run `run.sh <stage>` again |
 | `check.py <stage>` | the verification of the stage: prints `PASS stage N`, or one `FAIL` line per thing that is wrong |
 
 Everything a stage generates goes to `work/` (the model, the data header, logs, ELFs).
@@ -81,8 +84,10 @@ export AIE2PS_LOCAL_TEST_BOX_IP=<address>          # the host of your board, as 
 
 - `AIEHLC_DIR`: `build.sh` calls `$AIEHLC_DIR/script/aiehlc.sh`, which finds Vitis itself; the A78 cross
   compiler (`aarch64-none-elf-gcc`) that T4 uses comes with Vitis.
-- The board: `run.sh` loads an ELF with `$AIEHLC_DIR/script/test/apppaltest.py --netload`. Set the board up
-  as `doc/setup.md` of the repository says.
+- The board: `run.sh` loads an ELF with `$AIEHLC_DIR/script/test/apppaltest.py --netload`. The board must
+  have been programmed with its boot image (PDI); the loader does that itself when nothing answers.
+  [T12](T12_deploy_network/T12_deploy_network.md), section 2.2, lists the boot image of each board and
+  the steps to load the image and an ELF by hand.
 
 **TVM (T4 only).** T4 needs a Python with TVM 0.16 built with LLVM. Its first command,
 `bash T4_tvm_c/T4_setup_tvm.sh`, looks for one (`$MK_TVM_PYTHON` if you set it, then `./tvmenv`) and, when

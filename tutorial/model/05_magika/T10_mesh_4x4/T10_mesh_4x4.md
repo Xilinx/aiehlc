@@ -111,8 +111,8 @@ built work/t10.elf from ./T10_mesh_4x4/T6_10_main.cc (mesh 4x4; log work/build_t
   of T5's.
 - The `E2E` line with 7 host cores must be at 18,000 files/s or more, with `labels vs fp32`
   complete. The rates vary by about 1 %.
-- The measured rate is 76 % of what 16 cores can do if they never wait (24,606 files/s, T0), from
-  2.74 files per second in T4.
+- The measured rate is 76 % of what 16 cores can do if they never wait (24,606 files/s, T0).
+  The all-C baseline of T4 was 2.74 files per second on one ARM core.
   One ARM core now needs 0.24 ms per file (0.17 + 0.02 + 0.05), so the 6 workers deliver a file
   every 0.04 ms and the launches set the rate again.
 - In `work/`: `t10.elf`, `build_t10.log`, `run_t10.log`.

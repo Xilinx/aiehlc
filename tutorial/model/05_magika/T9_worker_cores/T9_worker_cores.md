@@ -178,4 +178,4 @@ label of the end-to-end runs equals the fp32 label.
 
 | What you see | Cause and fix |
 |---|---|
-| `worker N did not start` and fewer worker cores | A worker core did not answer. The run is still correct with fewer workers, only slower; the `E2E` line says how many cores it used. A power cycle of the board (`--netload-bootstrap` of the loader) gives the cores back. |
+| `worker N did not start` and fewer worker cores | A worker core did not answer. The run is still correct with fewer workers, only slower; the `E2E` line says how many cores it used. A power cycle of the board gives the cores back: run any stage once with the loader's `--netload-bootstrap` option (`cd $AIEHLC_DIR && source script/test/envlocal.sh && <tutorial dir>/pyenv/bin/python script/test/apppaltest.py -y --netload --netload-bootstrap <tutorial dir>/work/t3.elf`). |

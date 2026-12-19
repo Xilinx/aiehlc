@@ -30,6 +30,8 @@ The model:
 pyenv/bin/python -I T0_budget/T0_budget.py
 ```
 
+The script prints the budget and writes the same numbers to `work/t0.json`, which the verification reads.
+
 ## 3. Results
 
 ```text
