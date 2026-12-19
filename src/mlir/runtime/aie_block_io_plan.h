@@ -43,8 +43,15 @@ AIEHLC_PLAN_INLINE int aiehlc_plan_reader(int o, int pm) { return (int)AIEHLC_PL
 // copy of each such operand's stream, on the operand's own S2MM channel, `OP_SLOTS(o)` buffers of one chunk
 // OP_SLOT_STRIDE apart from OP_SLOT_LO (part i of a {.parts = n} chunk at + i OP_PART_STRIDE). The DMA
 // releases the operand's counting lock OP_F once per chunk; the kernel gives each buffer back on its E lock
-// (OP_E + slot). One reader, so no hand-on and no tile sync.
+// (OP_E + slot). One reader, so no hand-on and no tile sync. A rider (share = "ride": its chunk is the union of
+// the blocks of every core its host's route reaches) adds the core's own block at OP_SUB(o, pm) bytes; the plan
+// defines OP_SUB only when it has a rider, so other kernels compile exactly as before.
 #if defined(AIEHLC_PLAN_COPY)
+#if defined(AIEHLC_PLAN_OP_SUB)
+#define AIEHLC_PLAN_COPY_SUB(o, pm) + AIEHLC_PLAN_OP_SUB(o, pm)
+#else
+#define AIEHLC_PLAN_COPY_SUB(o, pm)
+#endif
 template <typename W>
 AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_load_buffer(W *win, const aiehlc_blk_desc &d, aiehlc_blk_cursor &cur, int pm,
                                                        int p1, aiehlc_blk off, aiehlc_blk shape, int parts = 1) {
@@ -55,7 +62,8 @@ AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_load_buffer(W *win, const aiehlc_blk_
     acquire_greater_equal(aiehlc_plan_lockbase(o, pm) + (int)AIEHLC_PLAN_OP_F(o, pm), 1);
     chess_memory_fence();
     return {(int8_t *)(aiehlc_plan_view(o, pm) + AIEHLC_PLAN_OP_SLOT_LO(o, pm) +
-                       (g % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)) * AIEHLC_PLAN_OP_SLOT_STRIDE(o, pm)),
+                       (g % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)) * AIEHLC_PLAN_OP_SLOT_STRIDE(o, pm)
+                           AIEHLC_PLAN_COPY_SUB(o, pm)),
             (long)AIEHLC_PLAN_OP_PART_STRIDE(o, pm)};
 }
 template <typename W>
@@ -72,14 +80,46 @@ AIEHLC_PLAN_INLINE void aiehlc_release(W *win, const aiehlc_blk_desc &d, aiehlc_
                 (int)(r % (unsigned)AIEHLC_PLAN_OP_SLOTS(o, pm)),
             1);
 }
+// Kept outputs (AIEHLC_PLAN_OUTS; store_buffer {.stage = aie::stage::memtile, .keep = true}): the plan sends the
+// output's blocks from OUT_SLOTS(o) slots (OUT_SLOT_LO + k OUT_SLOT_STRIDE, core addresses) on its own MM2S channel
+// to the column's MemTile. Two counting locks: a store takes OUT_E (a free slot), a commit gives OUT_F (the DMA
+// sends the slot and gives OUT_E back). aiehlc_plan_out(desc) names the output o (-1: the generated window).
+#if defined(AIEHLC_PLAN_OUTS)
+AIEHLC_PLAN_INLINE int aiehlc_plan_out(const aiehlc_blk_desc &d);
+#endif
 template <typename W>
-AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_store_buffer(W *win, const aiehlc_blk_desc &, aiehlc_blk_cursor &, int, int,
-                                                        aiehlc_blk, aiehlc_blk) {
+AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_store_buffer(W *win, const aiehlc_blk_desc &d, aiehlc_blk_cursor &cur,
+                                                        int pm, int, aiehlc_blk, aiehlc_blk) {
+#if defined(AIEHLC_PLAN_OUTS)
+    const int o = aiehlc_plan_out(d);
+    if (o >= 0) {
+        const unsigned g = (unsigned)cur.n++;
+        acquire_greater_equal(AIEHLC_PLAN_OWN_LOCK_BIAS + (int)AIEHLC_PLAN_OUT_E(o, pm), 1);
+        chess_memory_fence();
+        return {(int8_t *)(uintptr_t)(AIEHLC_PLAN_OUT_SLOT_LO(o, pm) + (g % (unsigned)AIEHLC_PLAN_OUT_SLOTS(o, pm)) *
+                                                                           AIEHLC_PLAN_OUT_SLOT_STRIDE(o, pm)),
+                0};
+    }
+#else
+    (void)d, (void)cur, (void)pm;
+#endif
     return {(int8_t *)acquire_output_window(win), 0};
 }
 template <typename W>
-AIEHLC_PLAN_INLINE void aiehlc_commit(W *win, const aiehlc_blk_desc &, aiehlc_blk_cursor &cur, int, int) {
+AIEHLC_PLAN_INLINE void aiehlc_commit(W *win, const aiehlc_blk_desc &d, aiehlc_blk_cursor &cur, int pm, int) {
     cur.r++;
+#if defined(AIEHLC_PLAN_OUTS)
+    const int o = aiehlc_plan_out(d);
+    if (o >= 0) {
+        chess_memory_fence();
+        release(AIEHLC_PLAN_OWN_LOCK_BIAS + (int)AIEHLC_PLAN_OUT_F(o, pm), 1);
+        return;
+    }
+#else
+    (void)d, (void)pm;
+#endif
+    if (aiehlc_out_go_commit(win))
+        return;
     release_output_window(win);
 }
 #else // neighbour-hosted streams
@@ -138,7 +178,8 @@ AIEHLC_PLAN_INLINE aiehlc_block_ptr aiehlc_store_buffer(W *win, const aiehlc_blk
 template <typename W>
 AIEHLC_PLAN_INLINE void aiehlc_commit(W *win, const aiehlc_blk_desc &, aiehlc_blk_cursor &cur, int pm, int) {
     cur.r++;
-    release_output_window(win);
+    if (!aiehlc_out_go_commit(win))
+        release_output_window(win);
 #if defined(AIEHLC_PLAN_LOCK_SYNC) && AIEHLC_PLAN_SYNC_OPERAND >= 0 && AIEHLC_PLAN_READERS > 1
     const int lead = aiehlc_plan_reader(AIEHLC_PLAN_SYNC_OPERAND, pm) == 0;
     const int s = aiehlc_plan_lockbase(AIEHLC_PLAN_SYNC_OPERAND, pm) + AIEHLC_PLAN_LOCK_SYNC;

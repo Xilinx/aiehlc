@@ -14,10 +14,14 @@
  * "<kernel>__<arg>_<arg>...") has the same port names in every instance with
  * different descriptors: there <X> = <instance>_<port>. A plain kernel and a
  * template with one instance (named like the template) keep <X> = <port>, so
- * their output is unchanged.
+ * their output is unchanged. Two or more PLAIN kernels of one program that use
+ * the same port name (a kernel program: two layers both with ports x / y / z)
+ * collide the same way: the kernel analysis registers them (qualifyKernel) and
+ * their statics are keyed <kernel>_<port> too.
  ******************************************************************************/
 #pragma once
 
+#include <set>
 #include <string>
 
 namespace convautotile {
@@ -25,8 +29,16 @@ namespace convautotile {
 // kernel_template.cpp mangle(): a multi-instance template's instances carry "__".
 inline bool isMultiInstanceKernelName(const std::string &kernel) { return kernel.find("__") != std::string::npos; }
 
+// Plain kernels whose port names collide with another kernel of the program (one set per process:
+// the kernel analysis that emits the statics and the pipeline that references them run in one aiehlc).
+inline std::set<std::string> &qualifiedKernels() {
+    static std::set<std::string> s;
+    return s;
+}
+inline void qualifyKernel(const std::string &kernel) { qualifiedKernels().insert(kernel); }
+
 inline std::string blockIoKey(const std::string &kernel, const std::string &port) {
-    return isMultiInstanceKernelName(kernel) ? kernel + "_" + port : port;
+    return isMultiInstanceKernelName(kernel) || qualifiedKernels().count(kernel) ? kernel + "_" + port : port;
 }
 inline std::string blockDescVar(const std::string &kernel, const std::string &port) {
     return "aiehlc_desc_" + blockIoKey(kernel, port);

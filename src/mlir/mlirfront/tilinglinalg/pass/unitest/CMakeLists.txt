@@ -129,6 +129,14 @@ set(SOURCE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/test.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../passdfscheduletokernelapi/passdfscheduletokernelapi.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../passcoretraceinsert/passcoretraceinsert.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../passstartiointerleave/passstartiointerleave.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../passdfscheduleextern/passdfscheduleextern.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../passdfscheduleextern/upperextern.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../program/programcontext.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../program/programbuild.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../program/programemit.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../program/programroute.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../program/programbatch.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../passmemtilejoin/passmemtilejoin.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../passdmaphopprovenancemap/passdmaphopprovenancemap.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../passdfscheduleprovenancemap/passdfscheduleprovenancemap.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../passroutingprovenancemap/passroutingprovenancemap.cpp

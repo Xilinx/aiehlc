@@ -14,6 +14,22 @@ extern "C" {
 #define RT_CPE_CHUNK_WORDS 4U
 #define RT_CPE_SKIP_ADDR 0xFFFFFFFFU
 
+/* A multi-word control-packet write stays inside the 16-byte line (RT_CPE_CHUNK_WORDS words) of the tile memory
+ * it starts in: a word past the end of the line lands at the START of the same line, not in the next one
+ * (measured on AIE2PS, 2026-12-08: a 4-word write at 0x..04 left its fourth word at 0x..00). So every access of
+ * an ELF segment ends at a line boundary at the latest. These two are the ONE rule the encoders (cpe_seg, the
+ * runtime's JIT fill), the access count (rt_cpe_count_pkts) and the AOT tool's annotation share. */
+#define RT_CPE_LINE_BYTES (4U * RT_CPE_CHUNK_WORDS)
+/* bytes of the access that starts at @addr with @left bytes of its segment still to write */
+static inline uint32_t rt_cpe_chunk_bytes(uint32_t addr, uint32_t left) {
+    const uint32_t room = RT_CPE_LINE_BYTES - (addr & (RT_CPE_LINE_BYTES - 1U));
+    return left < room ? left : room;
+}
+/* accesses a segment of @len bytes at @tile_addr is cut into (= the lines it touches) */
+static inline uint32_t rt_cpe_seg_accesses(uint32_t tile_addr, uint32_t len) {
+    return len ? ((tile_addr & (RT_CPE_LINE_BYTES - 1U)) + len + RT_CPE_LINE_BYTES - 1U) / RT_CPE_LINE_BYTES : 0U;
+}
+
 #define RT_CPE_MAGIC 0x43504B31U
 #define RT_CPE_VERSION 2U
 
@@ -48,15 +64,30 @@ uint32_t rt_cpe_pktize(uint32_t *out, uint32_t cap, uint32_t stream_id, uint32_t
                        uint32_t nwords, int lastack, uint32_t ret_sid);
 
 int rt_cpe_target(const rt_cpe_dev *d, int col, int row, uint32_t paddr, uint32_t *tile_addr);
+/* 1 if [paddr, paddr+len) stays inside one window: program memory, or one
+ * data-memory direction window. Mirrors aie-rt _XAie_LoadProgMemSection's
+ * p_paddr + p_memsz > ProgMemSize check; without it a segment that starts in
+ * PM (or one DM window) but runs past its end is encoded at addresses beyond it. */
+int rt_cpe_seg_in_window(uint32_t prog_mem_size, uint32_t data_mem_size, uint32_t paddr, uint32_t len);
 
 /* .bss handling shared by the AOT (aiehlc_ctrlpkt) and JIT (aie_runtime.c) encoders. */
+/* 1 if @name is a DMA port buffer the loader need not write: buf_in_ping_N / buf_in_pong_N / buf_out_ping_N /
+ * buf_out_pong_N, or a kernel program's __aiehlc_dm_overlay (aiehlc --single-elf: the region holding every member's
+ * port buffers, written by the DMA or the kernel before any read). */
+int rt_cpe_is_port_buf_name(const char *name);
 int rt_cpe_elf_range_is_port_bufs(const unsigned char *elf, uint32_t lo, uint32_t hi);
 uint32_t rt_cpe_seg_load_len(const unsigned char *elf, const void *phdr); /* phdr: const Elf32_Phdr* */
+void rt_cpe_set_zero_bss(int on); /* 0: control-packet ELF loads write file bytes only (keep .bss); default 1 */
 
 uint32_t rt_cpe_count_pkts(const rt_cpe_dev *d, const unsigned char *elf, int col, int row);
 
 int rt_cpe_encode_body(const rt_cpe_dev *d, const unsigned char *elf, int col, int row, uint32_t stream_id,
                        int want_reset, uint32_t *pkt, uint32_t cap, uint32_t *body_words_out, uint32_t *nacc_out);
+#define RT_CPE_POST_MAX 4U
+/* Writes appended to every body encoded from now on (n = 0: none); see aie_ctrlpkt_encode.c. */
+void rt_cpe_set_post(const uint32_t *off, const uint32_t *val, uint32_t n);
+uint32_t rt_cpe_post_count(void);
+void rt_cpe_set_post_noack(int on);
 
 #define RT_CPE_NONE 0xFFFFFFFFU
 typedef struct {

@@ -86,6 +86,17 @@ encode_aot_ctrlpkt() {
     local output_dir="$2"
     local gen="$3"
     local manifest="./ctrlpkt_manifest.json"
+    # aiehlc --single-elf with AOT control packets: kernel_<fused>.cc is one ELF for the members listed in
+    # single_elf_members_<fused>.txt; each member keeps its host tables and gets its kernel-ELF load blob
+    # (kernel_<member>_ctrlpkt.h) encoded from the fused ELF just built into ${output_dir}/kernel.
+    if [ -f "./single_elf_members_${func_name}.txt" ]; then
+        local _sem
+        while IFS= read -r -u 3 _sem; do
+            [ -n "$_sem" ] || continue
+            encode_aot_ctrlpkt "$_sem" "$output_dir" "$gen" || return 1
+        done 3< "./single_elf_members_${func_name}.txt"
+        return 0
+    fi
     # Multi-kernel host.cc (aiehlc.cc multi-kernel dispatch): one sites file per kernel,
     # ctrlpkt_sites_<func>.txt -> host_ctrlpkt_<func>.h with every host_ctrlpkt_* symbol
     # renamed host_ctrlpkt_<func>_* (the dispatch registers host_ctrlpkt_<func>_table).
@@ -363,6 +374,8 @@ INCLUDE_PATH="-I$XILINX_VITIS_AIETOOLS/include \
 -I$XILINX_VITIS_AIETOOLS/include/aie_api \
 -I$include_base \
 -I${AIEHLC_ROOT_DIR}/src/mlir/runtime \
+-I${AIEHLC_ROOT_DIR}/src/aiednn/micro \
+-I${AIEHLC_ROOT_DIR}/src/aiednn/engine/micro \
 -I${AIEHLC_ROOT_DIR}/include"
 
 if [ -n "$kernel_cc" ]; then
@@ -374,6 +387,12 @@ fi
 
 if [ -n "$commons_dir" ]; then
     INCLUDE_PATH="$INCLUDE_PATH -I$commons_dir"
+fi
+
+# mlir-aie's AIE kernels (an optional local clone at <repo>/mlir-aie, not bundled): a kernel may #include "linalg/mm_aie2.h" etc.;
+# found in place, so their own relative includes ("../aie_kernel_utils.h") resolve
+if [ -d "${AIEHLC_ROOT_DIR}/mlir-aie/aie_kernels" ]; then
+    INCLUDE_PATH="$INCLUDE_PATH -I${AIEHLC_ROOT_DIR}/mlir-aie/aie_kernels"
 fi
 
 # --- Set up tool prefix ---
@@ -573,6 +592,13 @@ if [[ "$use_llvm_aie" != "true" ]]; then
         return 1
     fi
 
+    # kc_relink_stack <bcf> <bytes>: set the BCF core stack and link again (sets _mk_rc)
+    kc_relink_stack() {
+        sed -i -E "s/^(_stack[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)[^[:space:]]+/\1$(printf '0x%x' "$2")/" "$1"
+        _mk_rc=0
+        $chess_elf_compiler +o "$output_dir" "$prx_file" > "$output_dir/xchessmk.log" 2>&1 || _mk_rc=$?
+        cat "$output_dir/xchessmk.log"
+    }
     # Step 3: xchessmk -> kernel ELF
     dbg_echo $chess_elf_compiler +o "$output_dir" "$prx_file"
     # Exit status kept with "|| rc=$?": callers run under set -e.
@@ -585,18 +611,39 @@ if [[ "$use_llvm_aie" != "true" ]]; then
     # find free space ... in memory DMb". Shrink the BCF stack to
     # AIEHLC_DM_MIN_STACK (default 4 KB) and link once more; hostcompile's
     # check_kernel_stack then checks chess's stack bound against the new size.
-    if [ $_mk_rc -ne 0 ] && grep -q "could not find free space for SpaceSymbol .* in memory DM" "$output_dir/xchessmk.log"; then
+    # A full data memory is also reported as "could not find space for DefSymbol <a data symbol>" (the libc atexit
+    # table of a kernel whose statics fill DMb, prog6_test.cc layer 99): kernel.map then says "Memory: DM.. (* not
+    # enough free space *)". After the relink with AIEHLC_DM_MIN_STACK, a kernel that needs more stack
+    # (kernel.calltree, written by a successful link only) is linked once more with that need rounded up to 256 B,
+    # so hostcompile's stack check passes when the data fit next to the stack the kernel really uses.
+    if [ $_mk_rc -ne 0 ] && { grep -q "could not find free space for SpaceSymbol .* in memory DM" "$output_dir/xchessmk.log" ||
+        grep -qE "^ Memory: DM[A-Za-z_]* \(\* not enough free space \*\)" "$output_dir/kernel.map" 2>/dev/null; }; then
         _bcfname=$(sed -nE 's/.*id="bridge.cfg" value="([^"]+)".*/\1/p' "$prx_file" | head -1)
         _bcf="$(dirname "$prx_file")/${_bcfname:-aieml.bcf}"
-        _st=$(awk '$1=="_stack"{print strtonum($4); exit}' "$_bcf" 2>/dev/null)
+        # (no strtonum: mawk has none, and a kernel whose stack must shrink then failed to link there)
+        _st=$(awk '$1=="_stack"{print $4; exit}' "$_bcf" 2>/dev/null)
+        [ -n "$_st" ] && _st=$(( _st ))
         _min=$(( ${AIEHLC_DM_MIN_STACK:-0x1000} ))
         if [ -n "$_st" ] && [ "$_st" -gt "$_min" ]; then
             echo "[kc.sh] kernel statics do not fit next to the ${_st} B core stack; relinking with a ${_min} B stack (AIEHLC_DM_MIN_STACK)"
-            sed -i -E "s/^(_stack[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)[^[:space:]]+/\1$(printf '0x%x' "$_min")/" "$_bcf"
-            _mk_rc=0
-            $chess_elf_compiler +o "$output_dir" "$prx_file" > "$output_dir/xchessmk.log" 2>&1 || _mk_rc=$?
-            cat "$output_dir/xchessmk.log"
+            kc_relink_stack "$_bcf" "$_min"
+            _need=$(sed -nE 's/^Maximum stack size *: *([0-9]+).*/\1/p' "$output_dir/kernel.calltree" 2>/dev/null | head -1)
+            if [ $_mk_rc -eq 0 ] && [ -n "$_need" ] && ! grep -qiE 'recurs|indirect|unknown callee|function pointer' "$output_dir/kernel.calltree"; then
+                _need=$(( (_need + 255) / 256 * 256 ))
+                if [ "$_need" -gt "$_min" ] && [ "$_need" -lt "$_st" ]; then
+                    echo "[kc.sh] the kernel needs a ${_need} B stack; relinking with it"
+                    kc_relink_stack "$_bcf" "$_need"
+                fi
+            fi
         fi
+    fi
+    # bridge reports a full PM as "... in memory PM" or "could not find space for DefSymbol"
+    if [ $_mk_rc -ne 0 ] && grep -qE "in memory PM|could not find space for DefSymbol" "$output_dir/xchessmk.log" &&
+        ! grep -q "in memory DM" "$output_dir/xchessmk.log" &&
+        ! grep -qE "^ Memory: DM[A-Za-z_]* \(\* not enough free space \*\)" "$output_dir/kernel.map" 2>/dev/null; then
+        echo "Error: kernel code does not fit the 16 KiB core program memory (BCF '_reserved PM 0x4000'); see the 'PM' section of $output_dir/kernel.map"
+    elif [ $_mk_rc -ne 0 ] && grep -qE "^ Memory: DM[A-Za-z_]* \(\* not enough free space \*\)" "$output_dir/kernel.map" 2>/dev/null; then
+        echo "Error: kernel data (stack + port buffers + statics) does not fit the core data memory; see the 'DMb' section of $output_dir/kernel.map"
     fi
     if [ $_mk_rc -ne 0 ]; then
         echo "Error: xchessmk ELF linking failed"

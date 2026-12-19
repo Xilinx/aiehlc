@@ -10,8 +10,16 @@
 // byte-identical to the original; all cross-boundary locals are carried in
 // FlowLoweringCtx (`c`).
 
+#include "../../program/program.h"
 #include "dataflowplan/plantarget.h"
+#include "dataflowplan/dataflowplan.h"
+#include <cstdlib>
+#include <map>
+#include "../../../../../../llvm/convautotile/memtile_view.h"
+#include "pass/passmemtilejoin/passmemtilejoin.h"
 #include "flowtransfer_internal.h"
+#include "dataflowplan/dataflowplan.h"
+#include "dataflowplan/plantarget.h"
 
 namespace blueprint_sched {
 
@@ -191,6 +199,9 @@ LogicalResult FlowTransferConversion::computeShimBdParams(FlowLoweringCtx &c) co
     c.useOOO = c.isManyToOne;
 
     c.shimPerTileBdIds.clear();
+    c.blockBds = 0;
+    c.shimBlockBdIds.clear();
+    c.layoutBlockStep = 0;
     c.lastShimBdHandle = Value();
     c.shimBdHandles.clear();
 
@@ -297,16 +308,33 @@ LogicalResult FlowTransferConversion::computeShimBdParams(FlowLoweringCtx &c) co
 // (resolveKernelBlock): one shim BD per kernel block, block-sized, with the
 // .tile panel-major dims when asked; no K-round iteration.
 // ---------------------------------------------------------------------------
-void FlowTransferConversion::applyKernelBlockShim(FlowLoweringCtx &c) const {
+LogicalResult FlowTransferConversion::applyKernelBlockShim(FlowLoweringCtx &c) const {
     if (!c.shimIsSender || c.isHaloSlab)
-        return;
+        return success();
     int64_t elemBytes = 1;
     if (c.memrefType.getElementType().isIntOrFloat())
         elemBytes = std::max<int64_t>(c.memrefType.getElementTypeBitWidth() / 8, 1);
     c.kb = resolveKernelBlock(passState->tensorInfo, traceFlowConfigToFuncArgIndex(c.shimFlowConfig), true,
                               isFullConnectAuto(c.op->getParentOfType<ModuleOp>()), elemBytes);
+    // A checked block that does not span its rows, where the GEMM model has no
+    // shim dims of its own: the model would stream the partition as one linear
+    // run, so each window would hold whole rows instead of the block. Follow the
+    // block when it is a plain 2-D one; anything else would be silent wrong data.
+    const bool linearRun = !c.shimDimStrides || c.shimDimStrides.empty();
+    if (c.kb.check && !c.kb.follow && !c.kb.rowContiguous && linearRun) {
+        if (!c.kb.block2D) {
+            c.op.emitError() << "input " << traceFlowConfigToFuncArgIndex(c.shimFlowConfig)
+                             << ": the kernel's blocks (#routing.kernel_block) do not span their rows and are not a "
+                                "plain 2-D block, but the shim would send the partition as one linear run -- each "
+                                "core window would hold whole rows, not the block";
+            return failure();
+        }
+        c.kb.follow = true;
+        llvm::errs() << "[KernelBlock] flowIdx=" << c.flowIndex
+                     << " input is a 2-D block the shim would send as a linear run: following it\n";
+    }
     if (!c.kb.follow)
-        return;
+        return success();
     c.perTileShimLen = c.kb.blockElems * elemBytes;
     c.shimIterStepSize = 0;
     c.shimIterWrap = 0;
@@ -347,7 +375,44 @@ void FlowTransferConversion::applyKernelBlockShim(FlowLoweringCtx &c) const {
     }
     llvm::errs() << "[KernelBlock] flowIdx=" << c.flowIndex << " input follows the kernel's blocks: " << c.kb.rounds
                  << " x " << c.perTileShimLen << " B per core, round stride " << c.kb.strideIBytes << "/"
-                 << c.kb.strideJBytes << " B" << (c.kb.tileStrides.empty() ? "" : ", .tile panel-major") << "\n";
+                 << c.kb.strideJBytes << " B" << (c.kb.tileStrides.empty() ? "" : ", 2-D / .tile dims") << "\n";
+    return success();
+}
+
+// ---------------------------------------------------------------------------
+// applyKernelBlockGather — a kernel-only output whose blocks stack straight
+// down dim 0 (resolveKernelBlock): each core's panel keeps the gather's per-core
+// addressing; one round gathers one kernel block, so the core sends `rounds`
+// blocks instead of its whole panel in one window.
+// ---------------------------------------------------------------------------
+LogicalResult FlowTransferConversion::applyKernelBlockGather(FlowLoweringCtx &c) const {
+    if (c.shimIsSender || !c.isManyToOne)
+        return success();
+    c.kb = resolveKernelBlock(passState->tensorInfo, traceFlowConfigToFuncArgIndex(c.shimFlowConfig), false,
+                              isFullConnectAuto(c.op->getParentOfType<ModuleOp>()), c.ooElementSizeBytes);
+    if (!c.kb.follow)
+        return success();
+    // The GEMM model's own per-round gathers (M sub-tiling: one C tile per round,
+    // re-armed in a host loop; a conv width-split halo) already send what the kernel
+    // stores and are board-proven: leave those ports to it and to checkKernelBlock.
+    ModuleOp mod = c.op->getParentOfType<ModuleOp>();
+    const bool gemmMRounds = passState->tileM > 0 && passState->tileM < passState->tileRows && isFullConnectAuto(mod);
+    if (gemmMRounds || detectConvHalo(passState->tensorInfo).valid) {
+        c.kb.follow = false;
+        return success();
+    }
+    if (c.ooPerCoreElements != c.kb.blockElems * c.kb.rounds) {
+        c.op.emitError() << "output: each core's region is " << c.ooPerCoreElements
+                         << " elements, but the kernel's blocks (#routing.kernel_block) cover " << c.kb.blockElems
+                         << " x " << c.kb.rounds << " -- the gather cannot place them";
+        return failure();
+    }
+    c.ooPingPongSize = c.kb.blockElems;
+    c.ooNumIterations = c.kb.rounds;
+    c.perRoundBytes = c.kb.blockElems * c.ooElementSizeBytes;
+    llvm::errs() << "[KernelBlock] flowIdx=" << c.flowIndex << " output follows the kernel's blocks: " << c.kb.rounds
+                 << " x " << c.perRoundBytes << " B per core\n";
+    return success();
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +450,10 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
 
     c.oooIterWrap = (int32_t)c.ooNumIterations;
     c.oooIterStepSize = (c.oooIterWrap > 1) ? (int32_t)(rowsPerRound * ddrRowStride) : 0;
+    // A block-following output without row dims is one contiguous panel per core:
+    // round r lands r blocks further on.
+    if (c.kb.follow && c.oooIterWrap > 1 && ddrRowStride == 0)
+        c.oooIterStepSize = (int32_t)c.perRoundBytes;
 
     // Build per-tile addressing from shimDimStrides.
     {
@@ -416,9 +485,14 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
                 kbBlockBytes *= d;
         }
         const int64_t kIterWrapMax = dfplan::planTarget().bdMaxIterWrap; // the BD iteration counter
+        // A block that is not a 64-byte multiple (c3: {1, 160}, 20 px x 8 ch) is one d0 run of words; it used
+        // to fall through to the row-major "column rounds" split below, which put the kernel's plane rounds
+        // INSIDE each BD use (80 B to each of 2 planes per 160 B block: every output row scrambled).
         const bool kbWide = kbBlockBytes % 64 == 0;
         const bool kbRun = !kbWide && kbBlockBytes % 4 == 0 && kbBlockBytes / 4 <= dfplan::planTarget().shimBdMaxWrap;
-        if (kbRounds > 1 && kbRounds <= kIterWrapMax && kbRounds == c.ooNumIterations &&
+        if (applyLayoutGather(c)) {
+            // #pragma aie_layout: placed through the declared layout (or c.layoutError, reported by checkOooGather)
+        } else if (kbRounds > 1 && kbRounds <= kIterWrapMax && kbRounds == c.ooNumIterations &&
             kbBlockBytes == c.perRoundBytes && (kbWide || kbRun)) {
             // the descriptor the rest of the gather reads (BD length, round loop), as the GEMM tile-major one
             c.outDesc = OutputTileDescriptor();
@@ -502,6 +576,22 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
                 llvm::errs() << "[OOO ShimBD] 1-row slice: " << c.ooNumIterations << " rounds along d0, "
                              << roundWords << " words/round as " << f << " x " << roundWords / f
                              << ", iter_step=" << c.oooIterStepSize << " B\n";
+            } else if (c.ooNumIterations > 1 && perTileD1Rows > 1 &&
+                       rowsPerRound * c.ooNumIterations != perTileD1Rows && stride0 == 4 &&
+                       wrap0 % c.ooNumIterations == 0 && wrap0 / c.ooNumIterations <= kShimWrapMax) {
+                // Rounds that walk the columns of a multi-row slice (a kernel window {rows, w} stepping
+                // along d1 of the tensor, e.g. gemm_kacc_ep out[ch][px]: 16 ch x 224 px per core, 14
+                // windows of {16, 16}): the row split gave 16 / 14 = 1 row per round, so each 16 x 16
+                // window was laid into one 224-word row (rows 14..15 never written). Each round = all
+                // d1 rows x wrap0 / n words, stepping wrap0 / n words along d0.
+                const int64_t roundWords = wrap0 / c.ooNumIterations;
+                strides2d.push_back(shimDimStrides[0]);
+                wraps2d.push_back(rewriter.getI32IntegerAttr(static_cast<int32_t>(roundWords)));
+                strides2d.push_back(shimDimStrides[1]);
+                wraps2d.push_back(rewriter.getI32IntegerAttr(static_cast<int32_t>(perTileD1Rows)));
+                c.oooIterStepSize = static_cast<int32_t>(roundWords * stride0);
+                llvm::errs() << "[OOO ShimBD] column rounds: " << c.ooNumIterations << " rounds of " << perTileD1Rows
+                             << " rows x " << roundWords << " words, iter_step=" << c.oooIterStepSize << " B\n";
             } else {
                 if (rowsPerRound == 0 && c.ooNumIterations > 1)
                     llvm::errs() << "[OOO ShimBD] ERROR: " << c.ooNumIterations << " rounds over " << perTileD1Rows
@@ -519,6 +609,25 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
         }
     }
 
+    // M1.3.2.1.1 F: a linear gather (no shim dims: t8_fill_probe's 1-core MemTile fill, 17 windows of 7168 B) that
+    // takes several OOO rounds: each round is the next perRoundBytes of the buffer. Without dims the step above is 0
+    // (every round on offset 0). Lay a round out as d0 x d1 words (wraps <= 1,024) and step by perRoundBytes.
+    if (!c.usedMRounds3D && !c.perTileDimStrides && c.ooNumIterations > 1 && c.oooIterStepSize == 0 &&
+        c.perRoundBytes > 0 && c.perRoundBytes % 4 == 0) {
+        constexpr int64_t kWrapMax = 1024;
+        const int64_t roundWords = c.perRoundBytes / 4;
+        int64_t f = std::min<int64_t>(roundWords, kWrapMax);
+        while (roundWords % f != 0)
+            --f;
+        c.perTileDimStrides = rewriter.getArrayAttr(
+            {rewriter.getI32IntegerAttr(4), rewriter.getI32IntegerAttr(static_cast<int32_t>(f * 4))});
+        c.perTileDimWraps = rewriter.getArrayAttr({rewriter.getI32IntegerAttr(static_cast<int32_t>(f)),
+                                                   rewriter.getI32IntegerAttr(static_cast<int32_t>(roundWords / f))});
+        c.oooIterStepSize = static_cast<int32_t>(c.perRoundBytes);
+        llvm::errs() << "[OOO ShimBD] linear rounds: " << c.ooNumIterations << " x " << c.perRoundBytes << " B as "
+                     << f << " x " << roundWords / f << " words, iter_step=" << c.oooIterStepSize << " B\n";
+    }
+
     if (c.usedMRounds3D) {
         c.perRoundBytes = c.outDesc.bdLenBytes;
         llvm::errs() << "[OOO ShimBD desc] perRoundBytes=" << c.perRoundBytes
@@ -526,35 +635,123 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
                      << " oooMRounds=" << c.oooMRounds << "\n";
     }
 
-    // Allocate N shim BD IDs
+    emitOooShimBds(c, rowsPerRound);
+}
+
+// layoutBlockBdCount: K when a #pragma aie_layout output whose core stores K > 1 blocks per launch gets one shim BD
+// per (core, block) instead of one BD whose iteration walks the K blocks. The out-of-order S2MM takes each packet's
+// BD from the core's MM2S BD (OUT_OF_ORDER_BD_ID), so core BD k of the ring names shim BD (core, k); each shim BD
+// then runs once per launch and its iteration is free for the image of a launch group (rt_img_bd) -- no per-image
+// re-base and no barrier (rt_img_rebase_bd). Needs the core's BD ring to line up with the blocks (ring length
+// pp_depth a multiple of K: K = pp_depth = 2) and K x cores free shim BDs. AIEHLC_OUT_BLOCK_BDS=0 turns it off.
+int64_t FlowTransferConversion::layoutBlockBdCount(FlowLoweringCtx &c) const {
+    const char *env = std::getenv("AIEHLC_OUT_BLOCK_BDS");
+    if (env && std::string(env) == "0")
+        return 0;
+    if (c.shimIsSender || !c.layoutError.empty() || c.layoutBlockStep <= 0 || c.oooMRounds != 1)
+        return 0;
+    const int64_t k = c.oooIterWrap;
+    const routing::TensorRoutingInfo *ti =
+        routing::lookupTensorRoutingInfo(passState->tensorInfo, traceFlowConfigToFuncArgIndex(c.shimFlowConfig));
+    int64_t depth = 2;
+    if (ti && ti->ppDepth)
+        depth = *ti->ppDepth;
+    else if (c.coreFlowConfig && c.coreFlowConfig.getPpDepth())
+        depth = *c.coreFlowConfig.getPpDepth();
+    std::string why;
+    if (k != 2 || depth != 2)
+        why = std::to_string(k) + " blocks per core and launch with " + std::to_string(depth) +
+              " core buffers (the ring of 2 core BDs names 2 shim BDs: needs 2 blocks, {.depth = 2})";
+    else if (resourceMgr && resourceMgr->freeTileBdCount(c.shimRow, c.shimCol) < k * c.numCoreTiles)
+        why = "shim (" + std::to_string(c.shimCol) + ", " + std::to_string(c.shimRow) + ") has " +
+              std::to_string(resourceMgr->freeTileBdCount(c.shimRow, c.shimCol)) + " free BDs, needs " +
+              std::to_string(k * c.numCoreTiles);
+    if (!why.empty()) {
+        llvm::errs() << "[OOO ShimBD] layout output: one BD per core, the iteration walks the blocks (" << why
+                     << ")\n";
+        return 0;
+    }
+    llvm::errs() << "[OOO ShimBD] layout output: " << k << " shim BDs per core (one per block, step "
+                 << c.layoutBlockStep << " B), the iteration is free for the image\n";
+    return k;
+}
+
+// emitOooShimBds: the per-core OOO shim BDs, created in reverse and chained by linked_bd. With blockBds = K the
+// BDs are per (core, block): BD (t, k) at the core's base + k x the block step, one execution per launch.
+void FlowTransferConversion::emitOooShimBds(FlowLoweringCtx &c, int64_t rowsPerRound) const {
+    ConversionPatternRewriter &rewriter = c.rewriter;
+    Location loc = c.loc;
+    const int64_t numCoreTiles = c.numCoreTiles;
+    const int32_t dataId = c.dataId;
+    // (#pragma memtile_staging(output), below: the join wants one contiguous block of per-core BD ids, so no
+    // per-block BDs there)
+    ModuleOp parentModule = c.op->getParentOfType<ModuleOp>();
+    const bool joined = parentModule && (memtileStaging(parentModule) & kMemtileStageOutput) && numCoreTiles > 1;
+    c.blockBds = joined ? 0 : layoutBlockBdCount(c);
+    const int64_t kb = std::max<int64_t>(c.blockBds, 1);
+    if (c.blockBds > 1) {
+        c.oooIterStepSize = 0;
+        c.oooIterWrap = 1;
+    }
+
+    // Allocate N (x K) shim BD IDs.
+    //
+    // With #pragma memtile_staging(output) the channel's out-of-order BDs move to the memtile
+    // above (StartioInterleavePass memtileOutputJoin), whose even channels own BDs 0-23
+    // (20 and 22 are the joins' re-emit BDs). Only the first id stays a real shim BD (the
+    // join's one linear BD), so the block is first .. first+N-1, contiguous as the join
+    // expects, and may run past the shim's 16 BDs -- which is what lets a mesh row of 8
+    // cores fit. Ids of the block that are also shim ids are reserved so another channel's
+    // block cannot start inside it.
     SmallVector<int32_t> shimBdIds;
-    for (int64_t t = 0; t < numCoreTiles; t++) {
+    for (int64_t t = 0; t < numCoreTiles * kb; t++) {
         int32_t bid = -1;
+        if (joined && t > 0) {
+            bid = shimBdIds[0] + (int32_t)t;
+            if (resourceMgr && bid < resourceMgr->tile(c.shimRow, c.shimCol).numBds() &&
+                !resourceMgr->tile(c.shimRow, c.shimCol).reserveBd(bid, c.flowIndex))
+                bid = -1;
+            if (bid >= 20 || bid < 0) {
+                c.op.emitError() << "memtile output join: shim (" << c.shimCol << ",0) has no contiguous block of "
+                                 << numCoreTiles << " out-of-order BD ids starting at " << shimBdIds[0]
+                                 << " below the memtile re-emit BDs (20)";
+                bid = shimBdIds[0] + (int32_t)t;
+            }
+            shimBdIds.push_back(bid);
+            continue;
+        }
         if (resourceMgr) {
             auto bdOpt = resourceMgr->allocateTileBd(c.shimRow, c.shimCol, /*ownerId=*/c.flowIndex);
             if (bdOpt)
                 bid = *bdOpt;
         }
-        if (bid < 0 && resourceMgr) { // the shim's BDs are used up: a guessed id would alias another BD
-            llvm::errs() << "[OOO ShimBD] ERROR: shim (" << c.shimCol << ", " << c.shimRow << ") has no free BD for "
-                         << "gathered core " << t << " of " << numCoreTiles << " (one shim BD per core); spread the "
-                         << "gathers over more shim columns or gather fewer cores per shim\n";
-            llvm::report_fatal_error("out of shim BDs for an out-of-order gather");
+        if (bid < 0) { // the shim's BDs are used up: a guessed id would alias another BD
+            c.op.emitError() << "shim (" << c.shimCol << ",0) is out of BDs for out-of-order output tile " << t / kb
+                             << " of " << numCoreTiles
+                             << " (one shim BD per core); add #pragma memtile_staging(output), spread the gathers "
+                                "over more shim columns or gather fewer cores per shim";
+            bid = c.shimBdIdVal + (int32_t)t;
         }
-        if (bid < 0)
-            bid = c.shimBdIdVal + (int32_t)t; // no ResourceMgr (unit tests): consecutive ids
         shimBdIds.push_back(bid);
     }
-    c.shimPerTileBdIds = shimBdIds;
+    for (int64_t t = 0; t < numCoreTiles; t++) {
+        c.shimPerTileBdIds.push_back(shimBdIds[t * kb]);
+        if (c.blockBds > 1)
+            c.shimBlockBdIds.push_back(SmallVector<int32_t, 4>(shimBdIds.begin() + t * kb,
+                                                               shimBdIds.begin() + (t + 1) * kb));
+    }
 
-    // Create N shim BDs in reverse order.
+    // Create N (x K) shim BDs in reverse order.
+    SmallVector<Value> handles(numCoreTiles * kb);
     c.shimBdHandles.resize(numCoreTiles);
-    for (int64_t t = numCoreTiles - 1; t >= 0; t--) {
+    for (int64_t i = numCoreTiles * kb - 1; i >= 0; i--) {
+        const int64_t t = i / kb, k = i % kb;
         int32_t nextBdId = -1;
-        int32_t thisBdId = shimBdIds[t];
-        int64_t ddrOffset = t * c.perTileStrideFromDims;
+        int32_t thisBdId = shimBdIds[i];
+        int64_t ddrOffset = t < (int64_t)c.layoutTileOffsets.size() ? c.layoutTileOffsets[t] : t * c.perTileStrideFromDims;
+        ddrOffset += k * c.layoutBlockStep;
 
-        Value linkedBd = (t < numCoreTiles - 1) ? c.shimBdHandles[t + 1] : Value();
+        Value linkedBd = (i < numCoreTiles * kb - 1) ? handles[i + 1] : Value();
 
         auto shimBdIdC =
             rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(thisBdId));
@@ -586,9 +783,12 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
             rewriter.getI32IntegerAttr(c.oooIterStepSize), // iter_step_size
             rewriter.getI32IntegerAttr(c.oooIterWrap));    // iter_wrap
 
-        c.shimBdHandles[t] = shimBd.getBdHandle();
+        handles[i] = shimBd.getBdHandle();
+        if (k == 0)
+            c.shimBdHandles[t] = handles[i];
 
-        llvm::errs() << "[OOO ShimBD] tile " << t << " bd_id=" << thisBdId << " pkt_id=" << (c.basePacketId + t)
+        llvm::errs() << "[OOO ShimBD] tile " << t << (c.blockBds > 1 ? " block " + std::to_string(k) : "")
+                     << " bd_id=" << thisBdId << " pkt_id=" << (c.basePacketId + t)
                      << " ddr_offset=" << ddrOffset << " len=" << c.perRoundBytes << " next_bd=" << nextBdId
                      << " iter_step=" << c.oooIterStepSize << " iter_wrap=" << c.oooIterWrap
                      << " d1_wrap=" << rowsPerRound << "\n";
@@ -596,6 +796,8 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
     c.lastShimBdHandle = c.shimBdHandles[0];
 }
 
+// Byte offset (from the core's first block) of the w-th 32-bit word of round k of a traced kernel-only
+// output: the kernel's blocks walk rounds_i (outer) x rounds_j (inner), each block row-major in the tensor.
 static int64_t kernelBlockWordOffset(routing::KernelBlockAttr kb, int64_t eb, int64_t k, int64_t w) {
     ArrayRef<int64_t> shape = kb.getShape(), tensor = kb.getTensorShape();
     SmallVector<int64_t> pitch(tensor.size(), eb);
@@ -610,7 +812,7 @@ static int64_t kernelBlockWordOffset(routing::KernelBlockAttr kb, int64_t eb, in
         if (d < kb.getStepJ().size())
             off += j * kb.getStepJ()[d] * pitch[d];
     }
-    int64_t e = w * 4 / eb;
+    int64_t e = w * 4 / eb; // element index inside the block, row-major over its shape
     for (int d = (int)shape.size() - 1; d >= 0; --d) {
         off += (e % shape[d]) * pitch[d];
         e /= shape[d];
@@ -618,6 +820,8 @@ static int64_t kernelBlockWordOffset(routing::KernelBlockAttr kb, int64_t eb, in
     return off;
 }
 
+// Byte offset of the w-th word of round k as the per-core OOO shim BD writes it (dims innermost first, d0 in
+// words), or -1 when the dims do not cover exactly the BD length (not simulated).
 static int64_t shimBdWordOffset(ArrayAttr strides, ArrayAttr wraps, int64_t iterStep, int64_t k, int64_t w) {
     int64_t off = k * iterStep;
     if (!strides || strides.empty())
@@ -631,10 +835,167 @@ static int64_t shimBdWordOffset(ArrayAttr strides, ArrayAttr wraps, int64_t iter
     return w == 0 ? off : -1;
 }
 
+// The logical byte offsets (row-major in the tensor) of the rows of block round k of core (p0, p1).
+static std::vector<int64_t> layoutBlockRows(routing::KernelBlockAttr kb, routing::TensorLayoutAttr lay, int64_t eb,
+                                            int64_t p0, int64_t p1, int64_t k) {
+    ArrayRef<int64_t> tensor = kb.getTensorShape(), shape = kb.getShape();
+    ArrayRef<int64_t> b0 = lay.getBaseP0().asArrayRef(), b1 = lay.getBaseP1().asArrayRef();
+    const size_t n = tensor.size();
+    SmallVector<int64_t> pitch(n, eb), org(n, 0);
+    for (int d = (int)n - 2; d >= 0; --d)
+        pitch[d] = pitch[d + 1] * tensor[d + 1];
+    const int64_t rj = std::max<int64_t>(kb.getRoundsJ(), 1), i = k / rj, j = k % rj;
+    for (size_t d = 0; d < n; ++d)
+        org[d] = (d < b0.size() ? b0[d] * p0 : 0) + (d < b1.size() ? b1[d] * p1 : 0) +
+                 (d < kb.getStepI().size() ? kb.getStepI()[d] * i : 0) +
+                 (d < kb.getStepJ().size() ? kb.getStepJ()[d] * j : 0);
+    int64_t rowsN = 1;
+    for (size_t d = 0; d + 1 < n; ++d)
+        rowsN *= shape[d];
+    std::vector<int64_t> rows;
+    for (int64_t r = 0; r < rowsN; ++r) {
+        int64_t rest = r, off = org[n - 1] * pitch[n - 1];
+        for (int d = (int)n - 2; d >= 0; --d) {
+            off += (org[d] + rest % shape[d]) * pitch[d];
+            rest /= shape[d];
+        }
+        rows.push_back(off);
+    }
+    return rows;
+}
+
+bool FlowTransferConversion::applyLayoutGather(FlowLoweringCtx &c) const {
+    if (c.shimIsSender)
+        return false;
+    const routing::TensorRoutingInfo *ti =
+        routing::lookupTensorRoutingInfo(passState->tensorInfo, traceFlowConfigToFuncArgIndex(c.shimFlowConfig));
+    if (!ti || !ti->layout)
+        return false;
+    routing::KernelBlockAttr kb = ti->kernelBlock;
+    routing::TensorLayoutAttr lay = ti->layout;
+    const dfplan::DataflowPlan &plan = dfplan::activePlan();
+    const int64_t eb = std::max<int64_t>(c.ooElementSizeBytes, 1);
+    if (!kb || kb.getShape().size() != kb.getTensorShape().size() || kb.getShape().empty()) {
+        c.layoutError = "the port is not a kernel-only port with traced blocks";
+        return true;
+    }
+    if (!plan.present) {
+        c.layoutError = "an output layout needs the dataflow plan's mesh (#pragma persistent_kernel + a planned input)";
+        return true;
+    }
+    int64_t blockBytes = eb;
+    for (int64_t v : kb.getShape())
+        blockBytes *= v;
+    const int64_t rounds = std::max<int64_t>(kb.getRoundsI(), 1) * std::max<int64_t>(kb.getRoundsJ(), 1);
+    if (blockBytes != c.perRoundBytes || rounds > dfplan::planTarget().bdMaxIterWrap) {
+        c.layoutError = "a block is " + std::to_string(blockBytes) + " B x " + std::to_string(rounds) +
+                        " per core, the core packet " + std::to_string(c.perRoundBytes) + " B (at most " +
+                        std::to_string(dfplan::planTarget().bdMaxIterWrap) + " blocks per core)";
+        return true;
+    }
+    const std::vector<int64_t> ext(lay.getExtents().asArrayRef().begin(), lay.getExtents().asArrayRef().end()),
+        str(lay.getStrides().asArrayRef().begin(), lay.getStrides().asArrayRef().end());
+    const int64_t rowBytes = kb.getShape().back() * eb;
+    // the BD offsets are relative to this flow's DDR buffer, the partition slice of the whole tensor (its own
+    // base: e.g. one shim's quarter of the output); the layout addresses the whole tensor's buffer
+    int64_t sliceBytes = 0;
+    {
+        SmallVector<int64_t> st;
+        int64_t off = 0;
+        if (c.memrefType && succeeded(c.memrefType.getStridesAndOffset(st, off)) && !ShapedType::isDynamic(off))
+            sliceBytes = off * eb;
+    }
+    ArrayAttr tiles = c.coreTileGroup.getTiles();
+    dfplan::Dims dims0;
+    int64_t step0 = 0;
+    c.layoutTileOffsets.clear();
+    for (Attribute ta : tiles) {
+        auto tv = cast<ArrayAttr>(ta);
+        const int64_t p1 = cast<IntegerAttr>(tv[0]).getInt() - plan.colLo,
+                      p0 = cast<IntegerAttr>(tv[1]).getInt() - plan.coreRowBase;
+        int64_t base0 = 0;
+        for (int64_t k = 0; k < rounds; ++k) {
+            std::vector<std::pair<int64_t, int64_t>> pieces;
+            for (int64_t o : layoutBlockRows(kb, lay, eb, p0, p1, k))
+                if (!dfplan::layoutPiecesOf(lay.getOffset(), ext, str, eb, o, rowBytes, pieces)) {
+                    c.layoutError = "a block row leaves the layout";
+                    return true;
+                }
+            std::vector<int64_t> starts;
+            for (const auto &pc : pieces) {
+                if (pc.second != pieces.front().second) {
+                    c.layoutError = "the layout splits a block into unequal pieces";
+                    return true;
+                }
+                starts.push_back(pc.first);
+            }
+            dfplan::Dims dims;
+            int64_t base = 0;
+            std::string why;
+            if (!dfplan::shimWalkDims(starts, pieces.front().second, dims, base, why)) {
+                c.layoutError = "core (" + std::to_string(p0) + ", " + std::to_string(p1) + ") block " +
+                                std::to_string(k) + ": " + why;
+                return true;
+            }
+            const bool first = c.layoutTileOffsets.empty() && k == 0;
+            if (first)
+                dims0 = dims;
+            if (k == 0)
+                base0 = base;
+            if (k == 1 && c.layoutTileOffsets.empty())
+                step0 = base - base0;
+            if (dims != dims0 || (k > 0 && (step0 <= 0 || base != base0 + k * step0))) {
+                c.layoutError = "the cores' blocks are not one BD walk each with a constant step per round "
+                                "(core (" + std::to_string(p0) + ", " + std::to_string(p1) + ") block " +
+                                std::to_string(k) + ")";
+                return true;
+            }
+        }
+        c.layoutTileOffsets.push_back(base0 - sliceBytes);
+    }
+    if ((int64_t)c.layoutTileOffsets.size() != c.numCoreTiles) {
+        c.layoutError = "the gather's core list does not match its BD count";
+        return true;
+    }
+    SmallVector<Attribute> sa, wa;
+    c.outDesc = OutputTileDescriptor();
+    for (const auto &[st, wr] : dims0) {
+        sa.push_back(c.rewriter.getI32IntegerAttr((int32_t)st));
+        wa.push_back(c.rewriter.getI32IntegerAttr((int32_t)wr));
+        c.outDesc.bdDims.push_back({st, wr});
+    }
+    c.outDesc.bdLenBytes = blockBytes;
+    c.outDesc.iterStep = (int32_t)(rounds > 1 ? step0 : 0);
+    c.outDesc.iterWrap = (int32_t)rounds;
+    c.outDesc.totalRounds = 1;
+    c.outDesc.roundDims.push_back({1, 0});
+    c.perTileDimStrides = c.rewriter.getArrayAttr(sa);
+    c.perTileDimWraps = c.rewriter.getArrayAttr(wa);
+    c.oooIterStepSize = c.outDesc.iterStep;
+    c.oooIterWrap = c.outDesc.iterWrap;
+    c.oooMRounds = 1;
+    c.usedMRounds3D = true;
+    c.layoutBlockStep = rounds > 1 ? step0 : 0;
+    llvm::errs() << "[OOO ShimBD desc] tensor layout: " << rounds << " x " << blockBytes << " B per core through "
+                 << lay << ", " << dims0.size() << " BD dims, iter_step " << c.oooIterStepSize << "\n";
+    return true;
+}
+
+// checkOooGather: the per-core OOO shim BDs emitShimBdOoo built must be expressible and must land where the
+// kernel stores. (1) The BD iteration counter is 6 bits (bdMaxIterWrap 64): a wrap above it is accepted by the
+// driver and every round lands on the first slot (dw1: 80 row stores per core, only the last survived).
+// (2) A traced kernel-only output gathered row-major (no tile-major / GEMM descriptor): each round's words are
+// simulated against the kernel's blocks; the "column rounds" split once put c3's two plane rounds inside each
+// 160 B BD use (GOLDEN FAIL, every output row made of two 80 B halves of other rows). A build error, not a hang.
 LogicalResult FlowTransferConversion::checkOooGather(FlowLoweringCtx &c) const {
     const int argIdx = traceFlowConfigToFuncArgIndex(c.shimFlowConfig);
     std::string tensorTy;
     llvm::raw_string_ostream(tensorTy) << c.memrefType;
+    if (!c.layoutError.empty()) {
+        c.op->emitError() << "kernel argument " << argIdx << " (" << tensorTy << "): #pragma aie_layout: "
+                          << c.layoutError;
+        return failure();
+    }
     const int64_t iterMax = dfplan::planTarget().bdMaxIterWrap;
     if (c.oooIterWrap > iterMax) {
         c.op->emitError() << "kernel argument " << argIdx << " (" << tensorTy << "): the shim BD walks "
@@ -658,7 +1019,7 @@ LogicalResult FlowTransferConversion::checkOooGather(FlowLoweringCtx &c) const {
     const int64_t rounds = std::max<int64_t>(kb.getRoundsI(), 1) * std::max<int64_t>(kb.getRoundsJ(), 1);
     const int64_t bdRounds = std::max<int64_t>(c.oooIterWrap, 1);
     if (blockBytes != c.perRoundBytes || rounds != bdRounds || (kb.getShape().back() * eb) % 4)
-        return success();
+        return success(); // window / round count: checkKernelBlock (kernel lowering) owns that mismatch
     const int64_t words = c.perRoundBytes / 4;
     for (int64_t k = 0; k < rounds; ++k)
         for (int64_t w = 0; w < words; ++w) {
@@ -679,6 +1040,394 @@ LogicalResult FlowTransferConversion::checkOooGather(FlowLoweringCtx &c) const {
     return success();
 }
 
+// MemTile residency across ops (a producer kernel's MemTile fill, read by a kernel lowered later): the facts live
+// in the program scope (program::Context: per MemTile the producer's lock token count T per launch -- the EMPTY
+// init, so both locks are back at init after every producer + consumer launch pair -- and the MemTile-local byte
+// range [lo, hi) its resident S2MM flow writes per launch, which a MemTileView MM2S may read inside, + kMtSlotPad).
+// They become dfschedule.resident edges of the program, checked there (P1.9); the program lowers producers first.
+constexpr int64_t kMtSlotPad = 256;
+
+// chainViewBd (M1.3.2.2 Pa): the un-looped MemTileView MM2S BD bd0 (iter_wrap g * t, iter_step s) becomes the chain
+// BD 0 -> BD 1 -> .. -> BD g-1, BD j at view offset j * s with iter_step g * s and iter_wrap t, and the flow's start
+// queue repeats the chain t times: pass i of the chain streams view iterations g*i .. g*i + g-1 = the original order.
+// BD 0 keeps bd0's id; BDs 1..g-1 come from the ResourceMgr and must lie in the channel's half of the MemTile BDs
+// (0..23 even channels, 24..47 odd). Returns "" (chain = the g BDs in chain order) or the reason it cannot.
+std::string FlowTransferConversion::chainViewBd(FlowLoweringCtx &c, dfschedule::ConfigDmaBdOp bd0, int64_t g,
+                                                int64_t t, SmallVector<dfschedule::ConfigDmaBdOp> &chain) const {
+    ConversionPatternRewriter &rw = c.rewriter;
+    Location loc = bd0.getLoc();
+    auto cst = [](Value v) -> std::optional<int64_t> {
+        if (auto ci = v.getDefiningOp<arith::ConstantOp>())
+            if (auto ia = dyn_cast<IntegerAttr>(ci.getValue()))
+                return ia.getInt();
+        return std::nullopt;
+    };
+    const int64_t step = bd0.getIterStepSize(), wrap = bd0.getIterWrap();
+    auto id0 = cst(bd0.getBdId()), base = cst(bd0.getOffset());
+    if (!bd0->hasAttr("mt_view") || bd0.getLinkedBd())
+        return "not a single MemTileView BD";
+    if (!id0 || !base)
+        return "view BD id / offset not constant";
+    if (step <= 0 || wrap != g * t)
+        return "view BD iteration " + std::to_string(wrap) + "x" + std::to_string(step) + "B is not " +
+               std::to_string(g) + " x " + std::to_string(t);
+    if ((step * g) / 4 > aiehlc_mtview::kMaxStepWords)
+        return "chain iter_step " + std::to_string(step * g / 4) + " words > " +
+               std::to_string(aiehlc_mtview::kMaxStepWords);
+    if (t > 256)
+        return "chain repeat " + std::to_string(t) + " > 256 (start queue)";
+    const int64_t lo = (c.shimChannel % 2) ? 24 : 0, hi = lo + 24;
+    if (*id0 < lo || *id0 >= hi)
+        return "view BD id " + std::to_string(*id0) + " outside channel " + std::to_string(c.shimChannel) + "'s BDs " +
+               std::to_string(lo) + ".." + std::to_string(hi - 1);
+    // the flow's start_io (emitScheduleStraightLine): repeat t
+    SmallVector<dfschedule::StartIoOp> starts;
+    if (c.createIoOp)
+        for (Operation *u : c.createIoOp.getIoHandle().getUsers())
+            if (auto s = dyn_cast<dfschedule::StartIoOp>(u))
+                starts.push_back(s);
+    if (starts.size() != 1)
+        return std::to_string(starts.size()) + " start_io ops for the view (one expected)";
+    SmallVector<int64_t> ids{*id0};
+    for (int64_t j = 1; j < g; ++j) {
+        std::optional<int> b;
+        if (resourceMgr)
+            b = resourceMgr->allocateTileBd(c.shimRow, c.shimCol, /*ownerId=*/c.flowIndex);
+        if (!b || *b < lo || *b >= hi)
+            return "no free BD in " + std::to_string(lo) + ".." + std::to_string(hi - 1) + " for chain BD " +
+                   std::to_string(j) + " (got " + (b ? std::to_string(*b) : std::string("none")) + ")";
+        ids.push_back(*b);
+    }
+    chain.assign(g, bd0);
+    {
+        OpBuilder::InsertionGuard guard(rw);
+        rw.setInsertionPoint(bd0);
+        Value next;
+        for (int64_t j = g - 1; j >= 1; --j) {
+            auto idC = rw.create<arith::ConstantOp>(loc, rw.getI32Type(), rw.getI32IntegerAttr((int32_t)ids[j]));
+            auto offC =
+                rw.create<arith::ConstantOp>(loc, rw.getI32Type(), rw.getI32IntegerAttr((int32_t)(*base + j * step)));
+            auto cl = cast<dfschedule::ConfigDmaBdOp>(rw.clone(*bd0.getOperation()));
+            cl.getBdIdMutable().assign(idC.getResult());
+            cl.getOffsetMutable().assign(offC.getResult());
+            if (next) {
+                cl.getLinkedBdMutable().assign(next);
+                cl.setNextBdAttr(rw.getI32IntegerAttr((int32_t)ids[j + 1]));
+            }
+            chain[j] = cl;
+            next = cl.getBdHandle();
+        }
+        if (next) {
+            bd0.getLinkedBdMutable().assign(next);
+            bd0.setNextBdAttr(rw.getI32IntegerAttr((int32_t)ids[1]));
+        }
+    }
+    for (auto bd : chain) {
+        bd.setIterStepSizeAttr(rw.getI32IntegerAttr((int32_t)(step * g)));
+        bd.setIterWrapAttr(rw.getI32IntegerAttr((int32_t)t));
+    }
+    starts[0].setRepeatCountAttr(rw.getI32IntegerAttr((int32_t)t));
+    llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTileView MM2S chain (" << c.shimCol << "," << c.shimRow
+                 << ") ch=" << c.shimChannel << " bds=";
+    for (int64_t j = 0; j < g; ++j)
+        llvm::outs() << (j ? "," : "") << ids[j];
+    llvm::outs() << " offsets=" << *base << "+j*" << step << "B iter=" << t << "x" << step * g
+                 << "B repeat=" << t << " (view iterations " << wrap << " = " << t << " passes x " << g
+                 << " BDs, pass i = iterations " << g << "i.." << g << "i+" << g - 1 << ")\n";
+    return "";
+}
+
+void FlowTransferConversion::assignMemTileLocks(FlowLoweringCtx &c) const {
+    constexpr int32_t kFull = 0, kEmpty = 1;
+    constexpr int32_t kStageFull = aiehlc_mtview::kStageFullLock, kStageEmpty = aiehlc_mtview::kStageEmptyLock;
+    int32_t pp = 2;
+    if (auto ppAttr = c.shimFlowConfig.getPpDepth())
+        pp = static_cast<int32_t>(*ppAttr);
+    if (pp < 1)
+        pp = 1;
+    SmallVector<std::pair<int64_t, dfschedule::ConfigDmaBdOp>> bds;
+    Value tile = c.shimTileOp.getTile();
+    bool dynamic = false;
+    // M1.3.1: the BDs may all sit in ONE host scf.for with constant bounds (t8_drain:
+    // one MemTile MM2S BD per round, the host starts a round and waits for it). Then
+    // the executions are e = iteration * nb + j (j = the BD's position in the body);
+    // the groups are taken over the executions and the lock values of a looped BD are
+    // computed per iteration by the host (__Runtime_mt_loop_lock, attr mt_loop_lock).
+    scf::ForOp loop;
+    bool mixedLoop = false;
+    for (Operation *user : tile.getUsers()) {
+        auto bd = dyn_cast<dfschedule::ConfigDmaBdOp>(user);
+        if (!bd)
+            continue;
+        int64_t off = -1;
+        if (auto cst = bd.getOffset().getDefiningOp<arith::ConstantOp>())
+            if (auto ia = dyn_cast<IntegerAttr>(cst.getValue()))
+                off = ia.getInt();
+        auto f = bd->getParentOfType<scf::ForOp>();
+        if (f) {
+            if (loop && loop != f)
+                mixedLoop = true;
+            loop = f;
+        } else if (off < 0)
+            dynamic = true;
+        bds.push_back({off, bd});
+    }
+    int64_t trips = 1;
+    if (loop && !mixedLoop) {
+        // The loop body is the flow's BD program; a BD of this tile outside the loop is the
+        // straight-line BD the loop lowering replaced (still a tile user until the conversion
+        // erases it; the emitted host code has none -- chain_lock_model reads the result).
+        size_t before = bds.size();
+        Block *body = loop.getBody();
+        bds.erase(std::remove_if(bds.begin(), bds.end(),
+                                 [&](const std::pair<int64_t, dfschedule::ConfigDmaBdOp> &p) {
+                                     Operation *o = const_cast<dfschedule::ConfigDmaBdOp &>(p.second).getOperation();
+                                     return o->getBlock() != body;
+                                 }),
+                  bds.end());
+        if (bds.size() != before)
+            llvm::errs() << "[mtchain] flow " << c.flowIndex << ": " << (before - bds.size())
+                         << " MemTile BD(s) outside the host loop ignored (replaced by the loop)\n";
+        dynamic = false;
+    }
+    if (loop) {
+        auto cOf = [](Value v) -> std::optional<int64_t> {
+            if (auto ci = v.getDefiningOp<arith::ConstantIndexOp>())
+                return ci.value();
+            if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+                if (auto ia = dyn_cast<IntegerAttr>(cst.getValue()))
+                    return ia.getInt();
+            return std::nullopt;
+        };
+        auto lb = cOf(loop.getLowerBound()), ub = cOf(loop.getUpperBound()), st = cOf(loop.getStep());
+        bool allIn = true;
+        for (auto &p : bds) {
+            Operation *o = p.second.getOperation();
+            if (o->getParentOfType<scf::ForOp>() != loop)
+                allIn = false;
+        }
+        if (!lb || !ub || !st || *st <= 0 || *ub <= *lb || mixedLoop || !allIn || bds.empty())
+            dynamic = true;
+        else
+            trips = (*ub - *lb + *st - 1) / *st;
+    }
+    if (loop && !dynamic)
+        std::stable_sort(bds.begin(), bds.end(),
+                         [](const std::pair<int64_t, dfschedule::ConfigDmaBdOp> &a,
+                            const std::pair<int64_t, dfschedule::ConfigDmaBdOp> &b) {
+                             Operation *oa = const_cast<dfschedule::ConfigDmaBdOp &>(a.second).getOperation();
+                             Operation *ob = const_cast<dfschedule::ConfigDmaBdOp &>(b.second).getOperation();
+                             return oa->isBeforeInBlock(ob);
+                         });
+    else
+        std::stable_sort(bds.begin(), bds.end(), [](auto &a, auto &b) { return a.first < b.first; });
+    const int64_t nb = static_cast<int64_t>(bds.size());
+    const int64_t n = nb * trips; // BD executions per launch
+    if (n == 0 || dynamic) {
+        llvm::errs() << "[mtchain] flow " << c.flowIndex << ": cannot split " << n << " MemTile BDs into pp_depth=" << pp
+                     << " lock groups" << (dynamic ? " (runtime offset / loop)" : "") << "\n";
+        c.op->emitError("mtchain: MemTile BD lock protocol not derivable for this flow");
+        if (passState)
+            passState->mtLockError = true; // GAP ffffec: fail the pass (the BDs would stay unlocked)
+        return;
+    }
+    const bool s2mm = !c.shimIsSender;
+    // megak M1.4.3.2.2.1 Pv: a staged view has its OWN pair (2 = FULL, 3 = EMPTY): the MemTile's resident producer
+    // flows keep 0 / 1 (t8 of conv1 -> conv2 on the same MemTile); its producer is the staging hop (runtime S2MM BD,
+    // FULL / EMPTY init 0 / T, T = the view's iterations: one token per view iteration).
+    const bool stagedView = !s2mm && c.mtView.find("|S") != std::string::npos;
+    const int32_t acqLock = stagedView ? kStageFull : (s2mm ? kEmpty : kFull);
+    const int32_t relLock = stagedView ? kStageEmpty : (s2mm ? kFull : kEmpty);
+    const std::pair<int64_t, int64_t> mtKey{c.shimCol, c.shimRow};
+    // split(units, T): lock amounts for `units` consecutive executions that together move T tokens:
+    //   units >= T, T | units : groups of units/T executions, the first acquires 1, the last releases 1
+    //   units <  T, units | T : every execution acquires / releases T/units
+    //   else                  : one whole group: the first acquires T, the last releases T (no overlap inside)
+    auto split = [](int64_t units, int64_t t, int64_t &perOut, int64_t &spanOut) {
+        if (units >= t && units % t == 0) {
+            perOut = units / t;
+            spanOut = 1;
+        } else if (units < t && t % units == 0) {
+            perOut = 1;
+            spanOut = t / units;
+        } else {
+            perOut = units;
+            spanOut = t;
+        }
+    };
+    int64_t per = 1, span = 1, tokens = pp;
+    if (s2mm) {
+        // the producer: pp_depth groups over its BD executions; an OOO S2MM BD with iter_wrap R > 1 repeats its
+        // acquire / release on every one of its R hardware rounds (M1.3.2.1.1 F, t8_fill: 4 BDs x 5 rounds), so a
+        // launch moves T = pp x R tokens and the EMPTY init is T (one launch fits, both locks return to init).
+        split(n, pp, per, span);
+        if (!((n >= pp && n % pp == 0) || (n < pp && pp % n == 0)))
+            llvm::errs() << "[mtchain] flow " << c.flowIndex << ": " << n
+                         << " MemTile BD executions do not split into pp_depth=" << pp
+                         << " lock groups: one whole-launch group (acquire " << pp << " first, release " << pp
+                         << " last)\n";
+        if (!loop && c.useOOO && c.oooIterWrap > 1)
+            tokens = static_cast<int64_t>(pp) * c.oooIterWrap;
+        program::Context::get().residentProduce(mtKey.first, mtKey.second, tokens);
+        {
+            int64_t wb = 0, lo0 = -1;
+            for (auto &p : bds) {
+                auto bd = p.second;
+                wb += static_cast<int64_t>(bd.getLen()) * std::max<int64_t>(1, bd.getIterWrap());
+                if (p.first >= 0 && (lo0 < 0 || p.first < lo0))
+                    lo0 = p.first;
+            }
+            wb *= trips;
+            const int64_t lo = c.mtLocalBase + std::max<int64_t>(0, lo0);
+            const std::pair<int64_t, int64_t> span{lo, lo + wb};
+            program::Context::get().residentSpan(mtKey.first, mtKey.second, span.first, span.second);
+            llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTile (" << c.shimCol << "," << c.shimRow
+                         << ") resident producer writes local [" << span.first << "," << span.second << ") = " << wb
+                         << " B per launch\n";
+        }
+    } else {
+        // M1.3.2.2 Pl (GAP 589c7c / 788363): the consumer moves EXACTLY the producer's per-launch token count T
+        // (its EMPTY init), whatever its round count: R executions with R | T acquire / release T/R each (one
+        // round = its share, overlap with the producer round by round); T | R: groups of R/T; else one whole
+        // group. Was: pp_depth groups when the executions split into pp_depth (R even: 2 tokens against the
+        // producer's pp x R -> FULL left at pp x R - 2, end_state dirty) and pp x trips only for odd R.
+        int64_t t = pp;
+        bool known = false;
+        if (stagedView) { // the staging hop releases one FULL token per view iteration of this MemTile's slice
+            t = std::max<int64_t>(1, c.shimIterWrap);
+            known = true;
+        }
+        if (!known) {
+            if (const program::ResidentFact *rf = program::Context::get().residentConsume(mtKey.first, mtKey.second)) {
+                if (rf->tokens <= 0) {
+                    llvm::errs() << "[mtchain] flow " << c.flowIndex << ": MemTile (" << c.shimCol << "," << c.shimRow
+                                 << ") has resident producers with different lock token counts\n";
+                    c.op->emitError("mtchain: MemTile MM2S lock protocol not derivable: the MemTile's resident "
+                                    "producers move different token counts per launch");
+                    if (passState)
+                        passState->mtLockError = true;
+                    return;
+                }
+                t = rf->tokens;
+                known = true;
+            }
+        }
+        if (!known) {
+            // no kernel wrote this MemTile's resident tensor before (producers are lowered first, in launch
+            // order): any lock count is a guess (was: pp_depth) and its FULL acquire would never be released
+            llvm::errs() << "[mtchain] flow " << c.flowIndex << ": no resident producer lowered before this MemTile ("
+                         << c.shimCol << "," << c.shimRow << ") MM2S\n";
+            c.op->emitError("mtchain: unlocked MemTile MM2S rejected: no resident producer of MemTile (")
+                << c.shimCol << "," << c.shimRow << ") is lowered before it (its FULL lock would never be released)";
+            if (passState)
+                passState->mtLockError = true;
+            return;
+        }
+        // a MemTileView BD repeats its acquire / release on each of its iter_wrap hardware iterations
+        const int64_t hw = (!c.mtView.empty() && c.shimIterWrap > 1 && !loop) ? c.shimIterWrap : 1;
+        if (t % hw != 0) {
+            // M1.3.2.2 Pa: more view iterations than producer tokens (4-band conv2: 64 tiles, 16 tokens). One BD
+            // repeats its lock ops on every iteration, so the iterations are grouped per token as a CHAIN of
+            // g = hw / t BDs walked t times (start-queue repeat t): BD j reads view iterations j, j + g, ...
+            // (offset j * iter_step, iter_step g * iter_step, iter_wrap t), pass i of the chain = iterations
+            // g*i .. g*i + g - 1 in stream order; BD 0 acquires 1 FULL, BD g-1 releases 1 EMPTY -> t tokens.
+            constexpr int64_t kMtBdsPerChannel = 24; // aie-rt XAie2PS MemTile: BDs 0..23 even ch, 24..47 odd ch
+            const int64_t g = (hw > t && t > 0 && hw % t == 0) ? hw / t : 0;
+            std::string why;
+            if (g == 0)
+                why = "no grouping of the iterations divides the tokens";
+            else if (g > kMtBdsPerChannel)
+                why = "a chain of " + std::to_string(g) + " BDs > " + std::to_string(kMtBdsPerChannel) +
+                      " BDs per MemTile DMA channel";
+            else if (nb != 1 || trips != 1)
+                why = std::to_string(nb) + " view BDs (one expected)";
+            SmallVector<dfschedule::ConfigDmaBdOp> chain;
+            if (why.empty())
+                why = chainViewBd(c, bds[0].second, g, t, chain);
+            if (!why.empty()) {
+                llvm::errs() << "[mtchain] flow " << c.flowIndex << ": MemTile MM2S BD repeats its lock ops on " << hw
+                             << " hardware iterations, which do not split the producer's " << t << " tokens ("
+                             << why << ")\n";
+                c.op->emitError("mtchain: unlocked MemTile MM2S rejected: the producer's ")
+                    << t << " lock tokens per launch do not split into the MM2S BD's " << hw
+                    << " iterations (" << why << ")";
+                if (passState)
+                    passState->mtLockError = true;
+                return;
+            }
+            MLIRContext *ctx = c.rewriter.getContext();
+            for (int64_t k = 0; k < g; ++k) {
+                auto bd = chain[k];
+                bd.setAcquireLockIdAttr(c.rewriter.getI32IntegerAttr(acqLock));
+                bd.setAcquireLockValAttr(c.rewriter.getI32IntegerAttr(k == 0 ? -1 : 0));
+                bd.setReleaseLockIdAttr(c.rewriter.getI32IntegerAttr(relLock));
+                bd.setReleaseLockValAttr(c.rewriter.getI32IntegerAttr(k == g - 1 ? 1 : 0));
+                bd->setAttr("mt_resident", StringAttr::get(ctx, "MM2S"));
+            }
+            llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTile (" << c.shimCol << "," << c.shimRow
+                         << ") MM2S bds=" << g << " pp_depth=" << pp << " acq_lock=" << acqLock
+                         << " rel_lock=" << relLock << " per_group=" << g << " span=1 tokens=" << t
+                         << " view_chain=" << g << "x" << t << " iterations=" << hw << "\n";
+            return;
+        }
+        split(n, t / hw, per, span); // n = the BDs of one hardware iteration when hw > 1 (no host loop)
+        tokens = t;
+        if (hw > 1 && !c.mtView.empty() && nb == 1 && c.createIoOp) {
+            // M1.3.2.2.1.1: one view BD (the per-MemTile row slice) with hw iterations runs ONE iteration per BD
+            // execution: the start queue repeats it hw times (as the chain's repeat t), hw x the lock ops above.
+            for (Operation *u : c.createIoOp.getIoHandle().getUsers())
+                if (auto st = dyn_cast<dfschedule::StartIoOp>(u)) {
+                    st.setRepeatCountAttr(c.rewriter.getI32IntegerAttr(static_cast<int32_t>(hw)));
+                    llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTileView MM2S (" << c.shimCol << ","
+                                 << c.shimRow << ") start repeat=" << hw << " (one view iteration per execution, "
+                                 << t / hw << " token(s) each)\n";
+                }
+        }
+    }
+    if (tokens > 63 || span > 63) {
+        llvm::errs() << "[mtchain] flow " << c.flowIndex << ": " << tokens << " MemTile lock tokens per launch > 63\n";
+        c.op->emitError("mtchain: MemTile lock tokens per launch exceed the lock range (63)");
+        if (passState)
+            passState->mtLockError = true;
+        return;
+    }
+    MLIRContext *ctx = c.rewriter.getContext();
+    for (int64_t k = 0; k < nb; ++k) {
+        auto bd = bds[k].second;
+        int32_t acq = (k % per == 0) ? static_cast<int32_t>(span) : 0;
+        int32_t rel = (k % per == per - 1) ? static_cast<int32_t>(span) : 0;
+        if (loop && trips > 1 && per > 1) {
+            // per-iteration values: acquire at e % per == 0, release at e % per == per - 1
+            NamedAttrList ll;
+            ll.append("nb", c.rewriter.getI32IntegerAttr(static_cast<int32_t>(nb)));
+            ll.append("j", c.rewriter.getI32IntegerAttr(static_cast<int32_t>(k)));
+            ll.append("per", c.rewriter.getI32IntegerAttr(static_cast<int32_t>(per)));
+            ll.append("span", c.rewriter.getI32IntegerAttr(static_cast<int32_t>(span)));
+            bd->setAttr("mt_loop_lock", ll.getDictionary(ctx));
+            acq = static_cast<int32_t>(span); // placeholders (comment only); the host computes them
+            rel = static_cast<int32_t>(span);
+        }
+        bd.setAcquireLockIdAttr(c.rewriter.getI32IntegerAttr(acqLock));
+        bd.setAcquireLockValAttr(c.rewriter.getI32IntegerAttr(-acq));
+        bd.setReleaseLockIdAttr(c.rewriter.getI32IntegerAttr(relLock));
+        bd.setReleaseLockValAttr(c.rewriter.getI32IntegerAttr(rel));
+        bd->setAttr("mt_resident", StringAttr::get(ctx, s2mm ? "S2MM" : "MM2S"));
+        if (s2mm && k == 0) {
+            NamedAttrList init;
+            init.append("full", c.rewriter.getI32IntegerAttr(kFull));
+            init.append("full_init", c.rewriter.getI32IntegerAttr(0));
+            init.append("empty", c.rewriter.getI32IntegerAttr(kEmpty));
+            init.append("empty_init", c.rewriter.getI32IntegerAttr(static_cast<int32_t>(tokens)));
+            bd->setAttr("mt_lock_init", init.getDictionary(ctx));
+        }
+    }
+    llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTile (" << c.shimCol << "," << c.shimRow << ") "
+                 << (s2mm ? "S2MM" : "MM2S") << " bds=" << n << " pp_depth=" << pp << " acq_lock=" << acqLock
+                 << " rel_lock=" << relLock << " per_group=" << per << " span=" << span << " tokens=" << tokens
+                 << (loop ? " loop_trips=" + std::to_string(trips) + " body_bds=" + std::to_string(nb) : std::string())
+                 << "\n";
+}
+
 // ---------------------------------------------------------------------------
 // emitShimBdNonOoo — non-OOO path: single shim BD + shim create_io
 // (orig 1359-1544).
@@ -690,6 +1439,244 @@ void FlowTransferConversion::emitShimBdNonOoo(FlowLoweringCtx &c) const {
     MemRefType memrefType = c.memrefType;
     const int32_t dataId = c.dataId;
 
+    // M1.3.2.1.2: a MemTile view (__Runtime_MemTileView): ONE MemTile MM2S BD walking the view -- up to 4 address
+    // dims (strides in bytes, d0 innermost) + the iteration dim; offset 0 = the launch argument (handle + view
+    // offset, which the runtime resolves to the band and its local offset). Locks: assignMemTileLocks.
+    if (c.memTileEnd && c.shimIsSender && !c.mtView.empty()) {
+        aiehlc_mtview::View v;
+        aiehlc_mtview::Bd vb;
+        std::string why = aiehlc_mtview::decode(c.mtView, v) ? "" : "cannot decode mt_view " + c.mtView;
+        // megak M1.4.3.2.2.1 Pv: STAGED view (__Runtime_MemTileStagedView). This MemTile (slice g) streams its core
+        // row group's row slice of the view (iterations k0 .. k0+m-1 of the port partition) out of ITS slot, which
+        // aiehlc placed at MemTile-local v.base_bytes: offset + k0*iter_step - shift[g] elements into the slot. The
+        // slot is written per launch by the staging hop (DDR src bytes [g*slot, (g+1)*slot) -> shim MM2S -> MemTile
+        // S2MM, resources from DmapToDmaphop / DmaphopToRoutinghw); the launch argument is the handle itself.
+        if (why.empty() && v.nslices > 0) {
+            aiehlc_mtview::View one = v;
+            one.nslices = 0;
+            one.offset = 0;
+            one.iter_wrap = 1;
+            aiehlc_mtview::Bd b1;
+            why = aiehlc_mtview::plan(one, v.slot_bytes, b1);
+            const int64_t iterB = b1.len_words * 4;
+            int64_t m = 0, k0 = 0, g = 0;
+            if (why.empty()) {
+                if (!(c.mtPartBytes > 0 && c.mtPartOffBytes >= 0 && iterB > 0 && c.mtRootBytes == iterB * v.iter_wrap &&
+                      c.mtPartBytes % iterB == 0 && c.mtPartOffBytes % iterB == 0))
+                    why = "port partition [" + std::to_string(c.mtPartOffBytes) + "," +
+                          std::to_string(c.mtPartOffBytes + c.mtPartBytes) + ") of " + std::to_string(c.mtRootBytes) +
+                          " B is not whole view iterations of " + std::to_string(iterB) + " B (view " +
+                          std::to_string(v.iter_wrap) + " iterations)";
+                else {
+                    m = c.mtPartBytes / iterB;
+                    k0 = c.mtPartOffBytes / iterB;
+                    const int64_t stride = v.nslices > 1 ? (v.iter_wrap - m) / (v.nslices - 1) : 0;
+                    g = stride > 0 ? k0 / stride : 0;
+                    if (g >= v.nslices || g * stride != k0)
+                        why = "row slice at view tile " + std::to_string(k0) + " (" + std::to_string(m) +
+                              " tiles) is not slice k * " + std::to_string(stride) + " of " + std::to_string(v.nslices);
+                }
+            }
+            aiehlc_mtview::Bd sb;
+            if (why.empty()) {
+                aiehlc_mtview::View sv = one;
+                sv.offset = v.offset + k0 * v.iter_step - v.shift[g];
+                sv.iter_wrap = m;
+                why = aiehlc_mtview::plan(sv, v.slot_bytes, sb);
+                if (!why.empty())
+                    why = "slice " + std::to_string(g) + " in its " + std::to_string(v.slot_bytes) + " B slot: " + why;
+            }
+            auto it = aiehlc_mtview::stageRegistry().find({c.shimCol, c.shimRow});
+            // (the stream route of the hop is DmaphopToRoutinghw's, lowered after this pass: port = -1 here)
+            if (why.empty() && (it == aiehlc_mtview::stageRegistry().end() || it->second.s2mm_bd < 0 ||
+                                it->second.shim_ch < 0))
+                why = "no staging hop allocated for MemTile (" + std::to_string(c.shimCol) + "," +
+                      std::to_string(c.shimRow) + ")";
+            if (!why.empty()) {
+                op->emitError("MemTileStagedView: ") << why;
+                if (passState)
+                    passState->mtLockError = true;
+                return;
+            }
+            const aiehlc_mtview::Stage st = it->second;
+            const int64_t dst = v.base_bytes, srcOff = g * v.slot_bytes;
+            std::optional<int> shimBd;
+            if (resourceMgr)
+                shimBd = resourceMgr->allocateTileBd(0, st.shim_col, /*ownerId=*/c.flowIndex);
+            if (!shimBd || *shimBd < 0 || *shimBd > 15) {
+                op->emitError("MemTileStagedView: no free shim BD in column ") << st.shim_col;
+                if (passState)
+                    passState->mtLockError = true;
+                return;
+            }
+            SmallVector<int32_t, 4> sst, swr;
+            for (auto &d : sb.dims) {
+                sst.push_back(static_cast<int32_t>(d.second * 4));
+                swr.push_back(static_cast<int32_t>(d.first));
+            }
+            auto offC = rewriter.create<arith::ConstantOp>(
+                loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(static_cast<int32_t>(dst + sb.offset_bytes)));
+            auto pktC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
+            auto oooC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(-1));
+            auto bd = rewriter.create<dfschedule::ConfigDmaBdOp>(
+                loc, dfschedule::BdHandleType::get(rewriter.getContext()), c.ddrBuffer, c.shimTileOp.getTile(),
+                c.shimBdIdConst.getResult(), offC.getResult(), pktC.getResult(), oooC.getResult(),
+                rewriter.getI32IntegerAttr(static_cast<int32_t>(sb.len_words * 4)), rewriter.getBoolAttr(false),
+                rewriter.getI32IntegerAttr(4294967295), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0),
+                rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(dataId), Value(),
+                rewriter.getI32ArrayAttr(sst), rewriter.getI32ArrayAttr(swr),
+                rewriter.getI32IntegerAttr(static_cast<int32_t>(sb.iter_step * 4)),
+                rewriter.getI32IntegerAttr(static_cast<int32_t>(sb.iter_wrap)));
+            bd->setAttr("mt_view", rewriter.getStringAttr(c.mtView));
+            // the staging hop = a shim BD of the launch argument (the handle; the runtime maps it to the DDR source),
+            // lowered by DfscheduleToApi to __Runtime_mt_stage right before the view BD
+            if (!c.flowRootMemref) {
+                op->emitError("MemTileStagedView: no root buffer (launch argument) for the staging hop");
+                if (passState)
+                    passState->mtLockError = true;
+                return;
+            }
+            auto stTile = rewriter.create<dfschedule::DeclareTileOp>(loc, dfschedule::TileType::get(rewriter.getContext()),
+                                                                     rewriter.getI32IntegerAttr(st.shim_col),
+                                                                     rewriter.getI32IntegerAttr(0));
+            auto stId = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(*shimBd));
+            auto stOff = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
+            auto sbd = rewriter.create<dfschedule::ConfigDmaBdOp>(
+                loc, dfschedule::BdHandleType::get(rewriter.getContext()), c.flowRootMemref, stTile.getTile(),
+                stId.getResult(), stOff.getResult(), pktC.getResult(), oooC.getResult(),
+                rewriter.getI32IntegerAttr(static_cast<int32_t>(v.slot_bytes)), rewriter.getBoolAttr(false),
+                rewriter.getI32IntegerAttr(4294967295), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0),
+                rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(dataId), Value(),
+                rewriter.getI32ArrayAttr({}), rewriter.getI32ArrayAttr({}), rewriter.getI32IntegerAttr(0),
+                rewriter.getI32IntegerAttr(1));
+            sbd->moveBefore(bd);
+            stTile->moveBefore(sbd);
+            stId->moveBefore(sbd);
+            stOff->moveBefore(sbd);
+            // src_off : bytes : dst (MemTile local) : shim_col : shim_ch : shim_bd : s2mm_ch : s2mm_bd : port : mt col
+            sbd->setAttr("mt_stage_col", rewriter.getI32IntegerAttr(static_cast<int32_t>(c.shimCol)));
+            sbd->setAttr("mt_stage_row", rewriter.getI32IntegerAttr(static_cast<int32_t>(c.shimRow)));
+            // the staging S2MM moves one FULL token per view iteration of this slice (assignMemTileLocks: t = hw)
+            sbd->setAttr("mt_stage_tokens", rewriter.getI32IntegerAttr(static_cast<int32_t>(sb.iter_wrap)));
+            sbd->setAttr("mt_stage_full", rewriter.getI32IntegerAttr(aiehlc_mtview::kStageFullLock));
+            sbd->setAttr("mt_stage_empty", rewriter.getI32IntegerAttr(aiehlc_mtview::kStageEmptyLock));
+            sbd->setAttr("mt_stage", rewriter.getStringAttr(std::to_string(srcOff) + ":" + std::to_string(v.slot_bytes) +
+                                                           ":" + std::to_string(dst) + ":" + std::to_string(st.shim_col) +
+                                                           ":" + std::to_string(st.shim_ch) + ":" +
+                                                           std::to_string(*shimBd) + ":" +
+                                                           std::to_string(st.s2mm_ch) + ":" + std::to_string(st.s2mm_bd) +
+                                                           ":" + std::to_string(st.port)));
+            c.shimIterWrap = static_cast<int32_t>(sb.iter_wrap);
+            c.lastShimBdHandle = bd.getBdHandle();
+            llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTileStagedView (" << c.shimCol << "," << c.shimRow
+                         << ") slice=" << g << " view tiles " << k0 << ".." << k0 + m - 1 << " of " << v.iter_wrap
+                         << " slot local [" << dst << "," << dst + v.slot_bytes << ") read [" << dst + sb.lo << ","
+                         << dst + sb.hi << ") " << aiehlc_mtview::describe(sb) << " stage src_off=" << srcOff
+                         << " bytes=" << v.slot_bytes << " shim(" << st.shim_col << ",0)ch" << st.shim_ch << " bd" << *shimBd
+                         << " -> s2mm ch" << st.s2mm_ch << " bd" << st.s2mm_bd << " port" << st.port << "\n";
+            return;
+        }
+        if (why.empty()) {
+            long off = v.offset;
+            v.offset = 0; // relative to the launch argument
+            why = aiehlc_mtview::plan(v, aiehlc_mtview::kMemTileBytes, vb);
+            v.offset = off;
+        }
+        if (!why.empty()) {
+            op->emitError("MemTileView: ") << why;
+            return;
+        }
+        // M1.3.2.2.1.1: the view is the a-port of the WHOLE kernel group (all its iterations), but this flow feeds
+        // only its core row group = the flow's partition of the port tensor (bytes [P, P + S) of R). Each MemTile
+        // streams ONLY its row slice: view iterations k*m .. k*m + m - 1 (m = S / iteration bytes, k = P / S), i.e.
+        // offset + k*m*iter_step and iter_wrap m. Was: every MemTile streamed all iter_wrap iterations (4x the row's
+        // bytes on the 4x4 mesh; the chain was left mid-way and the next launch hung, palmyra213 dbg3b).
+        // AIEHLC_MTVIEW_FAULT_WHOLE=1 skips the slicing (fault injection for the byte check below).
+        const int64_t iterB = vb.len_words * 4;
+        const int64_t vOffB = v.offset * v.elem_bytes; // the view's offset into the launch argument's tensor
+        const bool faultWhole = std::getenv("AIEHLC_MTVIEW_FAULT_WHOLE") != nullptr;
+        int64_t k0 = 0, m = vb.iter_wrap;
+        if (!faultWhole && c.mtPartBytes > 0 && c.mtPartOffBytes >= 0 && c.mtRootBytes == vb.bytes &&
+            c.mtPartBytes < c.mtRootBytes && iterB > 0 && c.mtPartBytes % iterB == 0 && c.mtPartOffBytes % iterB == 0) {
+            m = c.mtPartBytes / iterB;
+            k0 = c.mtPartOffBytes / iterB;
+            aiehlc_mtview::View sv = v;
+            sv.offset = v.offset + k0 * v.iter_step;
+            sv.iter_wrap = m;
+            const long voff = sv.offset;
+            sv.offset = k0 * v.iter_step; // relative to the launch argument
+            aiehlc_mtview::Bd sb;
+            why = aiehlc_mtview::plan(sv, aiehlc_mtview::kMemTileBytes, sb);
+            if (!why.empty()) {
+                op->emitError("MemTileView: row slice: ") << why;
+                if (passState)
+                    passState->mtLockError = true;
+                return;
+            }
+            vb = sb;
+            v.offset = voff;
+            v.iter_wrap = m;
+            llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTileView row slice (" << c.shimCol << ","
+                         << c.shimRow << "): view tiles " << k0 << ".." << k0 + m - 1 << " of " << c.mtRootBytes / iterB
+                         << " (port partition [" << c.mtPartOffBytes << "," << c.mtPartOffBytes + c.mtPartBytes
+                         << ") of " << c.mtRootBytes << " B), bytes=" << vb.bytes << "\n";
+        }
+        // static per-MemTile byte check: what this MemTile streams per launch == what its core row group reads
+        if (c.mtPartBytes > 0 && vb.bytes != c.mtPartBytes) {
+            op->emitError("MemTileView: whole-view stream rejected: MemTile (")
+                << c.shimCol << "," << c.shimRow << ") streams " << vb.bytes << " B from view tile " << k0
+                << " per launch, its core row group reads " << c.mtPartBytes << " B (the port partition ["
+                << c.mtPartOffBytes << "," << c.mtPartOffBytes + c.mtPartBytes << ") of " << c.mtRootBytes << " B)";
+            if (passState)
+                passState->mtLockError = true;
+            return;
+        }
+        // placement: the bytes the view reads must lie in what this MemTile's resident producer holds
+        {
+            const program::ResidentFact *rf = program::Context::get().residentConsume(c.shimCol, c.shimRow);
+            if (rf && rf->spanKnown) {
+                const int64_t a = rf->lo, b = rf->hi;
+                const int64_t rlo = vOffB + vb.lo, rhi = vOffB + vb.hi;
+                const bool held = a >= 0 && rlo >= a && rhi <= b + kMtSlotPad;
+                if (!held) {
+                    op->emitError("MemTilePlace: view source not held by its MemTile: MemTile (")
+                        << c.shimCol << "," << c.shimRow << ") view reads local [" << rlo << "," << rhi
+                        << ") but its resident producer holds [" << a << "," << b << ") (" << (b - a) << " B of the "
+                        << (rhi - rlo) << " B the view reads)";
+                    if (passState)
+                        passState->mtLockError = true;
+                    return;
+                }
+                llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTilePlace (" << c.shimCol << ","
+                             << c.shimRow << "): view reads local [" << rlo << "," << rhi
+                             << ") inside its producer's [" << a << "," << b << ") ok\n";
+            }
+        }
+        SmallVector<int32_t, 4> st, wr;
+        for (auto &d : vb.dims) {
+            st.push_back(static_cast<int32_t>(d.second * 4));
+            wr.push_back(static_cast<int32_t>(d.first));
+        }
+        auto offC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(),
+                                                       rewriter.getI32IntegerAttr(static_cast<int32_t>(vb.offset_bytes)));
+        auto pktC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
+        auto oooC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(-1));
+        auto bd = rewriter.create<dfschedule::ConfigDmaBdOp>(
+            loc, dfschedule::BdHandleType::get(rewriter.getContext()), c.ddrBuffer, c.shimTileOp.getTile(),
+            c.shimBdIdConst.getResult(), offC.getResult(), pktC.getResult(), oooC.getResult(),
+            rewriter.getI32IntegerAttr(static_cast<int32_t>(vb.len_words * 4)), rewriter.getBoolAttr(false),
+            rewriter.getI32IntegerAttr(4294967295), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0),
+            rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(dataId), Value(),
+            rewriter.getI32ArrayAttr(st), rewriter.getI32ArrayAttr(wr),
+            rewriter.getI32IntegerAttr(static_cast<int32_t>(vb.iter_step * 4)),
+            rewriter.getI32IntegerAttr(static_cast<int32_t>(vb.iter_wrap)));
+        bd->setAttr("mt_view", rewriter.getStringAttr(c.mtView));
+        c.shimIterWrap = static_cast<int32_t>(vb.iter_wrap);
+        c.lastShimBdHandle = bd.getBdHandle();
+        llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTileView MM2S bd (" << c.shimCol << "," << c.shimRow
+                     << ") view_offset=" << v.offset * v.elem_bytes << "B " << aiehlc_mtview::describe(vb) << "\n";
+        return;
+    }
     // K-accum halo slab iteration.
     if (c.shimIsSender && c.kAccumHaloSlab) {
         int64_t bitWidthK = memrefType.getElementType().isIntOrFloat() ? memrefType.getElementTypeBitWidth() : 8;
@@ -884,7 +1871,8 @@ void FlowTransferConversion::classifyScheduleMode(FlowLoweringCtx &c) const {
     }
     // A kernel-only input that follows its blocks loops once per kernel block
     // (an input the kernel takes once is sent once, outside any round loop).
-    if (c.kb.follow)
+    // (none when one BD already walks all of them: kbWalk, applyKernelBlockShim)
+    if (c.kb.follow && c.shimIsSender)
         c.needsOuterLoop = c.kb.rounds > 1 && !c.kbWalk;
 }
 
@@ -1100,6 +2088,50 @@ void FlowTransferConversion::computeMultipleInputShimBd(FlowLoweringCtx &c, Mult
     }
 }
 
+// ---------------------------------------------------------------------------
+// rereadWalk -- a kernel-block input the kernel re-reads (kb.follow, outer-round step 0: the same roundsJ
+// blocks once per outer round) sent as one block per host-loop round (rounds = outer x roundsJ, each waited)
+// runs to its end before the other inputs' loops start: the core's ping-pong holds 2 blocks, the 3rd start
+// never completes and the other inputs are never sent (gemm_kacc TR's weights on palmyra213 B1 tr=1; a GEMM
+// whose B block is re-read per output tile: wait_io TIMEOUT tile(0,0) ch=0 dir=1). Send one OUTER round per
+// loop iteration instead, offset 0, so the loop has the outer round count of the other inputs and
+// WaitMergePass interleaves them:
+//   - 3-D shim dims whose d2 steps one block: d2 walks the roundsJ blocks;
+//   - blocks that are each one contiguous run (rowContiguous) back to back (strideJ == block): the round is
+//     one linear run of roundsJ blocks (no dims).
+// Returns the per-round length in bytes (0: not a re-read walk); divides outerRounds by roundsJ and sets
+// loopDimWraps (and, for the linear run, clears the flow's shim dims).
+// ---------------------------------------------------------------------------
+static int64_t rereadWalk(FlowLoweringCtx &c, int64_t &outerRounds, ArrayAttr &loopDimWraps) {
+    const KernelBlockUse &kb = c.kb;
+    if (!(kb.follow && kb.strideIBytes == 0 && kb.roundsJ > 1 && kb.rounds > kb.roundsJ &&
+          kb.rounds % kb.roundsJ == 0))
+        return 0;
+    const bool d2Walk = c.shimDimWraps && c.shimDimStrides && c.shimDimWraps.size() == 3 &&
+                        c.shimDimStrides.size() == 3 && cast<IntegerAttr>(c.shimDimWraps[2]).getInt() == 1 &&
+                        cast<IntegerAttr>(c.shimDimStrides[2]).getInt() == kb.strideJBytes;
+    const bool linearRun = !d2Walk && kb.rowContiguous && kb.tileStrides.empty() &&
+                           kb.strideJBytes == c.perTileShimLen && c.perTileShimLen % 4 == 0;
+    if (!d2Walk && !linearRun)
+        return 0;
+    if (d2Walk) {
+        SmallVector<int32_t> w;
+        for (Attribute a : c.shimDimWraps)
+            w.push_back((int32_t)cast<IntegerAttr>(a).getInt());
+        w[2] = (int32_t)kb.roundsJ;
+        loopDimWraps = c.rewriter.getI32ArrayAttr(w);
+    } else {
+        loopDimWraps = ArrayAttr();
+        c.shimDimStrides = ArrayAttr();
+    }
+    const int64_t rereadLen = c.perTileShimLen * kb.roundsJ;
+    llvm::errs() << "[KernelBlock] flowIdx=" << c.flowIndex << " re-read walk: " << outerRounds << " x "
+                 << c.perTileShimLen << " B -> " << outerRounds / kb.roundsJ << " x " << rereadLen << " B ("
+                 << (d2Walk ? "d2 wrap " + std::to_string(kb.roundsJ) : std::string("one linear run")) << ", offset 0)\n";
+    outerRounds /= kb.roundsJ;
+    return rereadLen;
+}
+
 LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx &c) const {
     ConversionPatternRewriter &rewriter = c.rewriter;
     Location loc = c.loc;
@@ -1107,14 +2139,33 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
     const int32_t dataId = c.dataId;
     auto moduleOp = op->getParentOfType<ModuleOp>();
     bool nOuterPolicy = isNOuterPolicy(moduleOp);
+    // A kernel-block input loop waits on every round on the host; StartioInterleavePass
+    // arms the output channels in front of it (outputsBeforeRoundLoop).
+    if (c.kb.follow && moduleOp)
+        moduleOp->setAttr("routing.kernel_block_round_loop", rewriter.getUnitAttr());
 
     MultipleInputOffsetParams p;
     computeMultipleInputOffsetParams(c, moduleOp, nOuterPolicy, p);
     computeMultipleInputShimBd(c, p);
-    const int64_t outerRounds = p.outerRounds;
+    int64_t outerRounds = p.outerRounds;
     const int32_t perIterRepeat = p.perIterRepeat;
-    const int64_t subTileStride = p.subTileStride;
-    const bool halo2D = p.halo2D;
+    int64_t subTileStride = p.subTileStride;
+    bool halo2D = p.halo2D;
+    ArrayAttr loopDimWraps = c.shimDimWraps;
+    const int64_t rereadLen = rereadWalk(c, outerRounds, loopDimWraps);
+    if (rereadLen > 0) {
+        subTileStride = 0;
+        halo2D = false;
+    }
+    if (rereadLen > 0) { // the re-read walk replaces whatever computeMultipleInputShimBd chose
+        p.loopLen = rereadLen;
+        p.loopIterStep = 0;
+        p.loopIterWrap = 0;
+        p.loopRepeat = 1;
+        p.oneBd = false;
+    }
+    if (!c.mtView.empty())
+        p.oneBd = false; // a MemTileView consumer is cut per round below
     const int64_t haloHStrideBytes = p.haloHStrideBytes;
     const int64_t haloWStrideBytes = p.haloWStrideBytes;
     const int64_t haloWRoundsVal = p.haloWRoundsVal;
@@ -1146,7 +2197,7 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
     }
 
     // One round's shim BD + start at `offset`; returns the start event.
-    auto emitRoundBd = [&](Value offset) -> Value {
+    auto emitRoundBd = [&](Value offset, ArrayAttr bdStrides, ArrayAttr bdWraps, bool viewBd) -> Value {
         auto loopPktConst =
             rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
         auto loopOooConst =
@@ -1168,9 +2219,11 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
                                                        rewriter.getI32IntegerAttr(0),          // release_lock_val
                                                        rewriter.getI32IntegerAttr(dataId),     // data_id
                                                        Value(),                                // linked_bd = none
-                                                       c.shimDimStrides, c.shimDimWraps,
+                                                       bdStrides, bdWraps,
                                                        rewriter.getI32IntegerAttr(p.loopIterStep),  // iter_step_size
                                                        rewriter.getI32IntegerAttr(p.loopIterWrap)); // iter_wrap
+        if (viewBd)
+            loopBd->setAttr("mt_view", rewriter.getStringAttr(c.mtView));
         auto loopCreateIo = rewriter.create<dfschedule::ConfigCreateIoOp>(
             loc, dfschedule::IoHandleType::get(rewriter.getContext()), loopBd.getBdHandle(), c.shimTileOp.getTile(),
             rewriter.getI32IntegerAttr(c.shimChannel), rewriter.getStringAttr(c.dmaDirection),
@@ -1187,7 +2240,7 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
     if (p.oneBd) {
         // 4'. ONE BD walks every round (computeMultipleInputShimBd): armed once, no loop.
         auto zero = rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), 0);
-        finalEvents.push_back(emitRoundBd(zero));
+        finalEvents.push_back(emitRoundBd(zero, c.shimDimStrides, loopDimWraps, false));
         rewriter.create<dfschedule::ScheduleWaitOp>(loc, finalEvents);
         return success();
     }
@@ -1200,7 +2253,7 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
 
         auto forOp = rewriter.create<scf::ForOp>(loc, lb, ub, step);
         rewriter.setInsertionPointToStart(forOp.getBody());
-        Value iv = forOp.getInductionVar(); // index type
+        Value iv = forOp.getInductionVar();
 
         auto ivI32 = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), iv);
 
@@ -1223,8 +2276,79 @@ LogicalResult FlowTransferConversion::emitScheduleMultipleInput(FlowLoweringCtx 
             offset = rewriter.create<arith::MulIOp>(loc, ivI32, strideConst);
         }
 
+        // M1.3.2.1.2: a MemTileView consumer read in outerRounds host-loop rounds of loopLen bytes: round r takes
+        // the view's stream bytes [r * loopLen, (r + 1) * loopLen). That slice is ONE BD when the lower view levels
+        // fit in it whole and it covers q consecutive indices of the next level (q | wrap): dims below + (q, step),
+        // offset(r) = sum_j ((r q / M_j) mod W_j) S_j over the levels from that one up (M_j = wraps in between).
+        ArrayAttr bdStrides = c.shimDimStrides, bdWraps = loopDimWraps;
+        bool viewBd = false;
+        if (!c.mtView.empty()) {
+            aiehlc_mtview::View v;
+            aiehlc_mtview::Bd vb;
+            std::string why = aiehlc_mtview::decode(c.mtView, v) ? "" : "cannot decode " + c.mtView;
+            if (why.empty()) {
+                v.offset = 0;
+                why = aiehlc_mtview::plan(v, aiehlc_mtview::kMemTileBytes, vb);
+            }
+            std::vector<std::pair<long, long>> lv = vb.dims; // (wrap, step words), the iteration as the top level
+            if (vb.iter_wrap > 1)
+                lv.push_back({vb.iter_wrap, vb.iter_step});
+            const long cw = p.loopLen / 4;
+            size_t k = 0;
+            long pk = 1, q = 0;
+            if (why.empty() && (p.loopLen % 4 || outerRounds * p.loopLen != vb.bytes))
+                why = std::to_string(outerRounds) + " rounds x " + std::to_string(p.loopLen) + " B != the view's " +
+                      std::to_string(vb.bytes) + " B";
+            for (; why.empty() && k < lv.size(); pk *= lv[k].first, ++k)
+                if (cw % pk == 0 && lv[k].first % (cw / pk) == 0) {
+                    q = cw / pk;
+                    break;
+                }
+            if (why.empty() && q == 0)
+                why = "a round of " + std::to_string(p.loopLen) + " B does not cut the view into whole sub-blocks";
+            if (why.empty() && k >= vb.dims.size() && q > 1)
+                why = "a round spans " + std::to_string(q) + " view iterations (a looped BD runs once per round)";
+            if (why.empty() && k + (q > 1 || k == 0 ? 1 : 0) > (size_t)aiehlc_mtview::kMaxDims)
+                why = "a round needs " + std::to_string(k + 1) + " dims";
+            if (!why.empty()) {
+                op->emitError("MemTileView: consumer rounds: ") << why;
+                return failure();
+            }
+            SmallVector<int32_t, 4> st, wr;
+            for (size_t j = 0; j < k; ++j) {
+                st.push_back(static_cast<int32_t>(lv[j].second * 4));
+                wr.push_back(static_cast<int32_t>(lv[j].first));
+            }
+            if (q > 1 || k == 0) { // q == 1: the level only moves the round's offset
+                st.push_back(static_cast<int32_t>(lv[k].second * 4));
+                wr.push_back(static_cast<int32_t>(q));
+            }
+            bdStrides = rewriter.getI32ArrayAttr(st);
+            bdWraps = rewriter.getI32ArrayAttr(wr);
+            auto i32c = [&](int64_t x) {
+                return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), static_cast<int32_t>(x))
+                    .getResult();
+            };
+            Value g = rewriter.create<arith::MulIOp>(loc, ivI32, i32c(q)).getResult();
+            Value off = i32c(0);
+            long mj = 1;
+            for (size_t j = k; j < lv.size(); mj *= lv[j].first, ++j) {
+                Value idx = rewriter.create<arith::DivSIOp>(loc, g, i32c(mj)).getResult();
+                idx = rewriter.create<arith::RemSIOp>(loc, idx, i32c(lv[j].first)).getResult();
+                off = rewriter.create<arith::AddIOp>(
+                                  loc, off, rewriter.create<arith::MulIOp>(loc, idx, i32c(lv[j].second * 4)).getResult())
+                          .getResult();
+            }
+            offset = off;
+            p.loopIterStep = 0;
+            p.loopIterWrap = 0;
+            p.loopRepeat = 1;
+            viewBd = true;
+            llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTileView rounds=" << outerRounds << " x "
+                         << p.loopLen << "B: level " << k << " q=" << q << " dims=" << st.size() << "\n";
+        }
         SmallVector<Value> loopWaitEvents;
-        loopWaitEvents.push_back(emitRoundBd(offset));
+        loopWaitEvents.push_back(emitRoundBd(offset, bdStrides, bdWraps, viewBd));
         rewriter.create<dfschedule::ScheduleWaitOp>(loc, loopWaitEvents);
 
         rewriter.setInsertionPointAfter(forOp);

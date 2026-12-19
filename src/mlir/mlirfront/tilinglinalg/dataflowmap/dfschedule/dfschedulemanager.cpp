@@ -45,9 +45,15 @@ void dfscheduledialect::initialize()  {
     mlir::StringAttr nameAttr;
     if (parser.parseSymbolName(nameAttr, mlir::SymbolTable::getSymbolAttrName(), result.attributes))
         return mlir::failure();
-    
+
+    // the entry block's arguments (the host function's memrefs), when it has any: @name(%arg0: type, ...)
+    llvm::SmallVector<mlir::OpAsmParser::Argument, 4> args;
+    if (succeeded(parser.parseOptionalLParen()) && failed(parser.parseOptionalRParen()) &&
+        (parser.parseArgumentList(args, mlir::OpAsmParser::Delimiter::None, /*allowType=*/true) ||
+         parser.parseRParen()))
+        return mlir::failure();
     auto *body = result.addRegion();
-    if (parser.parseRegion(*body, {}, {}))
+    if (parser.parseRegion(*body, args))
         return mlir::failure();
     
     if (body->empty())
@@ -58,6 +64,14 @@ void dfscheduledialect::initialize()  {
 
 void dfschedule::HostBlockOp::print(::mlir::OpAsmPrinter &printer) {
     printer << " @" << getSymName();
+    // Entry block arguments are printed (and parsed back) so a dumped host module re-enters
+    // (AIEHLC_DFSCHEDULE_IR_IN); a block without arguments prints as before.
+    if (!getBody().empty() && getBody().front().getNumArguments()) {
+        printer << "(";
+        llvm::interleaveComma(getBody().front().getArguments(), printer,
+                              [&](mlir::BlockArgument a) { printer.printRegionArgument(a); });
+        printer << ")";
+    }
     printer << " ";
     printer.printRegion(getBody(), /*printEntryBlockArgs=*/false, /*printBlockTerminators=*/false);
 }
@@ -538,7 +552,9 @@ void dfschedule::ConfigDmaBdOp::print(::mlir::OpAsmPrinter &printer) {
 // ConfigDmaBdOp::verify - ensure the BD handle result has at least one user
 // and validate multi-dim addressing attributes
 ::mlir::LogicalResult dfschedule::ConfigDmaBdOp::verify() {
-    if (getBdHandle().use_empty()) {
+    // megak M1.4.3.2.2.1 Pv: a staged view's staging-hop BD (attr mt_stage) is started by its own runtime call
+    // (DfscheduleToApi -> __Runtime_mt_stage), not by a create_io
+    if (getBdHandle().use_empty() && !(*this)->hasAttr("mt_stage")) {
         return emitOpError("bd_handle result has no users; every dma_bd must "
                            "be consumed by a create_io or other operation");
     }
@@ -659,6 +675,24 @@ void dfschedule::ConfigCreateIoOp::print(::mlir::OpAsmPrinter &printer) {
 }
 
 // LoadKernelGroupOp - Load kernel group configuration
+// the load options of a kernel group (H4): lean 0 / 1, skip_bss 0 / 1 / 2 (absent: the run time's setting)
+::mlir::LogicalResult dfschedule::LoadKernelGroupOp::verify() {
+    if (auto a = getLeanAttr(); a && (a.getInt() < 0 || a.getInt() > 1))
+        return emitOpError() << "lean = " << a.getInt() << ": 0 (full kernel load) or 1 (no zero fill of port buffers)";
+    if (auto a = getSkipBssAttr(); a && (a.getInt() < 0 || a.getInt() > 2))
+        return emitOpError() << "skip_bss = " << a.getInt()
+                             << ": 0 (zero all .bss), 1 (skip all .bss) or 2 (skip port-buffer .bss only)";
+    return mlir::success();
+}
+
+// a MemTile BD's class (H5): 0 / 1, the planner's two classes of a set
+::mlir::LogicalResult dfschedule::ConfigTileBdOp::verify() {
+    if (auto a = getBdClassAttr(); a && (a.getInt() < 0 || a.getInt() > 1))
+        return emitOpError() << "bd_class = " << a.getInt()
+                             << ": 0 (BD ids from the bottom of the bank) or 1 (from the top)";
+    return mlir::success();
+}
+
 ::mlir::ParseResult dfschedule::LoadKernelGroupOp::parse(::mlir::OpAsmParser &parser, ::mlir::OperationState &result) {
     llvm::SmallVector<mlir::OpAsmParser::UnresolvedOperand, 4> tileOperands;
     llvm::SmallVector<mlir::Type, 4> tileTypes;
@@ -748,6 +782,14 @@ void dfschedule::LoadKernelGroupOp::print(::mlir::OpAsmPrinter &printer) {
         printer << "distributed_args = ";
         printer.printAttribute(distributedArgsAttr);
     }
+    // the load options (H4): printed only when set, so a module without them prints as before
+    for (auto [name, a] :
+         {std::pair<const char *, mlir::IntegerAttr>{"lean", getLeanAttr()}, {"skip_bss", getSkipBssAttr()}})
+        if (a) {
+            printer << ",";
+            printer.printNewline();
+            printer << name << " = " << a.getInt();
+        }
     printer.decreaseIndent();
     printer.printNewline();
     printer << "} ";
@@ -1341,4 +1383,34 @@ mlir::func::FuncOp dfschedulemanager::createDSKernelFunc(OpBuilder &builder, MLI
     builder.setInsertionPointToStart(entryBlock);
     builder.create<mlir::func::ReturnOp>(location);
     return funcOp;
+}
+
+// ---- program scope (dfschedule level): fields checked against program/programschema.h ----
+#include "../../program/programschema.h"
+::mlir::LogicalResult dfschedule::ProgramOp::verify() { return program::verifyProgram(*this, "dfschedule"); }
+::mlir::LogicalResult dfschedule::OpDeclOp::verify() { return program::verifyFields(*this, "dfschedule.opdecl"); }
+::mlir::LogicalResult dfschedule::RunOp::verify() {
+    return program::verifyRun<dfschedule::RunOp, dfschedule::OpDeclOp>(*this, "dfschedule");
+}
+::mlir::LogicalResult dfschedule::BatchOp::verify() { return program::verifyFields(*this, "dfschedule.batch"); }
+::mlir::LogicalResult dfschedule::SwitchOp::verify() {
+    return program::verifyEdge<dfschedule::SwitchOp, dfschedule::OpDeclOp>(*this, "dfschedule.switch");
+}
+::mlir::LogicalResult dfschedule::ResidentOp::verify() {
+    return program::verifyEdge<dfschedule::ResidentOp, dfschedule::OpDeclOp>(*this, "dfschedule.resident");
+}
+// cache maintenance and probes of a launch (programschema.h verifyLaunchPoint)
+::mlir::LogicalResult dfschedule::CacheCleanOp::verify() {
+    return program::verifyLaunchPoint(*this, "dfschedule.opdecl", getDecl(), getAt(), getPort(), "");
+}
+::mlir::LogicalResult dfschedule::CacheInvalidateOp::verify() {
+    return program::verifyLaunchPoint(*this, "dfschedule.opdecl", getDecl(), getAt(), getPort(), "");
+}
+::mlir::LogicalResult dfschedule::CacheDrainOp::verify() {
+    return program::verifyLaunchPoint(*this, "dfschedule.opdecl", getDecl(), getAt(), "", "");
+}
+::mlir::LogicalResult dfschedule::ProbeOp::verify() {
+    if (getKind().empty())
+        return emitOpError() << "kind \"\": one of " << program::probeKinds();
+    return program::verifyLaunchPoint(*this, "dfschedule.opdecl", getDecl(), getAt(), "", getKind());
 }

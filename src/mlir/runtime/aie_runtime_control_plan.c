@@ -298,8 +298,8 @@ static int acr_row_is_head(const acr_state *s, uint8_t row) {
  * which travels in id[1:0]; the chain is built as the column-subset class superset
  * (all-but-last / only-last / whole-row + broadcast) and the per-transfer class +
  * target row index are carried by the control packet's stream id at send time. */
-acr_rc acr_plan_row_add(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t shim_col, uint8_t row, uint8_t col_lo,
-                        uint8_t col_hi, uint8_t ctrl_id, int is_top) {
+static acr_rc acr_plan_row_add_east(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t shim_col, uint8_t row,
+                                    uint8_t col_lo, uint8_t col_hi, uint8_t ctrl_id, int is_top) {
     if (row == 0 || shim_col >= 64)
         return ACR_ERR_BOUNDS;
     if (col_lo < shim_col)
@@ -368,6 +368,59 @@ acr_rc acr_plan_row_add(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t sh
 
     s->rows[s->nrows++] = row;
     return ACR_OK;
+}
+
+int acr_chain_lane(uint8_t shim_col, uint8_t col_lo, uint8_t col_hi) {
+    if (col_lo >= shim_col)
+        return RT_RES_LANE_EAST;
+    return col_hi < shim_col ? RT_RES_LANE_WEST : -1;
+}
+
+static acr_port acr_mirror_port(acr_port p) { return p == ACR_WEST ? ACR_EAST : p == ACR_EAST ? ACR_WEST : p; }
+
+/* Map the ops [from..o->n) of a chain planned in mirrored columns (v = shim_col - col, spine at v = 0) to the real
+ * tiles of a chain west of the spine: columns back, EAST <-> WEST, the vertical ports on lane 1 and, on the spine
+ * column, the lane's arbiters (the lane-0 heads of another fabric may sit on the same tiles). */
+static void acr_mirror_ops(acr_oplist *o, int from, uint8_t shim_col) {
+    for (int i = from; i < o->n; i++) {
+        acr_op *op = &o->ops[i];
+        const int slave = op->kind != ACR_OP_MASTER_EN, master = op->kind == ACR_OP_MASTER_EN || op->kind == ACR_OP_CCT;
+        op->col = (uint8_t)(shim_col - op->col);
+        if (slave) {
+            op->sport = acr_mirror_port(op->sport);
+            if (op->sport == ACR_NORTH || op->sport == ACR_SOUTH)
+                op->sidx = RT_RES_LANE_WEST;
+        }
+        if (master) {
+            op->mport = acr_mirror_port(op->mport);
+            if (op->mport == ACR_NORTH || op->mport == ACR_SOUTH)
+                op->midx = RT_RES_LANE_WEST;
+        }
+        if (op->col == shim_col && (op->kind == ACR_OP_SLOT || op->kind == ACR_OP_MASTER_EN))
+            op->arbiter = (uint8_t)(op->arbiter + RT_RES_LANE_ARB_STEP);
+    }
+}
+
+acr_rc acr_plan_row_add(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t shim_col, uint8_t row, uint8_t col_lo,
+                        uint8_t col_hi, uint8_t ctrl_id, int is_top) {
+    const int lane = acr_chain_lane(shim_col, col_lo, col_hi);
+    if (lane < 0 || shim_col >= 64 || col_hi < col_lo || (s->nrows > 0 && s->lane != lane))
+        return ACR_ERR_BOUNDS;
+    if (lane == RT_RES_LANE_EAST) {
+        const acr_rc rc = acr_plan_row_add_east(s, o, b, shim_col, row, col_lo, col_hi, ctrl_id, is_top);
+        if (rc == ACR_OK)
+            s->lane = RT_RES_LANE_EAST;
+        return rc;
+    }
+    /* west of the spine: the same plan in mirrored columns (the port book of this fabric is then in mirrored
+     * columns too: it only has to be consistent with itself) */
+    const int from = o->n;
+    const acr_rc rc = acr_plan_row_add_east(s, o, b, 0, row, (uint8_t)(shim_col - col_hi), (uint8_t)(shim_col - col_lo),
+                                            ctrl_id, is_top);
+    acr_mirror_ops(o, from, shim_col);
+    if (rc == ACR_OK)
+        s->lane = RT_RES_LANE_WEST;
+    return rc;
 }
 
 uint8_t acr_shim_row_id(uint8_t k) { return (uint8_t)((1u << k) - 1u); }

@@ -912,7 +912,9 @@ struct PushOpConversion : public OpConversionPattern<dmaphop::push> {
         ArrayAttr inputShimDimStrides = nullptr;
         ArrayAttr inputShimDimWraps = nullptr;
 
-        if (srcTileType == "shim") {
+        // mtchain: a MemTile end ("mem") keeps the DDR-identical addressing so the
+        // MemTile copy of a resident tensor has the same layout as the DDR one.
+        if (srcTileType == "shim" || srcTileType == "mem") {
             auto moduleOp = op->getParentOfType<ModuleOp>();
             // Per-tensor descriptors (halo, shim_dma, layout_transform) sit on the
             // tensor's declaring op and are keyed by func-arg index. The
@@ -1235,6 +1237,33 @@ struct PullOpConversion : public OpConversionPattern<dmaphop::pull> {
 
         Value viewSplit = adaptor.getData();
 
+        // AIEHLC_OUT_GATHER_SPLIT: a part of a split row gather moves a slice (`out_gather_part`) of the row's
+        // partition slice. Fold the two into ONE slice of the root view, so the part reads as an ordinary
+        // partition view (the host's DDR subview, data_id keying) at the part's own offset.
+        if (auto partSlice = viewSplit.getDefiningOp<tensor::ExtractSliceOp>();
+            partSlice && partSlice->hasAttr("out_gather_part")) {
+            Value rowView = partSlice.getSource();
+            if (Value m = rewriter.getRemappedValue(rowView))
+                rowView = m;
+            auto rowSlice = rowView.getDefiningOp<tensor::ExtractSliceOp>();
+            if (!rowSlice || rowSlice.getStaticOffsets().size() != partSlice.getStaticOffsets().size() ||
+                llvm::any_of(rowSlice.getStaticOffsets(), ShapedType::isDynamic) ||
+                llvm::any_of(rowSlice.getStaticStrides(), [](int64_t s) { return s != 1; }))
+                return op.emitError("AIEHLC_OUT_GATHER_SPLIT: the row partition view is not a static unit-stride slice");
+            SmallVector<int64_t> offs;
+            for (auto [a, b] : llvm::zip(rowSlice.getStaticOffsets(), partSlice.getStaticOffsets()))
+                offs.push_back(a + b);
+            SmallVector<int64_t> strides(offs.size(), 1);
+            auto folded = rewriter.create<tensor::ExtractSliceOp>(
+                op.getLoc(), cast<RankedTensorType>(partSlice.getType()), rowSlice.getSource(), ValueRange{},
+                ValueRange{}, ValueRange{}, rewriter.getDenseI64ArrayAttr(offs),
+                rewriter.getDenseI64ArrayAttr(partSlice.getStaticSizes()), rewriter.getDenseI64ArrayAttr(strides));
+            for (auto na : rowSlice->getDiscardableAttrs())
+                folded->setAttr(na.getName(), na.getValue());
+            folded->setAttr("out_gather_part", partSlice->getAttr("out_gather_part"));
+            viewSplit = folded.getResult();
+        }
+
         // Find the root (pre-split) view for data_id keying.
         // The partition view (%extracted_slice_0, the ExtractDataConversion output)
         // carries the #routing.tiling descriptor (H slice_tiling rounds=4/step=7,
@@ -1491,7 +1520,7 @@ struct PullOpConversion : public OpConversionPattern<dmaphop::pull> {
         ArrayAttr shimDimStrides = nullptr;
         ArrayAttr shimDimWraps = nullptr;
 
-        if (dstTileType == "shim") {
+        if (dstTileType == "shim" || dstTileType == "mem") { // mtchain: same layout in the MemTile
             // viewSplit is the per-channel aggregate (e.g. tensor<4x16xi8> for one row-strip)
             auto viewType = dyn_cast<RankedTensorType>(viewSplit.getType());
             // rootAdaptedView is the full output tensor (e.g. tensor<16x16xi8>)
@@ -1506,6 +1535,9 @@ struct PullOpConversion : public OpConversionPattern<dmaphop::pull> {
 
                 // Per-core tile width = strip width / number of source tiles
                 int64_t tileW = outW / numTileCols; // e.g. 16/4 = 4
+                // a part of a split row gather (AIEHLC_OUT_GATHER_SPLIT) covers only its own share of the row
+                if (auto ps = viewSplit.getDefiningOp<tensor::ExtractSliceOp>(); ps && ps->hasAttr("out_gather_part"))
+                    tileW = viewType.getDimSize(1) / numTileCols;
 
                 if (numTileCols > 1) {
                     // Strides are in BYTE units in the IR.

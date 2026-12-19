@@ -134,10 +134,15 @@ list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passdmaphoptoroutinghw/planrout
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/dataflowplan.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planemit.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/plansynth.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planplio.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planboard.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/plandma.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planresource.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planreadback.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planpaths.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planresident.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planresidentaddr.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/dataflowplan/planregionir.cpp)
 # Blueprint lowering: host path + kernel path share helper/ (core-tile DMA, lock
 # and buffer config both paths must agree on).
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passblueprintlowering/helper/flowtransfer_common.cpp)
@@ -160,6 +165,30 @@ list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passdfscheduletoapi/passdfsched
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passdfscheduletokernelapi/passdfscheduletokernelapi.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passcoretraceinsert/passcoretraceinsert.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passstartiointerleave/passstartiointerleave.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passdfscheduleextern/passdfscheduleextern.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passdfscheduleextern/upperextern.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passdfscheduleextern/escapescan.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programcontext.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programbuild.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programemit.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programroute.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programbatch.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinescan.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinebuild.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinecheck.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelineddr.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinedevice.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelineextern.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinetape.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelineemit.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinekernel.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinestream.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinecli.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelineresident.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programlowered.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programextern.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/program/programpipelinecoreprog.cpp)
+list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/passmemtilejoin/passmemtilejoin.cpp)
 # tilinglinalg routing implementation
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/routingimplement/routing/routingpath.cpp)
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/routingimplement/hw/hwresource.cpp)
@@ -169,9 +198,12 @@ list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/routingimplement/routing/routin
 list(APPEND SOURCE_LIB_FILES ../runtime/aie_runtime_resource.c)
 # tilinglinalg pipeline wrapper
 list(APPEND SOURCE_LIB_FILES ./tilinglinalg/pass/tilinglinalg_pipeline.cpp)
+# its text passes over a kernel unit (no LLVM in it; aiehlc and the convautotile tools use it too)
+list(APPEND SOURCE_LIB_FILES ../../llvm/convautotile/fe_text.cpp)
 # high-level aiegraph dialect (TVM/Relay -> aiegraph -> per-op routing)
 list(APPEND SOURCE_LIB_FILES ./frontend/aiegraph/aiegraphmanager.cpp)
 list(APPEND SOURCE_LIB_FILES ./frontend/aiegraph/lower/AiegraphLowerDriver.cpp)
+list(APPEND SOURCE_LIB_FILES ./frontend/aiegraph/lower/AiegraphProgram.cpp)
 
 
 add_executable(mlirtest ${SOURCE_FILES})
@@ -378,3 +410,21 @@ target_link_libraries(mlirtest PUBLIC
     dl
 )
 target_link_options(mlirtest PRIVATE ${LLVM_LDFLAGS})
+
+# The `tape` dialect (tilinglinalg/tape/README.md): a launch tape as MLIR -- the word form / `T|` text of
+# src/mlir/runtime/aie_tape_ir.h and uc/tape_text.h, the passes tape-dead / order / hoist, the cost model and the
+# tool aiehlc-tape. Not in the default build: `make aiehlc-tape tape_dialect_test`.
+add_custom_target(tapetablegen
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tilinglinalg/tape/gen.sh ${MLIR_INC_ARGS} ${LLVM_ROOT_BIN_ARG}
+  COMMENT "Executing tablegen for the tape dialect")
+set(TAPE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/tilinglinalg/tape)
+add_library(aiehlctape STATIC EXCLUDE_FROM_ALL ${TAPE_DIR}/tapedialect.cpp ${TAPE_DIR}/tapeconvert.cpp
+  ${TAPE_DIR}/tapepasses.cpp ${TAPE_DIR}/tapecli.cpp)
+add_dependencies(aiehlctape tapetablegen)
+target_include_directories(aiehlctape PUBLIC ${TAPE_DIR} ${TAPE_DIR}/inc ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+  ${MLIR_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+target_link_libraries(aiehlctape PUBLIC MLIRIR MLIRParser MLIRPass MLIRSupport LLVMSupport)
+add_executable(aiehlc-tape EXCLUDE_FROM_ALL ${TAPE_DIR}/tapetool.cpp)
+target_link_libraries(aiehlc-tape PRIVATE aiehlctape)
+add_executable(tape_dialect_test EXCLUDE_FROM_ALL ${TAPE_DIR}/unitest/test_tape_dialect.cpp)
+target_link_libraries(tape_dialect_test PRIVATE aiehlctape)

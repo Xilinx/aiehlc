@@ -44,6 +44,10 @@ class TilingBcf {
     }
 
     void addReservedDMB(uint32_t addr, uint32_t len) { reservedDMB_.push_back({addr, len}); }
+    // The chess processor models (aie_ml and aie2ps) declare PM as 1 MiB, so without this the
+    // linker happily places .text past the core's 16 KiB program memory and only the ELF loader
+    // (aie-rt XAie_LoadElf / the ctrlpkt encoder) fails later. Reserve [addr, addr+len) in PM.
+    void addReservedPM(uint32_t addr, uint32_t len) { reservedPM_.push_back({addr, len}); }
 
     std::string generate() const {
         // Sort symbols by address
@@ -60,6 +64,9 @@ class TilingBcf {
         ostr << "_stack DM_stack 0x" << std::hex << stackAddr_ << " 0x" << std::hex << stackSize_ << "\n";
         for (const auto &r : reservedDMB_) {
             ostr << "_reserved DMb 0x" << std::hex << r.first << " 0x" << std::hex << r.second << "\n";
+        }
+        for (const auto &r : reservedPM_) {
+            ostr << "_reserved PM 0x" << std::hex << r.first << " 0x" << std::hex << r.second << "\n";
         }
         return ostr.str();
     }
@@ -119,6 +126,7 @@ class TilingBcf {
     uint32_t stackAddr_;
     uint32_t stackSize_;
     std::vector<std::pair<uint32_t, uint32_t>> reservedDMB_;
+    std::vector<std::pair<uint32_t, uint32_t>> reservedPM_;
 };
 
 // ──────────────────────────────────────────────────────────────

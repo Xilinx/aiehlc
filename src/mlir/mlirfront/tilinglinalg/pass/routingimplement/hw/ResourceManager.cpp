@@ -7,7 +7,9 @@
 // routingresource.cpp  —  ResourceMgr & RoutingTile implementation
 //====================================================================
 #include "hw/ResourceManager.h"
+#include <cstdlib>
 #include <iostream>
+#include <functional>
 #include <cstdlib>
 #include <algorithm> 
 // ── global DataIO id init ──
@@ -17,7 +19,7 @@ std::atomic<int> DataIO::next_{0};
 // CoreMemAllocator impl
 // ──────────────────────────────────────────────────────────────
 CoreMemAllocator::CoreMemAllocator(uint32_t baseAddr, uint32_t totalSize)
-    : baseAddr_(baseAddr), totalSize_(totalSize), nextFree_(baseAddr) {
+    : baseAddr_(baseAddr), totalSize_(totalSize), nextFree_(baseAddr), initBase_(baseAddr), initSize_(totalSize) {
     // Experimental: AIEHLC_DM_BUF_BASE=<addr> moves the start of the port-buffer area
     // (end stays at baseAddr+totalSize; the BCF stack shrinks to [0x70000, addr)).
     // Used to put A/B/C in different 16 KB DM banks (mm_i8_64_vec11 MEMORY_STALL study).
@@ -35,6 +37,18 @@ CoreMemAllocator::CoreMemAllocator(uint32_t baseAddr, uint32_t totalSize)
     baseAddr_ = static_cast<uint32_t>(v);
     totalSize_ = limit - baseAddr_;
     nextFree_ = baseAddr_;
+    initBase_ = baseAddr_, initSize_ = totalSize_;
+}
+
+static bool g_keepTopReserve = false;
+void CoreMemAllocator::setKeepTopReserve(bool on) { g_keepTopReserve = on; }
+static bool g_pingPongBanks = false;
+void CoreMemAllocator::setPingPongBanks(bool on) { g_pingPongBanks = on; }
+bool CoreMemAllocator::pingPongBanks() {
+    const char *e = std::getenv("AIEHLC_CORE_BANKS"); // "2": on; "0" / "3": off (also for a plan with a kept output)
+    if (e && (std::string(e) == "0" || std::string(e) == "3"))
+        return false;
+    return g_pingPongBanks || (e && std::string(e) == "2");
 }
 
 std::optional<uint32_t> CoreMemAllocator::allocate(const std::string &name, uint32_t size, uint32_t alignment,
@@ -46,6 +60,12 @@ std::optional<uint32_t> CoreMemAllocator::allocate(const std::string &name, uint
         if (slot.symbolName == name)
             return slot.address;
     }
+    if (const char *e = std::getenv("AIEHLC_CORE_BANKS"); (e && *e && *e != '0' && *e != '2') || pingPongBanks()) {
+        if (auto addr = allocateBanked(name, size, alignment)) {
+            allocations_.push_back({name, *addr, size, ownerId});
+            return addr;
+        }
+    }
     // A buffer placed by the gap search below may sit above nextFree_.
     auto overlaps = [&](uint32_t a, uint32_t sz) {
         for (const auto &slot : allocations_)
@@ -55,7 +75,14 @@ std::optional<uint32_t> CoreMemAllocator::allocate(const std::string &name, uint
     };
     // Align nextFree_ up to the requested alignment
     uint32_t aligned = (nextFree_ + alignment - 1) & ~(alignment - 1);
-    if (aligned + size > baseAddr_ + totalSize_ || overlaps(aligned, size)) {
+    // The top ~3 KB of the area hold the klog ring (DM offset 0xF800, kernel_log.h) and the kernel's statics: a
+    // buffer reaching into them left the linker no room ("could not find space for DefSymbol"); with
+    // setKeepTopReserve it goes below the area like one that does not fit.
+    constexpr uint32_t kTopReserve = 3072;
+    const bool intoReserve = g_keepTopReserve && !std::getenv("AIEHLC_DM_BUF_BASE") &&
+                             aligned + size <= baseAddr_ + totalSize_ &&
+                             aligned + size > baseAddr_ + totalSize_ - kTopReserve && size > kTopReserve;
+    if (aligned + size > baseAddr_ + totalSize_ || overlaps(aligned, size) || intoReserve) {
         // Default layout keeps a 32 KB stack at [0x70000, 0x78000) although most kernels
         // need far less (GN+SiLU 512 B, vec8 192 B per kernel.calltree). Instead of failing,
         // take the space from the top of the stack: place the buffer just below the current
@@ -136,8 +163,149 @@ uint32_t CoreMemAllocator::getSize(const std::string &name) const {
     return 0;
 }
 
+// AIEHLC_CORE_BANKS=1: the core reads both input windows every MAC cycle, and AIE-ML data
+// memory is four 16 KB banks (0x70000, 0x74000, 0x78000, 0x7C000).  Sequential placement
+// puts all four input windows in bank 2, so the A and B loads collide; mlir-aie's
+// bank-aware allocator gives each buffer its own bank.  Here input k (ping and pong)
+// takes bank 2 + k, and outputs grow down from 0x78000 into the top of the stack banks
+// (the stack then ends below them, see getLowestAddr).  Returns nullopt for anything else,
+// which falls back to sequential placement.
+std::optional<uint32_t> CoreMemAllocator::allocateBanked(const std::string &name, uint32_t size, uint32_t alignment) {
+    constexpr uint32_t kBank = 0x4000;
+    // AIEHLC_CORE_BANKS=3: every input PING from the area base up, every input PONG from AIEHLC_CORE_PONG_BASE up, the
+    // outputs from AIEHLC_CORE_OUT_BASE up (default: after the pongs' 8 KB). For a kernel whose statics fill the low
+    // banks (a 32 KB weight slice): with the area base and the pong base in different 16 KB banks, the DMA fills one
+    // input set in one bank while the core reads the other set in the other -- with ping and pong of an input in one
+    // bank (the sequential placement) the input DMA collides with the core's loads (beamformer, cascade-bf S3).
+    if (const char *e = std::getenv("AIEHLC_CORE_BANKS"); e && std::string(e) == "3") {
+        auto envAddr = [](const char *n, uint32_t dflt) {
+            const char *v = std::getenv(n);
+            return v && *v ? (uint32_t)std::strtoul(v, nullptr, 0) : dflt;
+        };
+        const uint32_t pongBase = envAddr("AIEHLC_CORE_PONG_BASE", 0);
+        if (!pongBase)
+            return std::nullopt;
+        const uint32_t outBase = envAddr("AIEHLC_CORE_OUT_BASE", pongBase + 0x2000);
+        const bool in = name.compare(0, 7, "buf_in_") == 0, out = name.compare(0, 8, "buf_out_") == 0;
+        const bool ping = name.find("_ping_") != std::string::npos;
+        if (!in && !out)
+            return std::nullopt;
+        uint32_t &cur = out ? outNext_ : bankNext_[ping ? 0 : 1];
+        if (cur == 0)
+            cur = out ? outBase : ping ? initBase_ : pongBase;
+        const uint32_t aligned = (cur + alignment - 1) & ~(alignment - 1);
+        const uint32_t limit = out ? initBase_ + totalSize_ : ping ? pongBase : outBase;
+        if (aligned + size > limit) {
+            std::cerr << "CoreMemAllocator: AIEHLC_CORE_BANKS=3: " << name << " (" << size
+                      << " B) does not fit below 0x" << std::hex << limit << std::dec << std::endl;
+            return std::nullopt;
+        }
+        cur = aligned + size;
+        return aligned;
+    }
+    // AIEHLC_CORE_BANKS=2 (or setPingPongBanks): every window's PING buffer in the 16 KB bank below the area (taken
+    // from the top of the stack), every PONG buffer in the area's first bank. A kernel computes on one buffer set while
+    // the DMA fills / drains the other: with both sets in one bank they collide on every access (a 4 x 4 FFT with input
+    // and output kept in the MemTiles: the DMA lost to the kernel's own accesses, steady frame 1784 cycles for an FFT
+    // of 1140).
+    if (pingPongBanks()) {
+        const bool ping = name.find("_ping_") != std::string::npos, pong = name.find("_pong_") != std::string::npos;
+        if (!ping && !pong)
+            return std::nullopt;
+        // pings from the bottom of the bank below the area up, pongs from the top of the area's first bank down: the
+        // linker puts the kernel's statics after the highest buffer, i.e. in the next bank, away from both sets
+        const uint32_t bankBase = ping ? initBase_ - kBank : initBase_;
+        uint32_t &cur = bankNext_[ping ? 0 : 1];
+        if (cur == 0)
+            cur = ping ? bankBase : bankBase + kBank;
+        if (ping) {
+            const uint32_t aligned = (cur + alignment - 1) & ~(alignment - 1);
+            if (aligned + size > bankBase + kBank)
+                return std::nullopt;
+            cur = aligned + size;
+            return aligned;
+        }
+        if (cur < bankBase + size)
+            return std::nullopt;
+        const uint32_t addr = (cur - size) & ~(alignment - 1);
+        if (addr < bankBase)
+            return std::nullopt;
+        cur = addr;
+        return addr;
+    }
+    auto suffix = [&](const std::string &prefix) -> int {
+        if (name.compare(0, prefix.size(), prefix) != 0)
+            return -1;
+        return std::atoi(name.c_str() + prefix.size());
+    };
+    int k = std::max(suffix("buf_in_ping_"), suffix("buf_in_pong_"));
+    if (k == 0 || k == 1) {
+        uint32_t bankBase = baseAddr_ + k * kBank;
+        uint32_t &cur = bankNext_[k];
+        if (cur == 0)
+            cur = bankBase;
+        uint32_t aligned = (cur + alignment - 1) & ~(alignment - 1);
+        if (aligned + size > bankBase + kBank)
+            return std::nullopt;
+        cur = aligned + size;
+        return aligned;
+    }
+    if (name.compare(0, 8, "buf_out_") == 0) {
+        if (outNext_ == 0)
+            outNext_ = baseAddr_;
+        uint32_t addr = (outNext_ - size) & ~(alignment - 1);
+        outNext_ = addr;
+        return addr;
+    }
+    return std::nullopt;
+}
+
+// The core stack: [stackBase, lowest buffer), less kGlobalsReserve when no gap of that size is left
+// between or above the buffers. The linker's own .data/.bss (main()'s sync_buffer, libme's
+// control_rnd/_sat, kernel statics) must land in this tile's memory (the BCF reserves everything
+// else), so a build whose buffers fill the area gives up 1 KB of stack for them instead of moving
+// a buffer: a moved buffer costs the stack its whole size and splits the free memory, which can
+// leave no room for a large aligned static (gemm_plan's 8 KB-aligned 16 KB K accumulator).
+uint32_t CoreMemAllocator::stackSize(uint32_t stackBase) const {
+    const uint32_t lowest = getLowestAddr();
+    if (lowest <= stackBase)
+        return 0;
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+    for (const auto &slot : allocations_)
+        spans.push_back({slot.address, slot.address + slot.size});
+    std::sort(spans.begin(), spans.end());
+    uint32_t cursor = lowest, gap = 0;
+    for (const auto &sp : spans) {
+        if (sp.first > cursor)
+            gap = std::max(gap, sp.first - cursor);
+        cursor = std::max(cursor, sp.second);
+    }
+    const uint32_t end = std::max(baseAddr_ + totalSize_, cursor);
+    gap = std::max(gap, end - cursor);
+    const uint32_t size = lowest - stackBase;
+    if (gap >= kGlobalsReserve || size <= kGlobalsReserve)
+        return size;
+    std::cerr << "CoreMemAllocator: no " << kGlobalsReserve << " B free next to the buffers for the linker's"
+              << " globals; the core stack gives them its top (" << std::hex << "0x" << size << " -> 0x"
+              << size - kGlobalsReserve << std::dec << " B)" << std::endl;
+    return size - kGlobalsReserve;
+}
+
+uint32_t CoreMemAllocator::getLowestAddr() const {
+    uint32_t lo = baseAddr_;
+    for (const auto &slot : allocations_)
+        lo = std::min(lo, slot.address);
+    return lo;
+}
+
 void CoreMemAllocator::reset() {
+    // A buffer placed below the area moved its start (= the core stack top) down; the next kernel of a multi-kernel
+    // build starts from the original area again, or every later kernel inherited the smallest stack of the kernels
+    // lowered before it (prog6_test.cc: layer 117 needs 25 KB of stack, got the 11.5 KB layer 43 left).
+    baseAddr_ = initBase_, totalSize_ = initSize_;
     nextFree_ = baseAddr_;
+    bankNext_[0] = bankNext_[1] = 0;
+    outNext_ = 0;
     allocations_.clear();
 }
 
@@ -410,6 +578,18 @@ std::shared_ptr<DataIO> ResourceMgr::createDataIO(IOType tp, int r, int c, DMADI
     }
     return dataioptr;
 }
+// The port indices a link a -> b may use: a stream-switch port index that exists on BOTH ends under BOTH role
+// namings. This router takes a link's output from the sender's .slave bank and its input from the receiver's
+// .master bank, while hwresource.cpp (and the dataflow-plan router, planroutes.cpp) name the banks as aie-rt
+// does (master = output). Where a tile's North and South counts differ (AIE2PS core / MemTile: aie-rt North
+// master 6 / slave 4, South master 4 / slave 6) the .slave bank alone allowed southbound port 4 / 5, which do
+// not exist (board: "Master config error, Master port(Type:4 Num:4)", the head core's output lost). Capping by
+// all four banks keeps every index valid; northbound links stay at 4 (conservative).
+static int linkPortLimit(const std::vector<PortSlot> &aSlave, const std::vector<PortSlot> &aMaster,
+                         const std::vector<PortSlot> &bMaster, const std::vector<PortSlot> &bSlave) {
+    return (int)std::min({aSlave.size(), aMaster.size(), bMaster.size(), bSlave.size()});
+}
+
 // ---------- linkAvailable ----------
 bool ResourceMgr::linkAvailable(Point a, Point b, int& portIdx) const {
     PortDirection dir=getDir(a,b), odir=opposite(dir);
@@ -417,7 +597,7 @@ bool ResourceMgr::linkAvailable(Point a, Point b, int& portIdx) const {
     const auto &vb_master = tile(b.r, b.c).bank(odir).master;
     const auto &va_master = tile(a.r, a.c).bank(dir).master;
     const auto &vb_slave = tile(b.r, b.c).bank(odir).slave;
-    int lim = std::min<int>(va_slave.size(), vb_master.size());
+    int lim = linkPortLimit(va_slave, va_master, vb_master, vb_slave);
     for (int ch = 0; ch < lim; ++ch) {
         if (va_slave[ch].used || vb_master[ch].used)
             continue;
@@ -457,12 +637,186 @@ bool ResourceMgr::occupyLinkAtPort(Point a, Point b, const int ioId, int portidx
     directionBtoA = opposite(directionAtoB);
     const auto &va_out = tile(a.r, a.c).bank(directionAtoB).slave;
     const auto &vb_in = tile(b.r, b.c).bank(directionBtoA).master;
-    if (portidx < 0 || portidx >= (int)va_out.size() || portidx >= (int)vb_in.size())
+    if (portidx < 0 || portidx >= linkPortLimit(va_out, tile(a.r, a.c).bank(directionAtoB).master, vb_in,
+                                                tile(b.r, b.c).bank(directionBtoA).slave))
         return false;
     if (va_out[portidx].used || vb_in[portidx].used)
         return false;
     return tile(a.r, a.c).allocate(IOType::Output, portidx, directionAtoB, ioId) &&
            tile(b.r, b.c).allocate(IOType::Input, portidx, directionBtoA, ioId);
+}
+
+// ---------- stream-switch connection rules ----------
+// aie-rt _XAie2PS_MemTile_StrmSwCheckPortValidity / _XAieMl_MemTile_StrmSwCheckPortValidity:
+//   case SOUTH: case NORTH:
+//       if ((Master == SOUTH || Master == NORTH) && SlvPortNum != MstrPortNum) -> XAIE_ERR_STREAM_PORT
+static bool isVertical(PortDirection d) { return d == PortDirection::North || d == PortDirection::South; }
+
+int ResourceMgr::requiredMasterIndex(::TileType tt, PortDirection slave, int si, PortDirection master) {
+    if (tt == ::TileType::Mem && isVertical(slave) && isVertical(master))
+        return si;
+    return -1;
+}
+
+bool ResourceMgr::streamConnectAllowed(::TileType tt, PortDirection slave, int si, PortDirection master, int mi,
+                                       std::string *why) {
+    int need = requiredMasterIndex(tt, slave, si, master);
+    if (need < 0 || need == mi)
+        return true;
+    if (why)
+        *why = "MemTile stream switch connects " + PortDirectiontoString(slave) + " " + std::to_string(si) + " -> " +
+               PortDirectiontoString(master) + " " + std::to_string(mi) +
+               ": a NORTH/SOUTH slave port i reaches a NORTH/SOUTH master port only on the same index (needs " +
+               PortDirectiontoString(master) + " " + std::to_string(si) +
+               "; aie-rt _XAie2PS_MemTile_StrmSwCheckPortValidity -> XAIE_ERR_STREAM_PORT)";
+    return false;
+}
+
+bool ResourceMgr::streamConnectAllowed(Point p, PortDirection slave, int si, PortDirection master, int mi,
+                                       std::string *why) const {
+    if (p.r < 0 || p.r >= rows() || p.c < 0 || p.c >= cols())
+        return true;
+    if (!streamConnectAllowed(tile(p.r, p.c).type(), slave, si, master, mi, why))
+        return false;
+    return true;
+}
+
+bool ResourceMgr::occupyLinkFrom(Point a, Point b, int ioId, PortDirection inDir, int inIdx, int &portidx,
+                                 PortDirection &pda, PortDirection &pdb, std::string *why) {
+    PortDirection out = getDir(a, b);
+    int need = inDir == PortDirection::NONE ? -1 : requiredMasterIndex(tile(a.r, a.c).type(), inDir, inIdx, out);
+    if (need < 0) {
+        if (occupyLink(a, b, ioId, portidx, pda, pdb))
+            return true;
+        if (why)
+            *why = "no free link (" + std::to_string(a.r) + "," + std::to_string(a.c) + ")->(" + std::to_string(b.r) +
+                   "," + std::to_string(b.c) + ")";
+        return false;
+    }
+    if (occupyLinkAtPort(a, b, ioId, need, pda, pdb)) {
+        portidx = need;
+        return true;
+    }
+    if (why)
+        *why = "MemTile (" + std::to_string(a.r) + "," + std::to_string(a.c) + ") passes " +
+               PortDirectiontoString(inDir) + " " + std::to_string(inIdx) + " through to " +
+               PortDirectiontoString(out) + " only on index " + std::to_string(need) +
+               " (MemTile N/S same-index rule) and that link is taken";
+    return false;
+}
+
+bool ResourceMgr::occupyPath(const std::vector<Point> &path, int ioId, PortDirection inDir, int inIdx,
+                             std::vector<int> &ports, std::string *why) {
+    ports.assign(path.size() > 0 ? path.size() - 1 : 0, -1);
+    // forward wires of a->b on idx free (a's output, b's input); reverse wires too when not forced
+    auto freeAt = [&](Point a, Point b, int idx, bool reverseToo) {
+        PortDirection d = getDir(a, b), od = opposite(d);
+        const auto &aOut = tile(a.r, a.c).bank(d).slave;
+        const auto &bIn = tile(b.r, b.c).bank(od).master;
+        if (idx < 0 || idx >= linkPortLimit(aOut, tile(a.r, a.c).bank(d).master, bIn, tile(b.r, b.c).bank(od).slave) ||
+            aOut[idx].used || bIn[idx].used)
+            return false;
+        if (!reverseToo)
+            return true;
+        const auto &aIn = tile(a.r, a.c).bank(d).master;
+        const auto &bOut = tile(b.r, b.c).bank(od).slave;
+        return !((idx < (int)aIn.size() && aIn[idx].used) || (idx < (int)bOut.size() && bOut[idx].used));
+    };
+    std::string blocked;
+    std::function<bool(size_t, PortDirection, int)> dfs = [&](size_t h, PortDirection sd, int si) -> bool {
+        if (h + 1 >= path.size())
+            return true;
+        Point a = path[h], b = path[h + 1];
+        PortDirection md = getDir(a, b);
+        int need = sd == PortDirection::NONE ? -1 : requiredMasterIndex(tile(a.r, a.c).type(), sd, si, md);
+        int lim = (int)tile(a.r, a.c).bank(md).slave.size();
+        for (int idx = need >= 0 ? need : 0; idx < (need >= 0 ? need + 1 : lim); ++idx) {
+            if (!freeAt(a, b, idx, need < 0))
+                continue;
+            ports[h] = idx;
+            if (dfs(h + 1, opposite(md), idx))
+                return true;
+        }
+        if (blocked.empty())
+            blocked = need >= 0 ? "tile (" + std::to_string(a.r) + "," + std::to_string(a.c) + ") passes " +
+                                      PortDirectiontoString(sd) + " " + std::to_string(si) + " through to " +
+                                      PortDirectiontoString(md) + " only on index " + std::to_string(need) +
+                                      " (MemTile N/S same-index rule) and that link is taken"
+                                : "no free link (" + std::to_string(a.r) + "," + std::to_string(a.c) + ")->(" +
+                                      std::to_string(b.r) + "," + std::to_string(b.c) + ")";
+        return false;
+    };
+    if (!dfs(0, inDir, inIdx)) {
+        if (why)
+            *why = "no legal port assignment for the path: " + blocked;
+        ports.assign(ports.size(), -1);
+        return false;
+    }
+    for (size_t h = 0; h + 1 < path.size(); ++h) {
+        PortDirection da, db;
+        if (!occupyLinkAtPort(path[h], path[h + 1], ioId, ports[h], da, db)) {
+            if (why)
+                *why = "internal: link taken while committing a checked path";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ResourceMgr::reserveStreamConnect(Point p, PortDirection slave, int si, PortDirection master, int mi,
+                                       int ownerId, std::string *why) {
+    if (p.r < 0 || p.r >= rows() || p.c < 0 || p.c >= cols()) {
+        if (why)
+            *why = "tile (" + std::to_string(p.r) + "," + std::to_string(p.c) + ") is outside the device";
+        return false;
+    }
+    if (!streamConnectAllowed(p, slave, si, master, mi, why))
+        return false;
+    // Same bookkeeping as occupyLinkAtPort: the stream entering p on side d is
+    // allocate(Input, idx, d) at p (and allocate(Output, idx, opposite(d)) on the
+    // neighbour), the stream leaving p on side d is allocate(Output, idx, d).
+    struct End {
+        Point t;
+        IOType io;
+        PortDirection d;
+        int idx;
+    };
+    std::vector<End> ends{{p, IOType::Input, slave, si}, {p, IOType::Output, master, mi}};
+    auto neighbour = [&](PortDirection d, Point &n) {
+        n = p;
+        switch (d) {
+        case PortDirection::North: n.r++; break;
+        case PortDirection::South: n.r--; break;
+        case PortDirection::East: n.c++; break;
+        case PortDirection::West: n.c--; break;
+        default: return false;
+        }
+        return n.r >= 0 && n.r < rows() && n.c >= 0 && n.c < cols();
+    };
+    Point n;
+    if (neighbour(slave, n))
+        ends.push_back({n, IOType::Output, opposite(slave), si});
+    if (neighbour(master, n))
+        ends.push_back({n, IOType::Input, opposite(master), mi});
+    for (auto &e : ends) {
+        const RoutingTile &t = tile(e.t.r, e.t.c);
+        static const std::vector<PortSlot> none;
+        const std::vector<PortSlot> *vec = &none;
+        try {
+            const DirBank &bk = t.bank(e.d);
+            vec = e.io == IOType::Input ? &bk.master : &bk.slave;
+        } catch (const std::out_of_range &) {
+        }
+        if (e.idx < 0 || e.idx >= (int)vec->size() || (*vec)[e.idx].used) {
+            if (why)
+                *why = PortDirectiontoString(e.d) + " " + std::to_string(e.idx) + " of tile (" + std::to_string(e.t.r) +
+                       "," + std::to_string(e.t.c) + ") does not exist or is already taken";
+            return false;
+        }
+    }
+    for (auto &e : ends)
+        tile(e.t.r, e.t.c).allocate(e.io, e.idx, e.d, ownerId);
+    return true;
 }
 
 bool ResourceMgr::occupyPointDirection(Point a,int& portidx, PortDirection& pd, bool slave) {
@@ -995,6 +1349,16 @@ bool ResourceMgr::releasePktId(int pktId, int ownerId) {
     return true;
 }
 
+std::optional<int> ResourceMgr::flowPktId(int indexInFlow) const {
+    for (int i = 1, n = 0; i < kMaxPktId; ++i) { // pkt_id=0 reserved
+        if (pktIdPool_[i].used && pktIdPool_[i].ownerId == kControlPlaneOwner)
+            continue;
+        if (n++ == indexInFlow)
+            return i;
+    }
+    return std::nullopt;
+}
+
 bool ResourceMgr::isPktIdFree(int pktId) const {
     if (pktId < 0 || pktId >= kMaxPktId)
         return false;
@@ -1058,12 +1422,16 @@ void ResourceMgr::reserveControlPlaneResources(rt_res_gen gen) {
     controlPlaneReserved_ = true;
     std::cout << "[ResourceMgr] control-plane resources reserved (gen=" << (int)gen << " pktidmask=0x" << std::hex
               << pmask << " arbmask=0x" << reservedArbiterMask_ << std::dec << " spine_col=" << spineCol
-              << " mm2s_ch=" << cp.mm2sCh << " s2mm_ch=" << cp.s2mmCh
-              << (cp.exclusive ? " exclusive" : " time-shared") << ")" << std::endl;
+              << " mm2s_ch=" << cp.mm2sCh << " s2mm_ch=" << cp.s2mmCh << (cp.exclusive ? " exclusive" : " time-shared")
+              << (cp.lane ? " lane=" + std::to_string(cp.lane) : "") << ")" << std::endl;
 }
 
 void ResourceMgr::reserveControlSpinePorts(rt_res_gen gen, int spineCol) {
     (void)gen;
+    const int lane = ctrlPlacement_.lane;
+    if (lane < 0 || lane >= RT_RES_LANES)
+        throw std::runtime_error("control spine lane out of range");
+    const int vfwd = RT_RES_VFWD_PORT_LANE(lane), vret = RT_RES_VRET_PORT_LANE(lane);
     auto reserve = [&](RoutingTile &t, PortDirection d, PortRole r, int portNum) {
         if (!t.reservePortNumber(d, r, portNum, kControlPlaneOwner))
             throw std::runtime_error("control spine port reservation conflicts with an existing route");
@@ -1072,11 +1440,11 @@ void ResourceMgr::reserveControlSpinePorts(rt_res_gen gen, int spineCol) {
         if (!isTileInPartition(row, spineCol))
             continue;
         RoutingTile &t = tile(row, spineCol);
-        reserve(t, PortDirection::North, PortRole::Master, RT_RES_VFWD_PORT);
-        reserve(t, PortDirection::North, PortRole::Slave, RT_RES_VRET_PORT);
+        reserve(t, PortDirection::North, PortRole::Master, vfwd);
+        reserve(t, PortDirection::North, PortRole::Slave, vret);
         if (row != 0) {
-            reserve(t, PortDirection::South, PortRole::Slave, RT_RES_VFWD_PORT);
-            reserve(t, PortDirection::South, PortRole::Master, RT_RES_VRET_PORT);
+            reserve(t, PortDirection::South, PortRole::Slave, vfwd);
+            reserve(t, PortDirection::South, PortRole::Master, vret);
         } else if (ctrlPlacement_.exclusive) {
             reserve(t, PortDirection::South, PortRole::Master,
                     (int)t.getPortnumFromPortIdx(PortDirection::South, PortRole::Master, ctrlPlacement_.mm2sCh));
@@ -1133,14 +1501,14 @@ std::optional<ControlShimPlacement> ResourceMgr::findFreeControlChannels(int col
     return p;
 }
 
-bool ResourceMgr::reserveControlShimBds(int col, bool shimRow) {
-    if (col < 0 || col >= cols())
-        return false;
+bool ResourceMgr::reserveControlShimBds(int col, bool shimRow, int lane) {
+    if (col < 0 || col >= cols() || lane < 0 || lane >= RT_RES_LANES || (lane != 0 && shimRow))
+        return false; // lane 1 owns the shim-row BD range: no shim-row BD control there
     RoutingTile &shim = tile(0, col);
     bool ok = true;
-    for (int bd = RT_RES_CTRL_BD_LO; bd <= RT_RES_CTRL_BD_HI; ++bd)
+    for (int bd = RT_RES_CTRL_BD_LO_LANE(lane); bd <= RT_RES_CTRL_BD_HI_LANE(lane); ++bd)
         ok &= shim.reserveBd(bd, kControlPlaneOwner);
-    for (int bd = RT_RES_CTRL_ACK_BD_LO; bd <= RT_RES_CTRL_ACK_BD_HI; ++bd)
+    for (int bd = RT_RES_CTRL_ACK_BD_LO_LANE(lane); bd <= RT_RES_CTRL_ACK_BD_HI_LANE(lane); ++bd)
         ok &= shim.reserveBd(bd, kControlPlaneOwner);
     if (shimRow) {
         for (int bd = RT_RES_SHIMROW_BD_LO; bd <= RT_RES_SHIMROW_BD_HI; ++bd)
@@ -1148,6 +1516,13 @@ bool ResourceMgr::reserveControlShimBds(int col, bool shimRow) {
         ok &= shim.reserveBd(RT_RES_SHIMROW_ACK_BD, kControlPlaneOwner);
     }
     return ok;
+}
+
+bool ResourceMgr::reserveProgramShimBd(int col, int bd) {
+    if (col < 0 || col >= cols())
+        return false;
+    RoutingTile &shim = tile(0, col);
+    return !shim.isBdFree(bd) || shim.reserveBd(bd, /*ownerId=*/-3);
 }
 
 int ResourceMgr::reservedSlotMask(uint8_t port, uint8_t is_master) const {

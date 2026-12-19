@@ -24,6 +24,21 @@
  *   - one instance keeps the kernel's name; several get one name each
  *     (`name__256_64_2304_64_1`), and each launch is rewritten to its instance.
  *
+ * A template parameter may select ports and code: the preprocessor conditionals
+ * of an instance (`#if ADD` around a port of the list, around lines of the
+ * body) are resolved after the arguments are substituted, with the #defines
+ * of the source above the template (text_cond.h); inside the port list the
+ * directive lines go too, so the port parsers read a plain list. A conditional
+ * of the port list that cannot be decided is an error.
+ *
+ * `#pragma aie_layout(port, offset, extent:stride, ...)` lines above a template
+ * whose numbers use its template parameters belong to the template: each
+ * instance gets its own copy directly above it (parameters substituted, every
+ * number folded to a literal, only the ports the instance has), so instances
+ * with different buffer layouts come from one text. Directive lines between the
+ * `template <...>` header and `__global__` (`#pragma halo_input_window`) stay
+ * with every instance.
+ *
  * Supported parameters: integral non-type (`int`, `unsigned`, `long`, `bool`,
  * `size_t`, ...) and `typename` / `class`, each with an optional default.
  * Errors (not silently ignored): a template kernel never launched, a launch
@@ -44,8 +59,13 @@ struct KernelTemplateResult {
     std::vector<std::string> notes; // one line per instance
 };
 
+// The most template __global__ kernels one program may hold (each definition counts once, however many
+// instances it has; a network of template members carries one copy of the template text per member). The
+// instantiation takes one pass over the source per template kernel; the bound only stops a runaway source.
+constexpr int kMaxTemplateKernels = 4096;
+
 // Instantiate every template __global__ kernel of `src` in place (see above).
-// No-op (found == false) for a source without one.
+// No-op (found == false) for a source without one. More than kMaxTemplateKernels is an error.
 KernelTemplateResult instantiateKernelTemplates(std::string &src, const std::string &srcDir);
 
 } // namespace convautotile

@@ -42,9 +42,10 @@ FAMILY = "r18_s2"
 KERNEL, TEST, GEN = "r18_s2_kernel.cc", "r18_s2_test.cc", "r18_s2_gen_data.py"
 Q31_REC = 144
 # the kernel's geometry macros (R2S_<name>): literals of the build, in this order
-DEFINES = ("CB", "OPC", "HO", "WO", "HP", "XR", "RPI", "RPO", "PLI", "PLO", "XBASE", "ZBASE", "OWB", "ZPL")
+DEFINES = ("CB", "OPC", "HO", "WO", "HP", "XR", "RPI", "RPO", "PLI", "PLO", "XBASE", "ZBASE", "OWB", "ZPL", "WRF", "XRING")
 DS_DEFINES = ("DS", "ZCS", "ZTS", "NPB")  # a fused member only: the downsample switch, the column / tensor strides of z,
 #                                           the weight blocks that carry the parameter record (0: a table in the core)
+WRES_MAX = 24576  # bytes of a column's weights a core holds resident (two blocks)
 PAR_TABLE_MAX = 16384  # bytes of the four columns' parameter table a core holds beside its accumulators and buffers
 Z_PRAGMA = "#pragma aie_layout(z, R2S_ZBASE, R2S_HP:R2S_RPO, R2S_ZPL:R2S_PLO, R2S_OWB:1)\n"
 Z_PRAGMA_DS = "#pragma aie_layout(z, R2S_ZBASE, R2S_HP:R2S_RPO, 4:R2S_ZCS, 2:R2S_ZTS, R2S_OPC:R2S_PLO, R2S_OWB:1)\n"
@@ -73,6 +74,20 @@ def fused_kernel(text):
     return text.replace(Z_PRAGMA, Z_PRAGMA_DS)
 
 
+X_PORT = "__global__ void r18_s2_layer(aie::port<input_window_int8 *, aie::shape<R2S_XR, R2S_CB * R2S_RPI>> x,\n"
+W_PORT = "                             aie::port<input_window_int8 *, aie::shape<R2S_WROWS, R2S_WCOLS>> w,\n"
+
+
+def wfirst_kernel(text):
+    """The kernel text of a RESIDENT member (R2S_WRF): the weight port declared first (the core-memory allocator
+    places the ports in order; the member tests launch (w, x, z) under R2S_WRF)."""
+    if text.count(X_PORT + W_PORT) != 1:
+        sys.exit("net_r18_s2.py: error: r18_s2_kernel.cc has no single x, w port pair of the plain form (the kernel changed)")
+    w = W_PORT.replace("                             ", "__global__ void r18_s2_layer(")
+    x = X_PORT.replace("__global__ void r18_s2_layer(", "                             ")
+    return text.replace(X_PORT + W_PORT, w + x)
+
+
 def geometry(ci, co, h, w, xrows=None, zrows=None, ds=False):
     """The R2S_* geometry of a stride-2 layer ci -> co channels on an h x w input (pad 1, kernel 3).
     xrows / zrows: rows per plane of the input / output image as the layer file has them (the network layout,
@@ -81,16 +96,26 @@ def geometry(ci, co, h, w, xrows=None, zrows=None, ds=False):
     ho, wo = h // 2, w // 2
     hp = -(-ho // MESH) * MESH
     rpi, rpo = 8 * pitch(w), 8 * pitch(wo)
-    xr, zpr, cb = 2 * hp + 1, zrows or ho + 2, ci // 8
+    cb, opc = ci // 8, co // 8 // MESH
+    nq, wq = opc // 4, 2304 + (256 if ds else 0)
+    # resident weights (R2S_WRF): the column's weights held for the launch as two blocks in the depth-2 window when
+    # they fit beside the x / z windows (R18_S2W=0: the streamed form everywhere)
+    npb = -(-psz(opc * (2 if ds else 1)) // wq) if ds and MESH * psz(opc * (2 if ds else 1)) > PAR_TABLE_MAX else 0
+    wrf = 2 if (os.environ.get("R18_S2W", "1") != "0" and not npb and cb % 2 == 0 and -(-wo // 8) <= 4
+                and cb * nq * wq <= WRES_MAX) else 0
+    xr, zpr = 2 * hp + 1, zrows or ho + 2
     xpr = max(xrows or h + 2, xr)
     assert zpr >= ho + 2, "the output planes have fewer rows than the tensor and its border"
-    opc = co // 8 // MESH
     g = dict(CB=cb, OPC=opc, HO=ho, WO=wo, HP=hp, XR=xr, RPI=rpi, RPO=rpo, PLI=xpr * rpi, PLO=zpr * rpo, XBASE=0,
              ZBASE=rpo + 8, OWB=8 * wo, ZPL=MESH * opc, ZPR=zpr, XPR=xpr, XIMG=cb * xpr * rpi)
     g.update(DS=int(bool(ds)), ZPLT=g["ZPL"] * (2 if ds else 1), OPT=opc * (2 if ds else 1), ZCS=opc * g["PLO"],
              ZTS=g["ZPL"] * g["PLO"], WQ=2304 + (256 if ds else 0))
     # the parameter record as the column's first weight blocks when the table of four columns is too large
-    g["NPB"] = -(-psz(g["OPT"]) // g["WQ"]) if ds and MESH * psz(g["OPT"]) > PAR_TABLE_MAX else 0
+    g["NPB"] = npb
+    assert npb == (-(-psz(g["OPT"]) // g["WQ"]) if ds and MESH * psz(g["OPT"]) > PAR_TABLE_MAX else 0)
+    g["WRF"] = wrf
+    xb = 2 * (hp // MESH) + 1  # the resident form's x blocks per core (one padded row each): its MemTile ring divides it
+    g["XRING"] = next(k for k in (3, 5, 7, 9, xb) if xb % k == 0)
     last = g["ZBASE"] + (hp - 1) * rpo + (g["ZPLT"] - 1) * g["PLO"] + g["OWB"]   # one past the highest byte stored
     g["ZGUARD"] = max(0, -(-(last - g["ZPLT"] * g["PLO"]) // 64) * 64)
     g["ZIMG"] = g["ZPLT"] * g["PLO"] + g["ZGUARD"]
@@ -129,6 +154,10 @@ def gen_single(g2, layer, out, npz_dir, root, n, rec):
     if build_defs.get("R2S_DS"):  # the layer file carries the downsample: the fused member's output layout
         kpath = os.path.join(out, KERNEL)
         text = fused_kernel(open(kpath).read())
+        open(kpath, "w").write(text)
+    if build_defs.get("R2S_WRF"):  # resident weights: the weight port first
+        kpath = os.path.join(out, KERNEL)
+        text = wfirst_kernel(open(kpath).read())
         open(kpath, "w").write(text)
     nimg = int(os.environ.get("R18_N") or n or 2)
     build_defs.update(TEST_DEFS, R2S_N=nimg)

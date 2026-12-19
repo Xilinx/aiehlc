@@ -78,6 +78,21 @@ int rt_cpe_target(const rt_cpe_dev *d, int col, int row, uint32_t paddr, uint32_
     return 0;
 }
 
+int rt_cpe_seg_in_window(uint32_t prog_mem_size, uint32_t data_mem_size, uint32_t paddr, uint32_t len) {
+    if (len == 0U)
+        return 1;
+    const uint64_t end = (uint64_t)paddr + len; /* exclusive */
+    if (paddr < prog_mem_size)
+        return end <= prog_mem_size;
+    return data_mem_size && (paddr / data_mem_size) == (uint32_t)((end - 1U) / data_mem_size);
+}
+
+int rt_cpe_is_port_buf_name(const char *n) {
+    return strncmp(n, "buf_in_ping_", 12) == 0 || strncmp(n, "buf_in_pong_", 12) == 0 ||
+           strncmp(n, "buf_out_ping_", 13) == 0 || strncmp(n, "buf_out_pong_", 13) == 0 ||
+           strcmp(n, "__aiehlc_dm_overlay") == 0;
+}
+
 /* True if [lo, hi) is fully covered by the kernel's DMA port buffers
  * (buf_in_ping_N / buf_in_pong_N / buf_out_ping_N / buf_out_pong_N symbols in
  * the ELF .symtab). Port buffers are always written before they are read, so
@@ -106,9 +121,7 @@ int rt_cpe_elf_range_is_port_bufs(const unsigned char *elf, uint32_t lo, uint32_
             const uint32_t a = sym[k].st_value, e = sym[k].st_value + sym[k].st_size;
             if (sym[k].st_size == 0U || a > cur || e <= best_end)
                 continue;
-            const char *n = strtab + sym[k].st_name;
-            if (strncmp(n, "buf_in_ping_", 12) != 0 && strncmp(n, "buf_in_pong_", 12) != 0 &&
-                strncmp(n, "buf_out_ping_", 13) != 0 && strncmp(n, "buf_out_pong_", 13) != 0)
+            if (!rt_cpe_is_port_buf_name(strtab + sym[k].st_name))
                 continue;
             best_end = e;
         }
@@ -123,12 +136,17 @@ int rt_cpe_elf_range_is_port_bufs(const unsigned char *elf, uint32_t lo, uint32_
  * bytes plus the zero-initialised tail [filesz, memsz) (.bss), unless that tail
  * is made only of DMA port buffers. XAie_LoadElfMem zero-fills the tail; the
  * control-packet encoders used to drop it, leaving stale DM in kernel statics. */
+static int g_cpe_zero_bss = 1;
+/* Persistent engines that switch kernel ELFs mid-run keep state in .bss across
+ * the switch (yoloengine variants): they turn the zero-fill off. Default on. */
+void rt_cpe_set_zero_bss(int on) { g_cpe_zero_bss = on != 0; }
+
 uint32_t rt_cpe_seg_load_len(const unsigned char *elf, const void *phdr_v) {
     const Elf32_Phdr *phdr = (const Elf32_Phdr *)phdr_v;
     if (phdr->p_type != (uint32_t)PT_LOAD)
         return 0U;
     uint32_t filesz = phdr->p_filesz, memsz = phdr->p_memsz;
-    if (memsz <= filesz)
+    if (memsz <= filesz || !g_cpe_zero_bss)
         return filesz;
     if (rt_cpe_elf_range_is_port_bufs(elf, phdr->p_vaddr + filesz, phdr->p_vaddr + memsz))
         return filesz;
@@ -146,22 +164,22 @@ uint32_t rt_cpe_count_pkts(const rt_cpe_dev *d, const unsigned char *elf, int co
         uint32_t tile_addr = 0U;
         if (rt_cpe_target(d, col, row, phdr->p_paddr, &tile_addr) != 0 || tile_addr == RT_CPE_SKIP_ADDR)
             continue;
-        npkt += (len + (uint32_t)sizeof(uint32_t) * RT_CPE_CHUNK_WORDS - 1U) /
-                ((uint32_t)sizeof(uint32_t) * RT_CPE_CHUNK_WORDS);
+        npkt += rt_cpe_seg_accesses(tile_addr, len);
     }
     return npkt;
 }
 
 /* Encodes @len bytes at @tile_addr: the first @filesz come from @src, the rest
- * (the .bss tail) are zero. */
+ * (the .bss tail) are zero. No access crosses a 16-byte line (rt_cpe_chunk_bytes): a
+ * segment that starts inside a line gets a short first access, then whole lines. */
 static int cpe_seg(uint32_t stream_id, const unsigned char *src, uint32_t filesz, uint32_t len, uint32_t tile_addr,
                    uint32_t *pkt, uint32_t cap, uint32_t *pw_io, uint32_t *nacc, uint32_t *last_addr,
                    uint32_t *last_val) {
     const uint32_t hdr = cpe_stream_hdr(stream_id);
-    uint32_t pw = *pw_io, acc = *nacc, off = 0U, nwords = 0U;
+    uint32_t pw = *pw_io, acc = *nacc, off = 0U, nwords = 0U, last_off = 0U;
     uint32_t words[RT_CPE_CHUNK_WORDS];
-    for (; off < len; off += (uint32_t)sizeof(words)) {
-        uint32_t chunk = len - off < (uint32_t)sizeof(words) ? len - off : (uint32_t)sizeof(words);
+    while (off < len) {
+        const uint32_t chunk = rt_cpe_chunk_bytes(tile_addr + off, len - off);
         nwords = (chunk + 3U) / 4U;
         if (pw + 2U + nwords > cap)
             return -1;
@@ -174,9 +192,10 @@ static int cpe_seg(uint32_t stream_id, const unsigned char *src, uint32_t filesz
         memcpy(pkt + pw + 2U, words, nwords * sizeof(uint32_t));
         pw += 2U + nwords;
         acc++;
+        last_off = off;
+        off += chunk;
     }
     if (nwords) {
-        uint32_t last_off = off - (uint32_t)sizeof(words);
         *last_addr = tile_addr + last_off + (nwords - 1U) * (uint32_t)sizeof(uint32_t);
         *last_val = words[nwords - 1U];
     }
@@ -209,6 +228,21 @@ static int cpe_reset(const rt_cpe_dev *d, uint32_t stream_id, uint32_t *pkt, uin
     return cpe_put1(pkt, cap, pw, acc, stream_id, d->core_ctrl_off, 0U);
 }
 
+/* Register writes appended to an encoded kernel body, after its last segment (rt_cpe_set_post): the same tile
+ * offset and value on every tile of the broadcast. The LAST one becomes the body's write-with-return, so a
+ * body that ends in the core enable starts the cores itself and its acks say every core runs. */
+static uint32_t s_post_off[RT_CPE_POST_MAX], s_post_val[RT_CPE_POST_MAX], s_post_n;
+void rt_cpe_set_post(const uint32_t *off, const uint32_t *val, uint32_t n) {
+    s_post_n = n > RT_CPE_POST_MAX ? RT_CPE_POST_MAX : n;
+    for (uint32_t k = 0U; k < s_post_n; k++)
+        s_post_off[k] = off[k], s_post_val[k] = val[k];
+}
+uint32_t rt_cpe_post_count(void) { return s_post_n; }
+/* 1: a body ends after its post writes, with no write-with-return -- a packet somebody other than the host
+ * sends (nobody collects responses); the sender watches the cores' status instead. */
+static int s_post_noack;
+void rt_cpe_set_post_noack(int on) { s_post_noack = on != 0; }
+
 int rt_cpe_encode_body(const rt_cpe_dev *d, const unsigned char *elf, int col, int row, uint32_t stream_id,
                        int want_reset, uint32_t *pkt, uint32_t cap, uint32_t *body_words_out, uint32_t *nacc_out) {
     uint32_t pw = 0U, acc = 0U, last_addr = 0U, last_val = 0U;
@@ -223,6 +257,8 @@ int rt_cpe_encode_body(const rt_cpe_dev *d, const unsigned char *elf, int col, i
         uint32_t tile_addr = 0U;
         if (rt_cpe_target(d, col, row, phdr->p_paddr, &tile_addr) != 0)
             return -1;
+        if (!rt_cpe_seg_in_window(d->prog_mem_size, d->data_mem_size, phdr->p_paddr, len))
+            return -1;
         if (tile_addr == RT_CPE_SKIP_ADDR)
             continue;
         if (cpe_seg(stream_id, elf + phdr->p_offset, phdr->p_filesz, len, tile_addr, pkt, cap, &pw, &acc, &last_addr,
@@ -231,10 +267,20 @@ int rt_cpe_encode_body(const rt_cpe_dev *d, const unsigned char *elf, int col, i
     }
     if (acc == 0U || pw == 0U)
         return -1;
-    uint32_t g = cpe_pktize(pkt + pw, cap - pw, stream_id, last_addr, &last_val, 1U, 1, 0U);
-    if (g == 0U)
-        return -1;
-    pw += g;
+    for (uint32_t k = 0U; k < s_post_n; k++) {
+        uint32_t w = cpe_pktize(pkt + pw, cap - pw, stream_id, s_post_off[k], &s_post_val[k], 1U, 0, 0U);
+        if (w == 0U)
+            return -1;
+        pw += w;
+        acc++;
+        last_addr = s_post_off[k], last_val = s_post_val[k];
+    }
+    if (!(s_post_noack && s_post_n > 0U)) {
+        uint32_t g = cpe_pktize(pkt + pw, cap - pw, stream_id, last_addr, &last_val, 1U, 1, 0U);
+        if (g == 0U)
+            return -1;
+        pw += g;
+    }
     *body_words_out = pw;
     *nacc_out = acc;
     return 0;

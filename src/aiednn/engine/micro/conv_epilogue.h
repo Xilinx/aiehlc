@@ -224,7 +224,13 @@ template <class LR> struct ep_shift_relu : ep_one_table {
     struct plane {};
     AIEDNN_EP_INLINE plane plane_load(const int8_t *, int, int) { return plane(); }
     AIEDNN_EP_INLINE aie::vector<int8_t, 32> relu(const aie::vector<int8_t, 32> &v) {
-        return LR::RELU ? aie::max(v, aie::zeros<int8_t, 32>()) : v;
+        // if/else, not ?: -- chess rejects a ?: between aie::max's resource-tagged vector and a plain one
+        if constexpr (LR::RELU) {
+            const aie::vector<int8_t, 32> r = aie::max(v, aie::zeros<int8_t, 32>());
+            return r;
+        } else {
+            return v;
+        }
     }
     AIEDNN_EP_INLINE aie::vector<int8_t, 32> requant(const aie::accum<acc32, 32> &acc, const plane &) {
         return relu(acc.template to_vector<int8_t>(LR::SHIFT));

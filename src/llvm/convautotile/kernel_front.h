@@ -37,6 +37,8 @@
  ******************************************************************************/
 #pragma once
 
+#include "memtile_view.h"
+#include <map>
 #include <string>
 #include <vector>
 
@@ -51,5 +53,40 @@ struct TensorFormResult {
 
 // Lower every tensor-form kernel of `src` (in place) into the kernel-only form.
 TensorFormResult lowerTensorForm(std::string &src, const std::string &srcDir, const std::string &srcName);
+
+// Host side of a MemTile-resident chain (simplechain_memtile.cc):
+//   int8_t *t8 = (int8_t *)__Runtime_AllocMemTile(M * N);    // no DDR behind it
+//   matmul<<<mesh>>>(A, B, t8, M, N, K);  mul2<<<mesh>>>(t8, B, D, M, N, K);
+// A launch argument may also be `t8 + <constant>` (a band of the tensor, convchain_p1.cc).
+// The allocations, the launches in program order, and every other host
+// mention of a resident tensor (a host read / write: illegal, there is no DDR
+// copy to read). trace_routing.h analyzeMemTileChain checks the chain.
+struct MemTileAlloc {
+    std::string var, bytesExpr;
+    long bytes = -1; // -1: not an integer constant expression
+    int line = 0;
+    int elem_bytes = 1; // of the pointer type it is cast to ((uint8_t *) 1, (uint16_t *) 2, (int32_t *) 4):
+                        // a launch argument `t8 + n` is n * elem_bytes bytes into the tensor
+};
+struct HostLaunch {
+    std::string kernel;
+    int line = 0;
+    std::vector<std::string> args;
+};
+struct HostUse {
+    std::string var, text; // text: the source line
+    int line = 0;
+};
+struct MemTileHost {
+    bool found = false; // some __Runtime_AllocMemTile(...) is assigned to a variable
+    std::vector<MemTileAlloc> allocs;
+    std::vector<HostLaunch> launches; // every kernel<<<...>>>(...) in source order
+    std::vector<HostUse> uses;        // host reads / writes of a resident tensor
+    // M1.3.2.1.2: v = __Runtime_MemTileView(t8, eb, off, iter_wrap, iter_step, ndims, w0, s0, ...)
+    // (memtile_view.h); a launch argument `v` reads the view's MemTile MM2S stream.
+    std::vector<aiehlc_mtview::View> views;
+    std::vector<std::pair<int, std::string>> view_errors; // (line, why): a call the front end cannot read
+};
+MemTileHost scanMemTileHost(const std::string &src, const std::map<std::string, std::string> &macros);
 
 } // namespace convautotile

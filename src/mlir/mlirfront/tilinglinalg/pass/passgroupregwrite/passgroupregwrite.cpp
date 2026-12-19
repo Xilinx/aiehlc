@@ -5,6 +5,7 @@
 
 #include "passgroupregwrite.h"
 #include "dfschedulemanager.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
@@ -105,8 +106,17 @@ void GroupRegWritePass::runOnOperation() {
             return;
         seen.insert(outerKey);
 
+        // Same rule as DfscheduleToApi: a BD chained to itself (a single buffer refilled
+        // every round, e.g. a {.depth = 1} input taken in a loop) is single-buffered too.
+        // Folding it as ping-pong (init 2) let the DMA overwrite the buffer before the
+        // core had used it (magika_conv.cc: every weight slab but the last was replaced
+        // by the next one).
         int nextBd = static_cast<int32_t>(op.getNextBd());
-        bool isSingleBuffer = (nextBd == -1) && !op.getLinkedBd();
+        int64_t ownBd = -2;
+        if (auto c = op.getBdId().getDefiningOp<arith::ConstantOp>())
+            if (auto a = mlir::dyn_cast<IntegerAttr>(c.getValue()))
+                ownBd = a.getInt();
+        bool isSingleBuffer = (nextBd == -1 || nextBd == ownBd) && !op.getLinkedBd();
         int value = isSingleBuffer ? 1 : 2;
 
         int lockId;
@@ -168,8 +178,11 @@ void GroupRegWritePass::runOnOperation() {
     if (rowCols.empty())
         return;
     if (spineCol >= 0) {
-        if (spineCol >= shimCol) {
-            hostOp.emitError("dedicated control spine column must lie west of every configured tile");
+        int maxCol = shimCol; // shimCol is the west-most configured column here
+        for (const auto &rc : rowCols)
+            maxCol = std::max(maxCol, *rc.second.rbegin());
+        if (spineCol >= shimCol && spineCol <= maxCol) {
+            hostOp.emitError("dedicated control spine column must lie west or east of every configured tile");
             signalPassFailure();
             return;
         }

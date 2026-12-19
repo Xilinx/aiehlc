@@ -11,7 +11,15 @@ gen="${2:-5}"
 src="$root/thirdparty/alib/aie-rt/driver/src"
 inc="$root/thirdparty/alib/aie-rt/driver/internal"
 rt="$root/src/mlir/runtime"
-lib_dir="$root/build/aiert_host"
+# AIEHLC_CTRLPKT_TOOL_PREBUILT=<file>: an encoder already built on this machine from these sources (the kernel
+# dispatch worker builds one per platform): copy it instead of compiling 7 files per kernel.
+if [ -n "${AIEHLC_CTRLPKT_TOOL_PREBUILT:-}" ] && [ -x "${AIEHLC_CTRLPKT_TOOL_PREBUILT}" ]; then
+    cp -p "${AIEHLC_CTRLPKT_TOOL_PREBUILT}" "$out"
+    exit 0
+fi
+# AIEHLC_AIERT_HOST_DIR=<dir>: where the x86 aie-rt library of the encoder is built and kept (default: build/aiert_host
+# of the checkout; a checkout shared by machines of different OS versions needs one directory per platform).
+lib_dir="${AIEHLC_AIERT_HOST_DIR:-$root/build/aiert_host}"
 lib="$lib_dir/libxaiengine.a"
 
 if [ ! -f "$lib" ]; then

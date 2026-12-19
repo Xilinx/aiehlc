@@ -6,6 +6,7 @@
  ******************************************************************************/
 
 #include "dmaptodmaphop.h"
+#include "pass/passmemtilejoin/passmemtilejoin.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -13,7 +14,9 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include <sstream>
+#include "../../../../../llvm/convautotile/memtile_view.h"
 #include <iostream>
+#include <cstdlib>
 
 using namespace mlir;
 using namespace dmap;
@@ -105,9 +108,40 @@ static int traceToFuncArgIndex(Value v) {
     return -1; // unable to resolve
 }
 
+// MemTile-resident tensor (mtchain, M1.2). A routing.routingcreatescheduletensor
+// carrying `resident_mt = "<name>"` marks a tensor that stays in the MemTile
+// between two chained kernels: the producing kernel's pull lowers to
+// CORES -> MEM only (no MEM -> SHIM), the consuming kernel's push to
+// MEM -> CORES only (no SHIM -> MEM), so the tensor never touches DDR.
+// Returns the createscheduletensor op behind `v`, or nullptr.
+static Operation *traceToScheduleTensor(Value v) {
+    for (int depth = 0; depth < 20 && v; ++depth) {
+        Operation *defOp = v.getDefiningOp();
+        if (!defOp)
+            return nullptr;
+        if (defOp->getName().getStringRef() == "routing.routingcreatescheduletensor")
+            return defOp;
+        if (defOp->getNumOperands() == 0)
+            return nullptr;
+        v = defOp->getOperand(0);
+    }
+    return nullptr;
+}
+
+// AIEHLC_OUT_GATHER_SPLIT=N (N > 1): one part of a row gather split into N flows. A part takes the cores
+// [begin, begin + count) of the group and the matching contiguous 1/N of the row's output slice (see
+// outGatherSplitParts). The default part (parts = 1) is the whole group and the whole slice: today's lowering.
+struct GatherPart {
+    int begin = 0;
+    int count = -1; // < 0: the whole core group
+    int index = 0;
+    int parts = 1;
+};
+
 // Generic function to lower a data movement operation (push or pull).
 static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewriter &rewriter,
-                                         RoutingTopology &router, DataflowDirection direction) {
+                                         RoutingTopology &router, DataflowDirection direction,
+                                         GatherPart part = GatherPart()) {
     auto loc = op->getLoc();
     
     // Get operand 0 and extract the data tensor
@@ -121,6 +155,24 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     } else {
         // Otherwise, use the value directly (it should be a tensor)
         dataId = dataValue;
+    }
+    // A split gather part moves only its contiguous 1/parts of the row slice (outGatherSplitParts checked that
+    // the slice is contiguous and its last dim divides): a slice of the row slice, composed onto the root view
+    // by DmaphopTodfscheblueprint, so the part's DDR base is part.index * (slice bytes / parts).
+    if (part.parts > 1) {
+        auto rt = cast<RankedTensorType>(dataId.getType());
+        const int64_t r = rt.getRank();
+        const int64_t partLen = rt.getDimSize(r - 1) / part.parts;
+        SmallVector<OpFoldResult> offs(r, rewriter.getIndexAttr(0)), szs, strs(r, rewriter.getIndexAttr(1));
+        SmallVector<int64_t> shp(rt.getShape().begin(), rt.getShape().end());
+        shp[r - 1] = partLen;
+        for (int64_t d = 0; d < r; ++d)
+            szs.push_back(rewriter.getIndexAttr(shp[d]));
+        offs[r - 1] = rewriter.getIndexAttr(part.index * partLen);
+        auto partSlice = rewriter.create<tensor::ExtractSliceOp>(
+            loc, RankedTensorType::get(shp, rt.getElementType()), dataId, offs, szs, strs);
+        partSlice->setAttr("out_gather_part", rewriter.getI64ArrayAttr({part.index, part.parts}));
+        dataId = partSlice.getResult();
     }
 
     // Determine the originating function argument index for deterministic DMA
@@ -232,12 +284,19 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     SmallVector<Value, 4> corePortsInValues;
     SmallVector<dmaphop::port, 4> corePortsOutOps;
 
+    // the group's cores this flow carries: all of them, or one part of a split gather
+    const int nCores = part.count > 0 ? part.count : (int)coreGroup.getCoreCount();
+    const int coreBegin = part.count > 0 ? part.begin : 0;
+    if (part.parts > 1)
+        llvm::outs() << "[OutGatherSplit] gather group " << coreGroup.getGroupIdx() << " (axis "
+                     << coreGroup.getGroupAxis() << ") part " << part.index << "/" << part.parts << ": cores "
+                     << coreBegin << ".." << coreBegin + nCores - 1 << " of " << coreGroup.getCoreCount() << "\n";
     std::optional<int> pktRunBase; // a Pull flow: the first of its cores' consecutive packet ids
-    for (int i = 0; i < coreGroup.getCoreCount(); ++i) {
+    for (int i = 0; i < nCores; ++i) {
         // Use core_start_row as the base for core tile row calculation,
         // and partColOffset to convert mesh-relative col to absolute col
-        int row = (coreGroup.getGroupAxis() == "col") ? (i + core_start_row) : (coreGroup.getGroupIdx() + core_start_row);
-        int col = ((coreGroup.getGroupAxis() == "row") ? i : coreGroup.getGroupIdx()) + partColOffset;
+        int row = (coreGroup.getGroupAxis() == "col") ? (coreBegin + i + core_start_row) : (coreGroup.getGroupIdx() + core_start_row);
+        int col = ((coreGroup.getGroupAxis() == "row") ? coreBegin + i : coreGroup.getGroupIdx()) + partColOffset;
 
         coreTilePoints.push_back(Point{row, col});
         
@@ -265,7 +324,7 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
             // the group takes a run of consecutive ids: one id at a time could step over a reserved id (16 with
             // the control plane on) and leave the later cores' packets unmatched -- a hang (2 x 8 mesh)
             if (i == 0) {
-                pktRunBase = router.getRM()->allocatePktIdRun(coreGroup.getCoreCount(), -1);
+                pktRunBase = router.getRM()->allocatePktIdRun(nCores, -1);
                 // out of ids (more than 27 gathered cores, e.g. a 4 x 8 mesh): a packet id only has to be unique
                 // on its own gather's route -- every gather has its own switch ports and shim channel -- so this
                 // gather reuses the ids of an earlier one of at least its size
@@ -274,10 +333,10 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
                 if (runRm != router.getRM().get())
                     runRm = router.getRM().get(), runs.clear();
                 if (pktRunBase)
-                    runs.push_back({*pktRunBase, coreGroup.getCoreCount()});
+                    runs.push_back({*pktRunBase, nCores});
                 else
                     for (auto &r : runs)
-                        if (r.second >= coreGroup.getCoreCount()) {
+                        if (r.second >= nCores) {
                             pktRunBase = r.first;
                             llvm::outs() << "[DmapToDmaphop] packet ids " << r.first << ".." << r.first + r.second - 1
                                          << " reused by another gather (the pool is exhausted)\n";
@@ -285,10 +344,14 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
                         }
             }
             std::optional<int> pktId = pktRunBase ? std::optional<int>(*pktRunBase + i) : std::nullopt;
+            // no run of ids and no earlier gather's run to reuse (the first gather is already larger than the
+            // pool: 8 x 4 and larger without the control plane): numbered within the flow (ResourceMgr::flowPktId)
+            if (!pktId)
+                pktId = router.getRM()->flowPktId(i);
             if (!pktId) { // a release build has no assert: this used to throw bad_optional_access
                 llvm::errs() << "[DmapToDmaphop] ERROR: out of packet ids (5-bit field, ids 1..31 less the control "
                                 "plane's): every core of a packet-switched output takes one -- this output's core "
-                             << i + 1 << " of " << coreGroup.getCoreCount()
+                             << i + 1 << " of " << nCores
                              << " found none. Use fewer output cores (a smaller mesh).\n";
                 std::exit(1);
             }
@@ -314,7 +377,7 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     auto rm = router.getRM();
     if (direction == DataflowDirection::Push) {
         // Push: core tiles receive data -> create consumer ops for each core input port
-        for (int i = 0; i < coreGroup.getCoreCount(); ++i) {
+        for (int i = 0; i < nCores; ++i) {
             Point corePt = coreTilePoints[i];
             int64_t dmaPortNum;
             if (funcArgIdx >= 0) {
@@ -335,7 +398,7 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
         }
     } else {
         // Pull: core tiles send data -> create producer ops for each core output port
-        for (int i = 0; i < coreGroup.getCoreCount(); ++i) {
+        for (int i = 0; i < nCores; ++i) {
             Point corePt = coreTilePoints[i];
             auto dmaPort = rm->tile(corePt.r, corePt.c).occupyport(IOType::Output, PortDirection::DMA, -1);
             int64_t dmaPortNum = dmaPort.has_value() ? static_cast<int64_t>(*dmaPort) : 0;
@@ -347,6 +410,159 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
         }
     }
 
+    // --- 2c. MemTile-resident tensor: only the hop that ends at the MemTile ---
+    SmallVector<Value, 4> hops;
+    SmallVector<Attribute, 4> producerPortSymbols;
+    SmallVector<Attribute, 4> consumerPortSymbols;
+    std::string residentMt;
+    int64_t residentPpDepth = 1;
+    bool residentStaged = false;
+    if (Operation *sched = traceToScheduleTensor(dataValue)) {
+        if (auto r = sched->getAttrOfType<StringAttr>("resident_mt"))
+            residentMt = r.getValue().str();
+        if (auto v = sched->getAttrOfType<StringAttr>("mt_view")) // megak M1.4.3.2.2.1 Pv: staged view
+            residentStaged = v.getValue().str().find("|S") != std::string::npos;
+        if (auto pp = sched->getAttrOfType<IntegerAttr>("pp_depth"))
+            residentPpDepth = pp.getInt();
+    }
+    if (!residentMt.empty() && (residentPpDepth < 1 || residentPpDepth > 2))
+        return op->emitError("resident_mt: pp_depth must be 1 or 2, got ") << residentPpDepth;
+    if (!residentMt.empty()) {
+        // MemTile placement: the column of the core group (group_idx), so the
+        // producer kernel (core>mem) and the consumer kernel (mem>core) of the same
+        // band land on the same MemTile without sharing a ResourceMgr.
+        int memRow = (int)rm->getrsc()->absTileRow(TileType::Mem, 0);
+        int memCol = (int)coreGroup.getGroupIdx() + partColOffset;
+        RoutingTile &mt = rm->tile(memRow, memCol);
+        bool s2mm = (direction == DataflowDirection::Pull); // core>mem: MemTile S2MM writes t8
+        auto ch = mt.occupyport(s2mm ? IOType::Input : IOType::Output, PortDirection::DMA, -1);
+        if (!ch)
+            return op->emitError("resident_mt: no free MemTile DMA channel at col ") << memCol;
+        // One FULL/EMPTY pair per segment. FULL starts 0, EMPTY starts pp_depth;
+        // producer side acq EMPTY -> rel FULL, consumer side acq FULL -> rel EMPTY.
+        int lockFull = -1, lockEmpty = -1;
+        if (!mt.allocateLockPair(-1, lockFull, lockEmpty))
+            return op->emitError("resident_mt: no free MemTile lock pair at col ") << memCol;
+
+        auto rankedT = dyn_cast<RankedTensorType>(dataId.getType());
+        if (!rankedT || !rankedT.hasStaticShape())
+            return op->emitError("resident_mt: data must be a static ranked tensor");
+        int64_t elemBytes = std::max<int64_t>(1, rankedT.getElementTypeBitWidth() / 8);
+        int64_t bufBytes = rankedT.getNumElements() * elemBytes; // one band of the tensor
+        int nProd = s2mm ? (int)coreTilePoints.size() : 1;       // S2MM: one BD per producer core slab
+        int64_t pieceBytes = bufBytes / nProd;
+        int acqLock = s2mm ? lockEmpty : lockFull;
+        int relLock = s2mm ? lockFull : lockEmpty;
+
+        SmallVector<int, 8> bdIds;
+        for (int64_t p = 0; p < residentPpDepth; ++p)
+            for (int i = 0; i < nProd; ++i) {
+                auto bd = mt.allocateBd(-1);
+                if (!bd)
+                    return op->emitError("resident_mt: MemTile BD pool exhausted at col ") << memCol;
+                bdIds.push_back(*bd);
+            }
+        SmallVector<Attribute, 8> bdAttrs;
+        for (int64_t p = 0, k = 0; p < residentPpDepth; ++p)
+            for (int i = 0; i < nProd; ++i, ++k) {
+                bool first = (i == 0), last = (i == nProd - 1);
+                int next = bdIds[(k + 1) % bdIds.size()]; // ring over ping/pong
+                SmallVector<NamedAttribute, 8> f;
+                f.push_back(rewriter.getNamedAttr("bd", rewriter.getI64IntegerAttr(bdIds[k])));
+                f.push_back(rewriter.getNamedAttr("addr", rewriter.getI64IntegerAttr(p * bufBytes + i * pieceBytes)));
+                f.push_back(rewriter.getNamedAttr("len", rewriter.getI64IntegerAttr(pieceBytes)));
+                f.push_back(rewriter.getNamedAttr("next", rewriter.getI64IntegerAttr(next)));
+                f.push_back(rewriter.getNamedAttr("acq_lock", rewriter.getI64IntegerAttr(first ? acqLock : -1)));
+                f.push_back(rewriter.getNamedAttr("acq_val", rewriter.getI64IntegerAttr(first ? -1 : 0)));
+                f.push_back(rewriter.getNamedAttr("rel_lock", rewriter.getI64IntegerAttr(last ? relLock : -1)));
+                f.push_back(rewriter.getNamedAttr("rel_val", rewriter.getI64IntegerAttr(last ? 1 : 0)));
+                bdAttrs.push_back(rewriter.getDictionaryAttr(f));
+            }
+
+        // megak M1.4.3.2.2.1 Pv: a staged view (host writes the slot per launch): the staging hop shim MM2S ->
+        // MemTile S2MM of this MemTile. Its S2MM channel + BD (the BD in the channel's half: 0..23 even, 24..47 odd)
+        // and a shim MM2S DataIO in the MemTile's column; the S2MM acquires EMPTY, releases FULL (the view's pair).
+        aiehlc_mtview::Stage stg;
+        if (residentStaged && !s2mm) {
+            auto sch = mt.occupyport(IOType::Input, PortDirection::DMA, -1);
+            if (!sch)
+                return op->emitError("staged view: no free MemTile S2MM channel at col ") << memCol;
+            std::optional<int> sbd;
+            for (int tries = 0; tries < 48 && !sbd; ++tries) {
+                auto b = mt.allocateBd(-1);
+                if (!b)
+                    break;
+                if ((*b >= 24) == ((*sch % 2) == 1))
+                    sbd = *b;
+            }
+            if (!sbd)
+                return op->emitError("staged view: no MemTile BD in channel ") << *sch << "'s half at col " << memCol;
+            std::shared_ptr<DataIO> sdio;
+            try {
+                sdio = router.createDataIO(flowPrefix + "stage", TypeBasedTileLoc{TileType::Mem, Point{memRow, memCol}},
+                                           DMADIRECTION::MM2S);
+            } catch (const std::exception &e) {
+                return op->emitError("staged view: ") << e.what();
+            }
+            if (!sdio || sdio->colpos() != memCol)
+                return op->emitError("staged view: shim MM2S for MemTile col ")
+                       << memCol << " landed in col " << (sdio ? sdio->colpos() : -1) << " (must be the MemTile's)";
+            stg.shim_col = sdio->colpos();
+            stg.shim_ch = sdio->channel();
+            stg.s2mm_ch = *sch;
+            stg.s2mm_bd = *sbd;
+            aiehlc_mtview::stageRegistry()[{memCol, memRow}] = stg;
+            std::cout << "[mtchain] staged view: stage hop shim(" << stg.shim_col << ",0) MM2S ch=" << stg.shim_ch
+                      << " -> mem=(" << memCol << "," << memRow << ") S2MM ch=" << stg.s2mm_ch << " bd=" << stg.s2mm_bd
+                      << " (acq EMPTY=" << lockEmpty << " rel FULL=" << lockFull << ")" << std::endl;
+        }
+        auto memTileR = rewriter.create<dmaphop::tile>(loc, rewriter.getStringAttr("mem"),
+                                                       rewriter.getI64IntegerAttr(memCol),
+                                                       rewriter.getI64IntegerAttr(memRow));
+        memTileR->setAttr("resident_mt", rewriter.getStringAttr(residentMt));
+        memTileR->setAttr("mt_dma", rewriter.getStringAttr(s2mm ? "S2MM" : "MM2S"));
+        memTileR->setAttr("mt_channel", rewriter.getI64IntegerAttr(*ch));
+        memTileR->setAttr("pp_depth", rewriter.getI64IntegerAttr(residentPpDepth));
+        memTileR->setAttr("mt_buf_bytes", rewriter.getI64IntegerAttr(bufBytes));
+        memTileR->setAttr("mt_locks", rewriter.getDictionaryAttr(
+                                          {rewriter.getNamedAttr("FULL", rewriter.getI64IntegerAttr(lockFull)),
+                                           rewriter.getNamedAttr("EMPTY", rewriter.getI64IntegerAttr(lockEmpty))}));
+        memTileR->setAttr("mt_lock_init", rewriter.getDictionaryAttr(
+                                              {rewriter.getNamedAttr("FULL", rewriter.getI64IntegerAttr(0)),
+                                               rewriter.getNamedAttr("EMPTY", rewriter.getI64IntegerAttr(residentPpDepth))}));
+        memTileR->setAttr("mt_bds", rewriter.getArrayAttr(bdAttrs));
+        if (stg.s2mm_ch >= 0) {
+            memTileR->setAttr("mt_stage_shim_ch", rewriter.getI64IntegerAttr(stg.shim_ch));
+            memTileR->setAttr("mt_stage_s2mm_ch", rewriter.getI64IntegerAttr(stg.s2mm_ch));
+        }
+
+        std::string memPortName = flowPrefix + (s2mm ? "memPortIn" : "memPortOut");
+        auto memPort = rewriter.create<dmaphop::port>(loc, memTileR, rewriter.getStringAttr(s2mm ? "In" : "Out"),
+                                                      rewriter.getStringAttr(memPortName),
+                                                      rewriter.getI64IntegerAttr(*ch), nullptr);
+        if (s2mm) { // CORES -> MEM
+            hops.push_back(rewriter.create<dmaphop::create_hop>(loc, corePortsOutOps.back(), memPort).getResult());
+            for (size_t i = 0; i < corePortsOutOps.size(); ++i)
+                producerPortSymbols.push_back(
+                    SymbolRefAttr::get(rewriter.getContext(), flowPrefix + "producer" + std::to_string(i)));
+            consumerPortSymbols.push_back(SymbolRefAttr::get(rewriter.getContext(), memPortName));
+            for (int i = corePortsOutOps.size() - 1; i >= 1; --i)
+                hops.push_back(
+                    rewriter.create<dmaphop::create_hop>(loc, corePortsOutOps[i - 1], corePortsInValues[i]).getResult());
+        } else { // MEM -> CORES
+            hops.push_back(rewriter.create<dmaphop::create_hop>(loc, memPort, corePortsInValues[0]).getResult());
+            producerPortSymbols.push_back(SymbolRefAttr::get(rewriter.getContext(), memPortName));
+            for (size_t i = 0; i < corePortsInValues.size(); ++i)
+                consumerPortSymbols.push_back(
+                    SymbolRefAttr::get(rewriter.getContext(), flowPrefix + "consumer" + std::to_string(i)));
+            for (size_t i = 0; i + 1 < corePortsOutOps.size(); ++i)
+                hops.push_back(
+                    rewriter.create<dmaphop::create_hop>(loc, corePortsOutOps[i], corePortsInValues[i + 1]).getResult());
+        }
+        std::cout << "[mtchain] resident_mt=" << residentMt << " " << (s2mm ? "core>mem" : "mem>core")
+                  << " mem=(" << memCol << "," << memRow << ") ch=" << *ch << " bds=" << bdIds.size()
+                  << " FULL=" << lockFull << ":0 EMPTY=" << lockEmpty << ":" << residentPpDepth << std::endl;
+    } else {
     // --- 3. Use router to allocate shim column and channel ---
     // FIXED RULES:
     // Rule #1: Shim tile In and Out ports use the SAME channel number
@@ -401,7 +617,19 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     std::cout << "Allocated DataIO: shim col=" << shimcol 
               << " channel=" << channel 
               << " IOID=" << dioid << std::endl;
-    
+
+    // #pragma memtile_staging(weights): publish the column-broadcast input channels (GEMM B)
+    // so the routing and host clones stage exactly these through the memtile.
+    if (direction == DataflowDirection::Push && coreGroup.getGroupAxis() == "col") {
+        if (auto mod = op->getParentOfType<ModuleOp>(); mod && (memtileStaging(mod) & kMemtileStageWeights)) {
+            SmallVector<Attribute> list;
+            if (auto prev = mod->getAttrOfType<ArrayAttr>("routing.memtile_weights_io"))
+                list.append(prev.begin(), prev.end());
+            list.push_back(rewriter.getI64IntegerAttr((int64_t)shimcol * 2 + channel));
+            mod->setAttr("routing.memtile_weights_io", rewriter.getArrayAttr(list));
+        }
+    }
+
     // --- 4. Create shim tile with allocated column ---
     // Note: Both shimPortOut and shimPortIn use the SAME channel (Rule #1)
     auto shimTile = rewriter.create<dmaphop::tile>(loc, rewriter.getStringAttr("shim"), 
@@ -455,9 +683,6 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     //   * Core/Mem tiles: In ports
     //   * Shim tile: Out port (sends to external memory from fabric)
     
-    SmallVector<Value, 4> hops;
-    SmallVector<Attribute, 4> producerPortSymbols;
-    SmallVector<Attribute, 4> consumerPortSymbols;
     
     if (direction == DataflowDirection::Push) {
         // Push: SHIM (In) -> [MEM (Out)] -> CORES (In)
@@ -520,6 +745,8 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
         }
     }
 
+    } // !residentMt
+
     // --- 7. Create path, buffers, and final data movement op ---
     mlir::MLIRContext *ctx = rewriter.getContext();
     ArrayAttr produceArray = rewriter.getArrayAttr(producerPortSymbols);
@@ -529,6 +756,8 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     // For Pull: cores produce, shim/mem consumes
     // pkt_id is now stored per-port on each corePortOut{i} (dmapktid attribute)
     auto path = rewriter.create<dmaphop::create_path>(loc, hops, produceArray, consumeArray, rewriter.getArrayAttr({}));
+    if (!residentMt.empty())
+        path->setAttr("resident_mt", rewriter.getStringAttr(residentMt));
 
     // Propagate the control-packet marker from the source stream onto the path so
     // passdmaphoptoroutinghw can select the tile CTRL sink port (register/config
@@ -724,8 +953,59 @@ static LogicalResult lowerDataMovementOp(Operation *op, ConversionPatternRewrite
     */
     // memref::DeallocOp is not used for tensors
     // rewriter.create<memref::DeallocOp>(loc, coreBufferTemplate);
-    rewriter.eraseOp(op);
+    if (part.index == part.parts - 1) // a split gather: the op goes with its last part
+        rewriter.eraseOp(op);
     return success();
+}
+
+// AIEHLC_OUT_GATHER_SPLIT=N: unset / "1" = one gather per core group (today). N > 1 splits the row gather of a
+// kernel-only OUTPUT into N flows -- N shim S2MM channels instead of one -- where that keeps the DDR image:
+// returns N, or 1 (no split) with the reason logged.
+static int outGatherSplitParts(dmap::pull op) {
+    static const int envParts = [] {
+        const char *e = std::getenv("AIEHLC_OUT_GATHER_SPLIT");
+        return (e && *e) ? std::max(1, std::atoi(e)) : 1;
+    }();
+    if (envParts <= 1)
+        return 1;
+    auto refuse = [&](const char *why) {
+        llvm::outs() << "[OutGatherSplit] not split (" << why << ")\n";
+        return 1;
+    };
+    auto stream = op->getOperand(1).getDefiningOp<dmap::createstream>();
+    if (!stream)
+        return refuse("not a single shim stream (memtile chain)");
+    auto cgc = stream.getSource().getDefiningOp<dmap::create_core_group_with_config>();
+    auto io = stream.getDestination().getDefiningOp<dmap::create_io_engin_with_config>();
+    if (!cgc || !io)
+        return refuse("not a core group -> io gather");
+    auto cg = cgc.getCoregroup().getDefiningOp<dmap::define_core_group>();
+    if (!cg || cg.getGroupAxis() != "row" || cg.getCoreCount() < envParts || cg.getCoreCount() % envParts != 0)
+        return refuse("not a mesh-row gather whose core count the split divides");
+    // The DDR image must stay [mesh row][mesh column][round]: only with output_tile_major is a core's output one
+    // contiguous run at (its index in the group) x (its bytes), so a part of the group is a contiguous part of the
+    // row slice.
+    auto mod = op->getParentOfType<ModuleOp>();
+    auto tm = mod ? mod->getAttrOfType<IntegerAttr>("routing.output_tile_major") : IntegerAttr();
+    if (!tm || tm.getInt() != 1)
+        return refuse("no #pragma output_tile_major");
+    Operation *sched = traceToScheduleTensor(op->getOperand(0));
+    auto st = dyn_cast_or_null<routing::createscheduletensor>(sched);
+    if (!st || st.getDataflowAttr() || sched->hasAttr("resident_mt"))
+        return refuse("tensor planned, MemTile-resident or untraced");
+    auto kb = st.getKernelBlockAttr();
+    auto rt = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    if (!kb || !rt || !rt.hasStaticShape() || rt.getRank() < 1)
+        return refuse("no traced kernel block / static slice");
+    for (int64_t d = 0; d + 1 < rt.getRank(); ++d)
+        if (rt.getDimSize(d) != 1)
+            return refuse("row slice is not one contiguous run");
+    int64_t coreElems = kb.getRoundsI() * kb.getRoundsJ();
+    for (int64_t d : kb.getShape())
+        coreElems *= d;
+    if (coreElems * cg.getCoreCount() != rt.getNumElements())
+        return refuse("row slice is not the group's cores' blocks back to back");
+    return envParts;
 }
 
 // Lowering for dmap::push. This is now a thin wrapper.
@@ -748,6 +1028,21 @@ struct PullOpLowering : public OpConversionPattern<dmap::pull> {
 
     LogicalResult matchAndRewrite(dmap::pull op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
+        const int parts = outGatherSplitParts(op);
+        if (parts > 1) {
+            auto cg = op->getOperand(1)
+                          .getDefiningOp<dmap::createstream>()
+                          .getSource()
+                          .getDefiningOp<dmap::create_core_group_with_config>()
+                          .getCoregroup()
+                          .getDefiningOp<dmap::define_core_group>();
+            const int per = (int)cg.getCoreCount() / parts;
+            for (int h = 0; h < parts; ++h)
+                if (failed(lowerDataMovementOp(op, rewriter, router_, DataflowDirection::Pull,
+                                               GatherPart{h * per, per, h, parts})))
+                    return failure();
+            return success();
+        }
         return lowerDataMovementOp(op, rewriter, router_, DataflowDirection::Pull);
     }
 private:

@@ -101,11 +101,16 @@ LogicalResult FlowTransferConversion::matchAndRewrite(dfscheblueprint::FlowTrans
     auto fromType = fromFlowConfig.getType();
     auto toType = toFlowConfig.getType();
 
-    if (fromType && *fromType == "shim") {
+    // mtchain: a MemTile-ended flow (type "mem", resident_mt tensor) lowers like a
+    // shim-ended one; c.memTileEnd retargets its BDs to MemTile-local addresses + locks.
+    auto isDmaEnd = [](std::optional<StringRef> t) { return t && (*t == "shim" || *t == "mem"); };
+    if (isDmaEnd(fromType)) {
         c.shimFlowConfig = fromFlowConfig;
         c.coreFlowConfig = toFlowConfig;
         c.shimIsSender = true;
-    } else if (toType && *toType == "shim") {
+        c.memTileEnd = (*fromType == "mem");
+    } else if (isDmaEnd(toType)) {
+        c.memTileEnd = (*toType == "mem");
         c.shimFlowConfig = toFlowConfig;
         c.coreFlowConfig = fromFlowConfig;
         c.shimIsSender = false;
@@ -155,6 +160,37 @@ LogicalResult FlowTransferConversion::matchAndRewrite(dfscheblueprint::FlowTrans
         auto partSubviewOp = rewriter.create<memref::SubViewOp>(loc, subviewRoot, toOpFoldResult(partOffsets, rewriter),
                                                                 toOpFoldResult(partSizes, rewriter),
                                                                 toOpFoldResult(partStrides, rewriter));
+        // M1.3.2.2.1.1 (GAP-aiehlc-aie_runtime-acaef-bcc285): a MemTile-ended flow addresses its partition at the
+        // DDR-identical offset inside the MemTile. A partition that would end past the 512 KB MemTile (the per-MemTile
+        // copy g of a band replicated over the 4 MemTiles: [g * band, (g + 1) * band)) is placed at local 0 instead:
+        // each MemTile holds ITS partition, never past its memory. Partitions inside 512 KB keep their address.
+        if (c.memTileEnd) {
+            auto resT = cast<MemRefType>(partSubviewOp.getType());
+            auto rootT = dyn_cast<MemRefType>(subviewRoot.getType());
+            SmallVector<int64_t> st;
+            int64_t off = 0;
+            const int64_t eb = std::max<int64_t>(1, resT.getElementTypeBitWidth() / 8);
+            if (rootT && resT.hasStaticShape() && rootT.hasStaticShape() &&
+                succeeded(resT.getStridesAndOffset(st, off)) && !ShapedType::isDynamic(off)) {
+                constexpr int64_t kMemTileBytes = 524288;
+                c.mtPartOffBytes = off * eb;
+                c.mtPartBytes = resT.getNumElements() * eb;
+                c.mtRootBytes = rootT.getNumElements() * eb;
+                c.mtLocalBase = c.mtPartOffBytes;
+                if (c.mtPartOffBytes > 0 && c.mtPartOffBytes + c.mtPartBytes > kMemTileBytes &&
+                    c.mtPartBytes <= kMemTileBytes) {
+                    SmallVector<int64_t> zero(partOffsets.size(), 0);
+                    auto z = rewriter.create<memref::SubViewOp>(loc, subviewRoot, toOpFoldResult(zero, rewriter),
+                                                                toOpFoldResult(partSizes, rewriter),
+                                                                toOpFoldResult(partStrides, rewriter));
+                    rewriter.eraseOp(partSubviewOp);
+                    partSubviewOp = z;
+                    c.mtLocalBase = 0;
+                    llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTile partition [" << c.mtPartOffBytes << ","
+                                 << c.mtPartOffBytes + c.mtPartBytes << ") ends past the 512 KB MemTile: placed at local 0\n";
+                }
+            }
+        }
         c.partitionSubview = partSubviewOp.getResult();
         c.ddrBuffer = c.partitionSubview;
         c.memrefType = cast<MemRefType>(c.ddrBuffer.getType());
@@ -183,19 +219,47 @@ LogicalResult FlowTransferConversion::matchAndRewrite(dfscheblueprint::FlowTrans
 
     // --- HOST: shim tile + DMA params + shim BD ---
     emitShimTileAndParams(c);
+    // mtchain: MemTile-ended flow. The resident tensor has no DDR behind it: its
+    // BDs address the MemTile's own memory (DDR-identical layout of this
+    // partition slice, at kMtResidentBase), so the "DDR buffer" becomes a
+    // tile-local binding and no device memory is freed for it.
+    if (c.memTileEnd && c.ddrBuffer) {
+        constexpr int64_t kMtResidentBase = 0; // DmapToDmaphop mt_bds start at addr 0
+        auto bind = rewriter.create<dfschedule::BindCoreBufferOp>(loc, c.ddrBuffer.getType(), c.ddrBuffer,
+                                                                  c.shimTileOp.getTile(),
+                                                                  rewriter.getI64IntegerAttr(kMtResidentBase));
+        c.ddrBuffer = bind.getResult();
+        llvm::outs() << "[mtchain] flow " << c.flowIndex << " MemTile end (" << c.shimCol << "," << c.shimRow
+                     << ") " << (c.shimIsSender ? "MM2S" : "S2MM") << " ch=" << c.shimChannel << "\n";
+        if (c.shimIsSender)
+            if (auto mod = op->getParentOfType<ModuleOp>())
+                if (auto mv = mod->getAttrOfType<StringAttr>(
+                        "aiehlc.mt_view_" + std::to_string(traceFlowConfigToFuncArgIndex(c.shimFlowConfig))))
+                    c.mtView = mv.getValue().str();
+    }
     if (failed(computeShimBdParams(c)))
         return failure();
-    applyKernelBlockShim(c);
+    if (failed(applyKernelBlockShim(c)))
+        return failure();
+    if (failed(applyKernelBlockGather(c)))
+        return failure();
 
     // Dataflow plan (dmaphop.plan*): a replaced argument keeps its core-tile
     // buffers / windows (the kernel signature is unchanged), but its shim BDs,
     // create_io / start_io and waits come from the plan's aiehlc_plan_host_launch.
     const int planArg = traceFlowConfigToFuncArgIndex(c.shimFlowConfig);
     const bool planReplaced = dfplan::activePlan().present && planArg >= 0 && dfplan::activePlan().replaces(planArg);
+    // M1.3.2.1.1 F: a ONE-core gather that takes several OOO rounds (t8_fill_probe on a 1x1 mesh: 17 windows into
+    // the MemTile) needs the iterating per-tile BD too. The non-OOO single BD (len = whole tensor) on an OOO channel
+    // with repeatCount = rounds rewrote offset 0 every round and took pp tokens per round (board: wait_io hang).
     if (planReplaced) {
         llvm::errs() << "[DataflowPlan] flowIdx=" << c.flowIndex << " (arg " << planArg
                      << "): shim DMA + schedule replaced by the plan\n";
-    } else if (c.useOOO && c.numCoreTiles > 1) {
+    } else if (!c.mtView.empty()) {
+        emitShimBdNonOoo(c); // M1.3.2.1.2: the view's MemTile MM2S BD
+        if (!c.lastShimBdHandle)
+            return failure(); // the view was rejected (emitError): no BD to start (was: create_io on a null BD, crash)
+    } else if (c.useOOO && (c.numCoreTiles > 1 || c.ooNumIterations > 1)) {
         emitShimBdOoo(c);
         if (failed(checkOooGather(c)))
             return failure();
@@ -261,6 +325,17 @@ LogicalResult FlowTransferConversion::matchAndRewrite(dfscheblueprint::FlowTrans
 
     finalizeKernelConfig(c);
     if (planReplaced) {
+        // A kept output (the plan replaces an OUTPUT flow, plandma deriveKeptOut): the output flow's schedule is
+        // what carried the kernel load / launch and the final wait. Emit them here (ScheduleCanonicalize merges
+        // every flow's load / launch into one); the plan's MemTile / shim program goes after the launch.
+        if (!c.shimIsSender && !c.coreTiles.empty()) {
+            auto load = rewriter.create<dfschedule::LoadKernelGroupOp>(
+                loc, dfschedule::KernelGroupType::get(rewriter.getContext()), c.coreTiles,
+                rewriter.getArrayAttr(c.calleeAttrs), /*kernel_config=*/nullptr, /*distributed_args=*/nullptr);
+            auto launch = rewriter.create<dfschedule::LaunchKernelGroupOp>(
+                loc, dfschedule::EventType::get(rewriter.getContext()), load.getKernelGroup());
+            rewriter.create<dfschedule::ScheduleWaitOp>(loc, ValueRange{launch.getEvent()});
+        }
         rewriter.eraseOp(op);
         return success();
     }
@@ -277,8 +352,12 @@ LogicalResult FlowTransferConversion::matchAndRewrite(dfscheblueprint::FlowTrans
         emitScheduleStraightLine(c);
     }
 
+    // mtchain: FULL/EMPTY lock protocol on the MemTile BDs of a resident flow.
+    if (c.memTileEnd)
+        assignMemTileLocks(c);
+
     // Stage 6: free DDR allocation after all transfers complete
-    if (c.ddrBuffer) {
+    if (c.ddrBuffer && !c.memTileEnd) {
         rewriter.create<dfschedule::FreeDeviceMemOp>(loc, c.ddrBuffer);
     }
 
@@ -384,11 +463,24 @@ void BlueprintToSchedulePass::runOnOperation() {
         auto colAttr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_shim_col");
         auto shimBdAttr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_shim_bd_ctrl");
         bool shimRow = shimBdAttr && shimBdAttr.getInt() != 0;
+        auto laneAttr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_lane");
+        int lane = laneAttr ? static_cast<int>(laneAttr.getInt()) : 0;
         if (ctrlAttr && ctrlAttr.getInt() != 0 && colAttr && colAttr.getInt() >= 0 &&
-            !resourceMgr->reserveControlShimBds(static_cast<int>(colAttr.getInt()), shimRow)) {
+            !resourceMgr->reserveControlShimBds(static_cast<int>(colAttr.getInt()), shimRow, lane)) {
             getOperation()->emitError("control-plane shim BD reservation failed");
             signalPassFailure();
             return;
+        }
+        // kernel program with disjoint members: the shim BDs the members lowered before program ("sb col id;")
+        if (auto taken = moduleOp->getAttrOfType<StringAttr>("routing.kernel_program_taken")) {
+            std::istringstream is(taken.getValue().str());
+            for (std::string e; std::getline(is, e, ';');) {
+                std::istringstream es(e);
+                std::string kind;
+                int col = -1, bd = -1;
+                if (es >> kind && kind == "sb" && es >> col >> bd)
+                    (void)resourceMgr->reserveProgramShimBd(col, bd);
+            }
         }
     }
 
@@ -401,6 +493,12 @@ void BlueprintToSchedulePass::runOnOperation() {
     patterns.add<DeclareDataOpConversion>(context);
 
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
+        signalPassFailure();
+        return;
+    }
+    // mtchain (M1.3.2.2 Pl, GAP ffffec): a rejected MemTile lock protocol fails the build -- its BDs would run
+    // unlocked (assignMemTileLocks emitted the error and left them as they were).
+    if (passState->mtLockError) {
         signalPassFailure();
         return;
     }

@@ -4,6 +4,8 @@
  ******************************************************************************/
 
 #include "../../include/gcommon.h"
+#include "convautotile/memtile_view.h"
+#include <functional>
 #include "clang/AST/APValue.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/Decl.h"
@@ -35,7 +37,9 @@
 #include <sstream>
 #include <cstdlib>
 #include <functional>
+#include <filesystem>
 #include <regex>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -43,22 +47,43 @@
 
 #include "routingimplement/include/hw/hwresource.h"
 #include "tilinglinalg_pipeline.h"
+#include "tilinglinalg/pass/program/program.h"
+#include "tilinglinalg/pass/program/programlowered.h"
+#include "tilinglinalg/pass/passdfscheduleextern/escapescan.h"
+#include "tilinglinalg/pass/dataflowplan/planregionir.h"
+#include "frontend/aiegraph/lower/AiegraphProgram.h"
+#include "mlir/IR/Verifier.h"
 #include "routingmanager.h"
 #include "convautotile/conv_desugar.h"
+#include "convautotile/fe_text.h"
+#include "convautotile/kernel_scope.h"
 #include "convautotile/kernel_trace.h"
 #include "convautotile/text_cond.h"
 #include "convautotile/kernel_template.h"
+#include "convautotile/kernel_fuse.h"
+#include "convautotile/kernel_autotune.h"
 #include "convautotile/kernel_front.h"
 #include "convautotile/gemm_autotile.h"
+#include "tapecli.h" /* `aiehlc tape`: the tape dialect tool (tilinglinalg/tape/README.md) */
 
 class AieFrontEnd;
 
 static bool use_llvm_aie = false;
 static bool isTilingLinalgMode = false;
 static int tilingMeshRows = 0, tilingMeshCols = 0;
+// MKROUTE: the kernels of this program have different port topologies -> each launch
+// switches to its own routing_<k>() (also for a DDR-only chain, e.g. the convchain DDR control).
+static bool mkrouteMultiTopology = false;
+
+// identifies this compiler build in the artifacts (manifest.json)
+static std::string aiehlcBuildId() { return std::string("built ") + __DATE__ + " " + __TIME__; }
 
 struct ParsedTensorInfo {
     std::string varName;
+    // mtchain: host variable passed at this port when it comes from
+    // __Runtime_AllocMemTile (MemTile-resident intermediate); "" otherwise.
+    std::string residentMt;
+    std::string mtView; // M1.3.2.1.2: the argument is a __Runtime_MemTileView of residentMt (memtile_view.h encode)
     std::vector<int64_t> shape;
     int elementBitWidth;
     bool isInput;
@@ -219,8 +244,27 @@ static bool parsedOutputTileMajor = false;
 // Published as routing.persistent_kernel only when set.
 static bool parsedPersistentKernel = false;
 static bool parsedControlPlanDedicatedShim = false;
+// Set by #pragma control_plan_spine_east: the dedicated control column is the partition's LAST column (the mesh
+// is west of it) and the control plane uses the second control lane of that column, so that another partition
+// whose mesh is east of the same column can share it (mesh | spine | mesh).
+static bool parsedControlPlanSpineEast = false;
 static bool parsedControlPlanShimBdCtrl = false;
+// #pragma kernel_program_disjoint: the members of a kernel program (--single-elf, dataflow plans) get disjoint
+// MemTile BDs / locks / memory and plan shim BDs, and a launch after a switch resumes the member's plan where its
+// last launch left it (no tile program rewrite, a {.keep} operand stays in its MemTile)
+static bool parsedKprogDisjoint = false;
+// aiehlc.sh -O<n> (AIEHLC_OPT_LEVEL): published as routing.opt_level when > 0, so an -O0 build's IR is unchanged.
+// From -O1 the pipeline chooses MMIO or control packets for the per-launch shim BD writes (planControlColumn).
+static int optLevel() {
+    const char *e = std::getenv("AIEHLC_OPT_LEVEL");
+    return e && *e ? std::max(0, std::atoi(e)) : 0;
+}
 static int parsedControlPacketMode = 0;
+// #pragma memtile_staging(output[, input][, cblocked][, weights]): bit mask of the memtile
+// staging stages (doc/design/memtile_staging.md), published as routing.memtile_staging and
+// read by mlir::memtileStaging(). 1 = output join, 2 = input staging, 4 = C-blocked unblock,
+// 8 = column-broadcast inputs (GEMM B) resident in the memtile.
+static int64_t parsedMemtileStaging = 0;
 // Compute tiles to core-trace, from #pragma aie_trace(col,row) (mesh/partition-
 // relative). Repeatable and range-expanded (col:col2, row:row2 -> rectangle).
 // Each spec may carry an optional mem-module DMA/stream selection (2nd tuple).
@@ -233,13 +277,1377 @@ static std::string userSourceDir; // directory containing the original user sour
 static std::string userSourceName;    // base name of the user source file (kernel-analysis diagnostics)
 static PartitionDesc parsedPartition; // default: invalid (all -1), set by #pragma aie_partition
 static std::vector<MeshKernelDesc> parsedMeshKernels; // multi-kernel mode: one per <<<mesh>>> launch
+
+// AIEHLC_PLAN_BD_CLASSES="a,c,e|b,d;f,h|g": MemTile BD ids by CLASS. Every member of a program has its own
+// dataflow plan and takes its MemTile BDs from the lowest free ids of their bank, so the member that runs next
+// overwrites them and every member switch writes the whole MemTile program again (137 - 148 BD words of a
+// resident 3x3 member, 4.3 us on the shim microcontroller). The variable names SETS (`;`: members that follow
+// each other, e.g. a resident segment) of CLASSES (`|`: members of one shape). The members of the SECOND class of
+// a set take their MemTile BDs from the TOP of the bank (routing.kernel_program_bd_top, planresource.cpp), every
+// other member from the bottom as before: two alternating shapes (HRNet: 3x3 and 3x3 + addend, 8 and 18 BDs of
+// a bank of 24) then overlap in 2 BDs instead of 8. Nothing else changes: every member still writes its whole
+// tile program through the register shadow, which drops the words that already hold their value -- now most of
+// them when the member before it in its class had the same plan. Locks, MemTile memory and shim BDs are as
+// before. Returns the index of `name`'s class in its set, -1 when it is in no set.
+static int bdClassOf(const std::string &spec, const std::string &name) {
+    auto split = [](const std::string &t, char c) {
+        std::vector<std::string> v;
+        std::stringstream ss(t);
+        for (std::string x; std::getline(ss, x, c);)
+            if (!x.empty())
+                v.push_back(x);
+        return v;
+    };
+    for (const std::string &set : split(spec, ';')) {
+        int c = 0;
+        for (const std::string &cl : split(set, '|')) {
+            const std::vector<std::string> ms = split(cl, ',');
+            if (std::find(ms.begin(), ms.end(), name) != ms.end())
+                return c;
+            c++;
+        }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// megak M1.4.2: --single-elf (or env AIEHLC_SINGLE_ELF=1). Kernels launched on the same mesh with equal arity are
+// emitted as ONE core program kernel_<a>__<b>.cc: each kernel's generated main() becomes <k>_main() inside namespace
+// aiehlc_k_<k> (its user kernel file included there, so equal helper names do not collide), its port buffers become
+// per-kernel prefixed pointers <k>__buf_* into one DM region __aiehlc_dm_overlay (the only pinned bcf symbol: bridge
+// rejects overlapping _symbol ranges), and the fused main() calls the per-kernel main selected by the u32 global
+// __aiehlc_mode (aie_runtime.h AIEHLC_CORE_MODE_SYM). Mode m = the kernel's index in launch-declaration order. host.cc:
+// every _binary_kernel_<k>_* names the fused blob (kernel_list has one entry, every launch passes the same blob pointer,
+// so the PM warm skip hits) and each host_canonicalized_<k> calls __Runtime_set_core_mode(<group>, m) right before
+// each __Runtime_launch_kernel_group[_ctrl] (all BDs stay configured before the launch). Unequal arity = build error
+// (GAP 2d6356: kernels of one multi-kernel build get the largest port count). DM: every kernel's buffers keep the
+// addresses CoreMemAllocator gave them (the host BDs use them); the overlay must fit the core's own DM window above
+// the shared stack (limit 65536 B incl. the stack, env AIEHLC_SINGLE_ELF_DM_LIMIT overrides it for the negative test).
+// ---------------------------------------------------------------------------------------------------------------------
+static bool g_single_elf = false;
+namespace single_elf {
+struct Buf {
+    std::string type, name;
+    long elems = 0;
+    unsigned addr = 0;
+    // bytes of the buffer: elems x the vector type's size (v4int32 / v4float 16, v4int16 8, v4int8 4; megak's
+    // kernels were all v4int32 / v4float and the size was written as elems * 16)
+    long bytes() const {
+        static const std::regex vt(R"(^v(\d+)(?:u?int(\d+)|c?float|bfloat16|accfloat)$)");
+        std::smatch m;
+        long eb = 16;
+        if (std::regex_match(type, m, vt)) {
+            const long lanes = std::strtol(m[1].str().c_str(), nullptr, 10);
+            const long bits = m[2].matched ? std::strtol(m[2].str().c_str(), nullptr, 10)
+                                           : (type.find("bfloat16") != std::string::npos ? 16 : 32);
+            eb = lanes * bits / 8;
+        }
+        return elems * eb;
+    }
+};
+struct Part {
+    std::string kernel, uinc;
+    std::vector<std::string> pre, defs, mainLines;
+    std::vector<Buf> bufs;
+    unsigned stackBase = 0, stackSize = 0;
+    std::vector<std::string> bcfHead, bcfReserved;
+    bool plan = false; // the user kernel includes its dataflow plan (aiehlc_plan_<kernel>.h)
+    int goLock = -1;   // #pragma persistent_kernel: the core's id of the go lock its launch loop waits on
+    // shape instances (shareShapes): rep = the member whose body this one runs (-1: its own), inst = its row
+    // in the rep's tables; on the rep: the instance count, the parameter table and the desc macros to #undef
+    int rep = -1, inst = 0, nInst = 1;
+    std::vector<std::vector<std::string>> pv; // [instance][parameter]
+    std::vector<std::string> shapeUndefs;
+    // the block cursors its user kernel file declares (static aiehlc_blk_cursor aiehlc_cur_<kernel>_<port>)
+    std::vector<std::string> cursors;
+};
+// A persistent member (#pragma persistent_kernel, dataflow plan): its generated main() is
+//   <register setup: KCO blocks, the plan's core DMA program>  <window_internal ...>
+//   for (;;) { acquire_greater_equal(<go>, 1); <kernel>(...); }
+// In a kernel program the launch loop moves to the fused main() and the member becomes one launch:
+// <k>_main(cfg) runs the register setup only when cfg != 0 (the mode changed). The setup leaves the go lock
+// at 1 (the plan's core block), so the member takes it once after a setup.
+static bool makePersistentMember(Part &p, std::string &err) {
+    auto trim = [](const std::string &l) {
+        size_t a = l.find_first_not_of(" \t");
+        return a == std::string::npos ? std::string() : l.substr(a);
+    };
+    int loop = -1, cfgBegin = -1, cfgEnd = -1;
+    for (size_t i = 0; i < p.mainLines.size(); ++i) {
+        const std::string t = trim(p.mainLines[i]);
+        if (cfgBegin < 0 && t == "klog_init();")
+            cfgBegin = (int)i;
+        if (cfgEnd < 0 && t.rfind("window_internal ", 0) == 0)
+            cfgEnd = (int)i;
+        if (t.rfind("for (;;) { // persistent kernel", 0) == 0)
+            loop = (int)i;
+    }
+    if (loop < 0)
+        return true; // not persistent
+    static const std::regex acqRe(R"(^\s*acquire_greater_equal\((\d+),\s*1\);\s*$)");
+    std::smatch m;
+    if (cfgBegin < 0 || cfgEnd < cfgBegin || loop < cfgEnd || loop + 3 >= (int)p.mainLines.size() ||
+        !std::regex_match(p.mainLines[loop + 1], m, acqRe) || trim(p.mainLines[loop + 3]) != "}") {
+        err = "kernel_" + p.kernel + ".cc: the persistent launch loop is not in the expected form";
+        return false;
+    }
+    p.goLock = std::stoi(m[1].str());
+    // the setup lines that write the go lock: aie_kc_encode_lock(_kc, <go - 48>, 1) and the write after it
+    // (48: the core's own locks as the kernel names them, AIEHLC_PLAN_OWN_LOCK_BIAS)
+    std::set<int> goEnc;
+    {
+        const std::regex encRe("^\\s*aie_kc_encode_lock\\(_kc,\\s*" + std::to_string(p.goLock - 48) + ",\\s*1\\);\\s*$");
+        for (int i = cfgBegin; i >= 0 && i < cfgEnd; ++i)
+            if (std::regex_match(p.mainLines[i], encRe) && i + 1 < cfgEnd &&
+                trim(p.mainLines[i + 1]).rfind("core_reg_write(", 0) == 0)
+                goEnc.insert(i), goEnc.insert(i + 1);
+    }
+    std::vector<std::string> out;
+    for (int i = 0; i < (int)p.mainLines.size(); ++i) {
+        const std::string &l = p.mainLines[i];
+        if (i == cfgBegin) {
+            out.push_back("  if (__aiehlc_cfg) { // register setup: only when the mode changed");
+            // The setup restarts this member's core DMA at its first BD and slot (channels reset, locks set
+            // again), so its block cursors start at 0 too: a member whose loads per launch are not a multiple
+            // of a stream's slots (3 slots, 10 loads) would otherwise wait on the wrong slot after a switch.
+            for (const std::string &c : p.cursors)
+                out.push_back("  " + c + " = aiehlc_blk_cursor{};");
+        }
+        if (i == cfgEnd)
+            out.push_back("  } // if (__aiehlc_cfg)");
+        if (i == loop) {
+            out.push_back("  if (__aiehlc_cfg == 1) // the first setup left the go lock at 1: this launch takes it");
+            continue;
+        }
+        // The setup's go-lock write (`aie_kc_encode_lock(_kc, <go>, 1)` + its core_reg_write) is the first
+        // setup's only: at a switch the launch's go was already taken at the loop head and the lock holds the
+        // go's of the launches after it (a launch group of n images releases n), which a write of 1 would drop.
+        if (i > cfgBegin && i < cfgEnd && goEnc.count(i)) {
+            out.push_back("  if (__aiehlc_cfg == 1) " + trim(l));
+            continue;
+        }
+        if (i == loop + 3 || trim(l) == "done();")
+            continue;
+        // The windows (ping / pong position of every generated window) live across launches as in the one-kernel
+        // persistent main, where they are set up once before the launch loop: a member call that set them up
+        // again would write ping every launch while its DMA alternates (a member storing one block per launch
+        // sent the stale pong on every second launch). They start again with the member's register setup.
+        if (i >= cfgEnd && i < loop && trim(l).rfind("window_internal ", 0) == 0) {
+            out.push_back("  static " + trim(l));
+            continue;
+        }
+        if (i >= cfgEnd && i < loop && trim(l).rfind("window_init(", 0) == 0) {
+            out.push_back("  if (__aiehlc_cfg) " + trim(l));
+            continue;
+        }
+        out.push_back(l);
+    }
+    p.mainLines = out;
+    return true;
+}
+static bool slurp(const std::string &p, std::string &out) {
+    std::ifstream f(p);
+    if (!f.good())
+        return false;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return true;
+}
+static std::vector<std::string> lines(const std::string &s) {
+    std::vector<std::string> v;
+    std::stringstream ss(s);
+    std::string l;
+    while (std::getline(ss, l))
+        v.push_back(l);
+    return v;
+}
+static bool parsePart(const std::string &dir, const std::string &k, Part &p, std::string &err) {
+    p.kernel = k;
+    std::string text;
+    if (!slurp(dir + "kernel_" + k + ".cc", text)) {
+        err = "missing " + dir + "kernel_" + k + ".cc";
+        return false;
+    }
+    static const std::regex bufRe(R"(^(\w+)\s+(buf_(?:in|out)_(?:ping|pong)_\d+)\[(\d+)\];\s*$)");
+    static const std::regex defRe(R"(^#define\s+((?:BUF_SZ|LOCK_)\w*)\b.*$)");
+    static const std::regex incRe(R"re(^#include\s+"([^"]+)"\s*$)re");
+    auto L = lines(text);
+    size_t i = 0;
+    for (; i < L.size(); ++i) {
+        const std::string &l = L[i];
+        std::smatch m;
+        if (l.rfind("int32_t main()", 0) == 0)
+            break;
+        if (std::regex_match(l, m, defRe))
+            p.defs.push_back(l);
+        else if (std::regex_match(l, m, bufRe))
+            p.bufs.push_back({m[1].str(), m[2].str(), std::strtol(m[3].str().c_str(), nullptr, 10), 0});
+        else if (std::regex_match(l, m, incRe) && m[1].str() == k + ".cc")
+            p.uinc = m[1].str();
+        else if (l.rfind("// kernel_decl", 0) == 0 || l.rfind("// window_def", 0) == 0)
+            continue;
+        else
+            p.pre.push_back(l);
+    }
+    if (i >= L.size()) {
+        err = "kernel_" + k + ".cc: no generated `int32_t main()`";
+        return false;
+    }
+    p.mainLines.assign(L.begin() + i, L.end());
+    if (p.uinc.empty()) {
+        err = "kernel_" + k + ".cc: no #include \"" + k + ".cc\" (user kernel)";
+        return false;
+    }
+    if (p.bufs.empty()) {
+        err = "kernel_" + k + ".cc: no port buffers";
+        return false;
+    }
+    {
+        std::string utext;
+        if (slurp(dir + p.uinc, utext)) {
+            static const std::regex curRe(R"(^\s*static\s+aiehlc_blk_cursor\s+(\w+)\s*;\s*$)");
+            // The user file declares the cursors of every kernel of the source. Cursors keyed by kernel
+            // (aiehlc_cur_<kernel>_<port>) are this member's own only when they carry its name: resetting another
+            // member's cursors is wasted program memory, and it kept shape instances from sharing a body (the
+            // members' setups then differ in more than numbers). Unkeyed cursors (distinct port names) stay all.
+            std::vector<std::string> all, own;
+            for (auto &l : lines(utext)) {
+                std::smatch cm;
+                if (!std::regex_match(l, cm, curRe))
+                    continue;
+                all.push_back(cm[1].str());
+                if (cm[1].str().rfind("aiehlc_cur_" + k + "_", 0) == 0)
+                    own.push_back(cm[1].str());
+            }
+            p.cursors = own.empty() ? all : own;
+        }
+    }
+    // bcf: the buffer addresses CoreMemAllocator gave this kernel (the host BDs use them), stack, reserved ranges
+    std::string bcf;
+    if (!slurp(dir + "aieml_" + k + ".bcf", bcf)) {
+        err = "missing " + dir + "aieml_" + k + ".bcf";
+        return false;
+    }
+    static const std::regex symRe(R"(^_symbol\s+(buf_\w+)\s+(0x[0-9a-fA-F]+)\s*$)");
+    static const std::regex stackRe(R"(^_stack\s+\S+\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s*$)");
+    std::map<std::string, unsigned> addr;
+    for (auto &l : lines(bcf)) {
+        std::smatch m;
+        if (std::regex_match(l, m, symRe))
+            addr[m[1].str()] = (unsigned)std::stoul(m[2].str(), nullptr, 16);
+        else if (std::regex_match(l, m, stackRe)) {
+            p.stackBase = (unsigned)std::stoul(m[1].str(), nullptr, 16);
+            p.stackSize = (unsigned)std::stoul(m[2].str(), nullptr, 16);
+        } else if (l.rfind("_reserved", 0) == 0)
+            p.bcfReserved.push_back(l);
+        else if (!l.empty())
+            p.bcfHead.push_back(l);
+    }
+    for (auto &b : p.bufs) {
+        auto it = addr.find(b.name);
+        if (it == addr.end()) {
+            // A dataflow-plan window that the plan fills through its ping buffer only (a {.resident} block, plan
+            // slots) leaves the pong unpinned: no DMA writes it, the one-kernel build lets the linker place it. In
+            // the overlay it shares its ping's address when it fits there.
+            const size_t at = b.name.find("_pong_");
+            const std::string ping = at == std::string::npos ? "" : b.name.substr(0, at) + "_ping_" + b.name.substr(at + 6);
+            auto pi = ping.empty() ? addr.end() : addr.find(ping);
+            const Buf *pb = nullptr;
+            for (auto &o : p.bufs)
+                if (o.name == ping)
+                    pb = &o;
+            if (pi != addr.end() && pb && b.bytes() <= pb->bytes()) {
+                b.addr = pi->second;
+                llvm::outs() << "[single-elf] " << k << ": " << b.name << " is not pinned (no DMA writes it): shares "
+                             << ping << "'s address\n";
+                continue;
+            }
+            err = "aieml_" + k + ".bcf: no _symbol for " + b.name;
+            return false;
+        }
+        b.addr = it->second;
+    }
+    if (!p.stackSize) {
+        err = "aieml_" + k + ".bcf: no _stack";
+        return false;
+    }
+    return true;
+}
+static std::string hex(unsigned v) {
+    std::ostringstream o;
+    o << "0x" << std::hex << v;
+    return o.str();
+}
+// host.cc: fused blob name in the per-op `extern` lines (the launch entries already name it: dfschedule.opdecl
+// `elf`, program scope); checks __Runtime_set_core_mode before every launch of host_canonicalized_<k>
+static bool rewriteHost(const std::string &hostPath, const std::vector<std::string> &ks, const std::string &fused,
+                        unsigned &modeWrites, std::string &err, bool planSelect = false, int planBase = 0) {
+    std::string text;
+    if (!slurp(hostPath, text)) {
+        err = "missing " + hostPath;
+        return false;
+    }
+    // `\b_binary_kernel_<k>_(start|end|size)\b` -> the fused blob's name. A plain search for the name (a regular
+    // expression pass over the whole host.cc per member was the front end of a program of many core programs:
+    // 465 passes over 27 MB)
+    auto isWord = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+    for (auto &k : ks) {
+        const std::string from = "_binary_kernel_" + k + "_", to = "_binary_kernel_" + fused + "_";
+        std::string res;
+        size_t done = 0;
+        for (size_t p = text.find(from); p != std::string::npos; p = text.find(from, p + 1)) {
+            if (p > 0 && isWord(text[p - 1]))
+                continue;
+            size_t e = p + from.size(), n = 0;
+            static const std::string sufs[] = {"start", "end", "size"};
+            for (const std::string &suf : sufs)
+                if (text.compare(e, suf.size(), suf) == 0)
+                    n = suf.size();
+            if (!n || (e + n < text.size() && isWord(text[e + n])))
+                continue;
+            res.append(text, done, p - done);
+            res += to;
+            done = e;
+        }
+        if (done) {
+            res.append(text, done, std::string::npos);
+            text.swap(res);
+        }
+    }
+    static const std::regex launchRe(R"(\b__Runtime_launch_kernel_group(_ctrl)?\s*\(([^;]*)\)\s*;)");
+    auto L = lines(text);
+    std::ostringstream out;
+    int mode = -1, depth = 0, modeSeen = -1, planSeen = -1;
+    bool inBody = false;
+    modeWrites = 0;
+    std::vector<std::regex> defRes; // (one per member, not one per member and line)
+    for (auto &k : ks)
+        defRes.emplace_back("^\\s*(?:static\\s+)?(?:inline\\s+)?void\\s+host_canonicalized_" + k + "\\s*\\(");
+    for (auto &l : L) {
+        if (!inBody && l.find("host_canonicalized_") != std::string::npos) {
+            for (size_t m = 0; m < ks.size(); ++m) {
+                const std::regex &defRe = defRes[m];
+                if (std::regex_search(l, defRe) && l.find(';') == std::string::npos) {
+                    mode = (int)m;
+                    inBody = true;
+                    depth = 0;
+                    break;
+                }
+            }
+        }
+        if (inBody) {
+            // The member selection is in the IR now (DfscheduleExternPass: extern_call @aiehlc_set_core_mode before
+            // every launch, @aiehlc_plan_select at the entry); this only checks that it arrived with the mode / plan
+            // this fusion gives the member.
+            static const std::regex modeRe(R"(\b__Runtime_set_core_mode\s*\([^,]*,\s*(\d+)u?\s*\))");
+            static const std::regex planRe(R"(\b__Runtime_plan_select(?:_own)?\s*\([^,]*,\s*(\d+)\s*\))");
+            std::smatch lm;
+            if (std::regex_search(l, lm, modeRe))
+                modeSeen = std::stoi(lm[1].str());
+            if (std::regex_search(l, lm, planRe))
+                planSeen = std::stoi(lm[1].str());
+            if (depth > 0 && std::regex_search(l, lm, launchRe)) {
+                if (modeSeen != mode) {
+                    err = "host.cc: host_canonicalized_" + ks[mode] + " launches without __Runtime_set_core_mode(.., " +
+                          std::to_string(mode) + "u) before it (the IR's extern_call @aiehlc_set_core_mode; saw " +
+                          std::to_string(modeSeen) + ") -- was routing.kernel_program_mode set for this kernel?";
+                    return false;
+                }
+                modeWrites++;
+                modeSeen = -1;
+            }
+            const int depth0 = depth;
+            for (char c : l) {
+                if (c == '{')
+                    depth++;
+                else if (c == '}')
+                    depth--;
+            }
+            if (depth <= 0 && depth0 > 0) {
+                inBody = false;
+                if (planSelect && planSeen != planBase + mode) {
+                    err = "host.cc: host_canonicalized_" + ks[mode] + " has no __Runtime_plan_select(.., " +
+                          std::to_string(planBase + mode) + ") (the IR's extern_call @aiehlc_plan_select; saw " +
+                          std::to_string(planSeen) + ")";
+                    return false;
+                }
+                planSeen = -1;
+            }
+        }
+        out << l << "\n";
+    }
+    std::ofstream o(hostPath);
+    o << out.str();
+    return o.good();
+}
+// Shape instances. Members whose generated core code differs only in integer literals -- instances of one
+// template kernel for tensors of different sizes: rows per core, rounds, the block descriptors' extents --
+// share ONE body and ONE register setup. The first such member (the rep) is emitted with every differing
+// literal read from a table row (`__aiehlc_pv[n]`, block descriptors as `name__v[__aiehlc_inst]`); the
+// fused main() selects the row by the mode word. Program memory then does not grow with the number of
+// instances -- the run-time counterpart of a per-layer header (gap G2). AIEHLC_SINGLE_ELF_SHARE=0 turns it off.
+struct ShapeSkel {
+    std::string skel;
+    std::vector<std::string> nums;
+};
+static ShapeSkel shapeSkel(const std::string &line) {
+    static const std::regex num(R"(\b\d+\b)");
+    ShapeSkel k;
+    size_t last = 0;
+    for (auto it = std::sregex_iterator(line.begin(), line.end(), num); it != std::sregex_iterator(); ++it) {
+        k.skel += line.substr(last, (size_t)it->position() - last) + '\x01';
+        k.nums.push_back(it->str());
+        last = (size_t)it->position() + (size_t)it->length();
+    }
+    k.skel += line.substr(last);
+    return k;
+}
+static std::string replaceAllStr(std::string t, const std::string &a, const std::string &b) {
+    for (size_t p = 0; (p = t.find(a, p)) != std::string::npos; p += b.size())
+        t.replace(p, a.size(), b);
+    return t;
+}
+// The lines of instance i that correspond to the rep's lines, by skeleton (declaration order may differ).
+static bool shapeAlign(const std::vector<std::string> &rep, std::vector<std::string> inst,
+                       std::vector<ShapeSkel> &out) {
+    if (rep.size() != inst.size())
+        return false;
+    std::vector<ShapeSkel> is;
+    for (auto &l : inst)
+        is.push_back(shapeSkel(l));
+    std::vector<bool> used(inst.size(), false);
+    size_t from = 0;
+    for (auto &l : rep) {
+        const ShapeSkel r = shapeSkel(l);
+        size_t hit = inst.size();
+        for (size_t n = 0; n < inst.size(); ++n) {
+            const size_t j = (from + n) % inst.size();
+            if (!used[j] && is[j].skel == r.skel) {
+                hit = j;
+                break;
+            }
+        }
+        if (hit == inst.size())
+            return false;
+        used[hit] = true;
+        from = hit + 1;
+        out.push_back(is[hit]);
+    }
+    return true;
+}
+// Rewrite `text` (the rep's lines) so that literals differing among the aligned instances come from tables.
+// fileScope: the text starts at file scope (a user kernel file); else it is a function body throughout.
+static bool shapeRewrite(std::vector<std::string> &text, const std::vector<std::vector<ShapeSkel>> &al, bool fileScope,
+                         Part &rep, std::string &why) {
+    static const std::regex descRe(R"(^static const aiehlc_blk_desc (\w+) = (\{.*\});\s*$)");
+    int depth = 0;
+    for (size_t li = 0; li < text.size(); ++li) {
+        const std::string line = text[li];
+        const ShapeSkel r = shapeSkel(line);
+        std::vector<bool> diff(r.nums.size(), false);
+        bool any = false;
+        for (auto &a : al)
+            for (size_t n = 0; n < r.nums.size(); ++n)
+                if (a[li].nums[n] != r.nums[n])
+                    diff[n] = any = true;
+        const int depth0 = depth;
+        for (char c : line)
+            depth += c == '{' ? 1 : c == '}' ? -1 : 0;
+        if (!any)
+            continue;
+        std::smatch m;
+        if (fileScope && depth0 == 0 && std::regex_match(line, m, descRe)) {
+            // a block descriptor: one per instance, the name selects by __aiehlc_inst
+            const std::string name = m[1].str();
+            std::string t = "static const aiehlc_blk_desc " + name + "__v[" + std::to_string(al.size() + 1) + "] = {" +
+                            m[2].str();
+            for (auto &a : al) {
+                std::string init, sk = a[li].skel;
+                size_t n = 0;
+                for (char c : sk)
+                    init += c == '\x01' ? a[li].nums[n++] : std::string(1, c);
+                std::smatch im;
+                if (!std::regex_match(init, im, descRe)) {
+                    why = "cannot read the block descriptor `" + init + "`";
+                    return false;
+                }
+                t += ", " + im[2].str();
+            }
+            text[li] = t + "};\n#define " + name + " " + name + "__v[__aiehlc_inst]";
+            rep.shapeUndefs.push_back(name);
+            continue;
+        }
+        const size_t first = line.find_first_not_of(" \t");
+        if ((fileScope && depth0 == 0) || (first != std::string::npos && line[first] == '#')) {
+            why = "the instances differ outside a function body: `" + line + "`";
+            return false;
+        }
+        std::string t;
+        size_t n = 0;
+        for (char c : r.skel) {
+            if (c != '\x01') {
+                t += c;
+                continue;
+            }
+            if (diff[n]) {
+                t += "__aiehlc_pv[" + std::to_string(rep.pv[0].size()) + "]";
+                rep.pv[0].push_back(r.nums[n]);
+                for (size_t a = 0; a < al.size(); ++a)
+                    rep.pv[a + 1].push_back(al[a][li].nums[n]);
+            } else {
+                t += r.nums[n];
+            }
+            n++;
+        }
+        text[li] = t;
+    }
+    return true;
+}
+// Instance data. Members generated from one family template for layers of one shape (same template arguments,
+// other layer values: shifts, tables) are the same text under different member tags (`P2L73_INST3_CB`,
+// `layer_inst3_P2L73`): they share a body when each of them reads its layer's values through ONE object that its
+// prologue defines on a line of the form
+//   static const <type> <name> = {...}; /* aiehlc instance data of <kernel>, member prefix <tag>_ */
+// The members are compared with their tags exchanged (every user file holds the prologue of every kernel of the
+// source); the shared body then reads `(*<name>__v[__aiehlc_inst])`, a table of the instances' objects. A member
+// without such a line never shares with one that has it. The generators write the line only in their
+// shape-data form (src/aiednn/engine/gen/net_member.py --shape-data), where the kernel takes no layer value
+// from a macro any more.
+struct InstData {
+    std::string type, name, tag;
+};
+static const std::regex &instDataRe() {
+    static const std::regex re(
+        R"(^static const (\w+) (\w+) = \{.*\}; /\* aiehlc instance data of (\w+), member prefix (\w+)_ \*/\s*$)");
+    return re;
+}
+static bool instData(const std::string &utext, const std::string &kernel, InstData &d) {
+    for (auto &l : lines(utext)) {
+        std::smatch m;
+        if (l.find("aiehlc instance data of") != std::string::npos && std::regex_match(l, m, instDataRe()) &&
+            m[3].str() == kernel) {
+            d = {m[1].str(), m[2].str(), m[4].str()};
+            return true;
+        }
+    }
+    return false;
+}
+// `t` with the member tags a and b exchanged. A tag is taken only as a whole name part: not inside a longer
+// alphanumeric run (P2L7 is not a part of P2L75, P4L189 not of P4L189h0); an underscore may follow or precede.
+static std::string swapTags(const std::string &t, const std::string &a, const std::string &b) {
+    auto alnum = [](char c) { return std::isalnum((unsigned char)c) != 0; };
+    std::string out;
+    for (size_t i = 0; i < t.size();) {
+        const std::string *hit = nullptr, *to = nullptr;
+        if (i == 0 || !alnum(t[i - 1])) {
+            for (int w = 0; w < 2 && !hit; ++w) {
+                const std::string &x = w ? b : a;
+                if (t.compare(i, x.size(), x) == 0 && (i + x.size() == t.size() || !alnum(t[i + x.size()])))
+                    hit = &x, to = w ? &a : &b;
+            }
+        }
+        if (hit) {
+            out += *to;
+            i += hit->size();
+        } else {
+            out += t[i++];
+        }
+    }
+    return out;
+}
+// Group the members into shape instances; writes <rep>__shapes.cc for every group. Never an error: a member
+// that cannot share keeps its own body.
+static void shareShapes(std::vector<Part> &parts, const std::string &dir) {
+    if (const char *e = std::getenv("AIEHLC_SINGLE_ELF_SHARE"))
+        if (std::string(e) == "0")
+            return;
+    std::vector<InstData> idata(parts.size());
+    std::vector<bool> hasData(parts.size(), false);
+    // member i's name as member `as`: the kernel name, or (instance data) the member tags exchanged
+    auto named = [&](const std::string &l, size_t i, size_t as) {
+        if (i != as && hasData[i] && hasData[as])
+            return swapTags(l, idata[i].tag, idata[as].tag);
+        return replaceAllStr(l, parts[i].kernel, parts[as].kernel);
+    };
+    auto own = [&](size_t i, const std::string &text, size_t as) { // member i's lines, named as member `as`
+        std::vector<std::string> out;
+        for (auto &l : lines(text)) {
+            bool foreign = false;
+            for (size_t o = 0; o < parts.size(); ++o)
+                if (o != i && (l.find("aiehlc_desc_" + parts[o].kernel + "_") != std::string::npos ||
+                               l.find("aiehlc_cur_" + parts[o].kernel + "_") != std::string::npos))
+                    foreign = true;
+            if (!foreign)
+                out.push_back(named(l, i, as));
+        }
+        return out;
+    };
+    auto planCore = [&](size_t i, size_t as) { // the plan header without its host-only part
+        std::string t;
+        slurp(dir + "aiehlc_plan_" + parts[i].kernel + ".h", t);
+        std::vector<std::string> out;
+        bool host = false;
+        for (auto &l : lines(t)) {
+            if (l.rfind("#if !defined(__chess__)", 0) == 0)
+                host = true;
+            if (!host)
+                out.push_back(named(l, i, as));
+            else if (l.rfind("#endif", 0) == 0)
+                host = false;
+        }
+        return out;
+    };
+    std::vector<std::string> utext(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i)
+        slurp(dir + parts[i].uinc, utext[i]);
+    for (size_t i = 0; i < parts.size(); ++i)
+        hasData[i] = instData(utext[i], parts[i].kernel, idata[i]);
+    for (size_t r = 0; r < parts.size(); ++r) {
+        if (parts[r].rep >= 0)
+            continue;
+        std::vector<size_t> members;
+        std::vector<std::vector<ShapeSkel>> alU, alM;
+        const std::vector<std::string> ru = own(r, utext[r], r);
+        for (size_t i = r + 1; i < parts.size(); ++i) {
+            Part &a = parts[r], &b = parts[i];
+            if (b.rep >= 0 || !a.plan || !b.plan || a.defs != b.defs || a.bufs.size() != b.bufs.size())
+                continue;
+            // instance data: both members or none, one type, the same name under the two tags
+            if (hasData[r] != hasData[i] ||
+                (hasData[r] && (idata[r].type != idata[i].type || idata[r].tag == idata[i].tag ||
+                                swapTags(idata[i].name, idata[i].tag, idata[r].tag) != idata[r].name)))
+                continue;
+            bool same = planCore(r, r) == planCore(i, r);
+            for (size_t n = 0; same && n < a.bufs.size(); ++n)
+                same = a.bufs[n].type == b.bufs[n].type && a.bufs[n].name == b.bufs[n].name &&
+                       a.bufs[n].elems == b.bufs[n].elems && a.bufs[n].addr == b.bufs[n].addr;
+            std::vector<ShapeSkel> u, m;
+            std::vector<std::string> bm;
+            for (auto &l : b.mainLines)
+                bm.push_back(named(l, i, r));
+            if (!same || !shapeAlign(ru, own(i, utext[i], r), u) || !shapeAlign(a.mainLines, bm, m))
+                continue;
+            members.push_back(i);
+            alU.push_back(u);
+            alM.push_back(m);
+        }
+        if (members.empty())
+            continue;
+        Part trial = parts[r];
+        trial.pv.assign(members.size() + 1, {});
+        std::vector<std::string> u2 = ru, m2 = trial.mainLines;
+        std::string why;
+        if (!shapeRewrite(u2, alU, true, trial, why) || !shapeRewrite(m2, alM, false, trial, why)) {
+            llvm::outs() << "[single-elf] " << parts[r].kernel << ": instances keep their own bodies (" << why << ")\n";
+            continue;
+        }
+        if (hasData[r]) { // the instances' objects behind the rep's name, after the last prologue that defines one
+            size_t at = u2.size();
+            for (size_t n = 0; n < u2.size(); ++n)
+                if (u2[n].find("aiehlc instance data of") != std::string::npos && std::regex_match(u2[n], instDataRe()))
+                    at = n;
+            if (at == u2.size()) {
+                llvm::outs() << "[single-elf] " << parts[r].kernel
+                             << ": instances keep their own bodies (no instance data line in the rep's text)\n";
+                continue;
+            }
+            std::string tab = "static const " + idata[r].type + " *const " + idata[r].name + "__v[" +
+                              std::to_string(members.size() + 1) + "] = {&" + idata[r].name;
+            for (size_t m : members)
+                tab += ", &" + idata[m].name;
+            u2.insert(u2.begin() + (long)at + 1,
+                      {tab + "};", "#define " + idata[r].name + " (*" + idata[r].name + "__v[__aiehlc_inst])"});
+            trial.shapeUndefs.push_back(idata[r].name);
+        }
+        trial.mainLines = m2;
+        trial.uinc = parts[r].kernel + "__shapes.cc";
+        trial.nInst = (int)members.size() + 1;
+        {
+            std::ofstream f(dir + trial.uinc);
+            for (auto &l : u2)
+                f << l << "\n";
+        }
+        parts[r] = trial;
+        for (size_t n = 0; n < members.size(); ++n) {
+            parts[members[n]].rep = (int)r;
+            parts[members[n]].inst = (int)n + 1;
+            llvm::outs() << "[single-elf] " << parts[members[n]].kernel << " shares the body of " << parts[r].kernel
+                         << " (" << trial.pv[0].size() << " parameter(s) and " << trial.shapeUndefs.size()
+                         << " block descriptor(s) as data" << (hasData[r] ? ", instance data " + idata[r].name : "")
+                         << ")\n";
+        }
+    }
+}
+// Each member's pipeline run lays its buffers out from the whole area (CoreMemAllocator::reset), so the members'
+// stacks differ when one placed a buffer below the area. The program takes the smallest (in parts[0]): every
+// member's buffers sit above it, and the kernel build checks the program's stack need against it (hostcompile.sh).
+static bool programStack(std::vector<Part> &parts, const std::vector<std::string> &ks, std::string &err) {
+    for (size_t i = 1; i < parts.size(); ++i) {
+        if (parts[i].stackBase != parts[0].stackBase) {
+            err = "kernels " + ks[0] + " and " + ks[i] + " have different core stack bases (" +
+                  hex(parts[0].stackBase) + " vs " + hex(parts[i].stackBase) + ")";
+            return false;
+        }
+        if (parts[i].stackSize < parts[0].stackSize) {
+            llvm::outs() << "[single-elf] core stack " << hex(parts[i].stackSize) << " (" << ks[i] << ", the smallest)\n";
+            parts[0].stackSize = parts[i].stackSize;
+        }
+    }
+    return true;
+}
+// The name of a core program: its members' names joined by "__". A program of many members would pass the
+// file-name limit (kernel_<fused>_ctrlpkt.h ...): above 120 characters the name is the first member, the member
+// count and a hash (FNV-1a) of the joined names.
+static std::string fusedName(const std::vector<std::string> &ks) {
+    std::string s;
+    for (auto &k : ks)
+        s += (s.empty() ? "" : "__") + k;
+    if (s.size() > 120) {
+        uint32_t h = 2166136261u;
+        for (unsigned char c : s)
+            h = (h ^ c) * 16777619u;
+        char hx[16];
+        std::snprintf(hx, sizeof hx, "%08x", (unsigned)h);
+        s = ks[0] + "__x" + std::to_string(ks.size()) + "_" + hx;
+    }
+    return s;
+}
+static bool fuse(const std::vector<std::string> &ks, const std::string &dir, const std::string &aout,
+                 std::string &err, int planBase = 0) {
+    const std::string fused = fusedName(ks);
+    // AOT control packets (ctrlpkt aot / aot-kco, megak M1.4.3.2.1 R18): every member keeps its own host tables
+    // (ctrlpkt_sites_<k>.txt -> host_ctrlpkt_<k>.h) and its own kernel-ELF load blob, encoded from the FUSED ELF
+    // (ctrlpkt_manifest_<k>.json -> kernel_<k>_ctrlpkt.h): single_elf_members_<fused>.txt lists the members so
+    // kc.sh encodes them when it compiles kernel_<fused>.cc. All members or none must use control packets.
+    unsigned nCtrl = 0;
+    for (auto &k : ks)
+        if (llvm::sys::fs::exists(dir + "ctrlpkt_manifest_" + k + ".json") ||
+            llvm::sys::fs::exists(dir + "ctrlpkt_sites_" + k + ".txt"))
+            nCtrl++;
+    if (nCtrl != 0 && nCtrl != ks.size()) {
+        err = std::to_string(nCtrl) + " of " + std::to_string(ks.size()) +
+              " kernels use AOT control packets: one ELF needs all or none";
+        return false;
+    }
+    std::vector<Part> parts(ks.size());
+    for (size_t i = 0; i < ks.size(); ++i)
+        if (!parsePart(dir, ks[i], parts[i], err))
+            return false;
+    for (size_t i = 1; i < parts.size(); ++i) {
+        if (parts[i].pre != parts[0].pre) {
+            err = "kernels " + ks[0] + " and " + ks[i] + " differ in the generated window prelude (element type)";
+            return false;
+        }
+    }
+    if (!programStack(parts, ks, err))
+        return false;
+    // overlay: every buffer at its own kernel's address, one region [base, end)
+    unsigned base = ~0u, end = 0;
+    unsigned long unionBytes = 0;
+    for (auto &p : parts) {
+        unsigned kb = ~0u, ke = 0;
+        for (auto &b : p.bufs) {
+            kb = std::min(kb, b.addr);
+            ke = std::max(ke, b.addr + (unsigned)b.bytes());
+        }
+        unionBytes += ke - kb;
+        base = std::min(base, kb);
+        end = std::max(end, ke);
+    }
+    const unsigned stackEnd = parts[0].stackBase + parts[0].stackSize;
+    const unsigned dmTop = parts[0].stackBase + 0x10000; // the core's own DM window (stack at its start)
+    unsigned long limit = 65536;
+    if (const char *e = std::getenv("AIEHLC_SINGLE_ELF_DM_LIMIT"))
+        limit = std::strtoul(e, nullptr, 0);
+    const unsigned long overlayBytes = parts[0].stackSize + (end - base);
+    unionBytes += parts[0].stackSize;
+    llvm::outs() << "[single-elf] fused=" << fused << " kernels=" << ks.size() << " dm_overlay_bytes=" << overlayBytes
+                 << " dm_union_bytes=" << unionBytes << " dm_limit=" << limit << " region=" << hex(base) << ".."
+                 << hex(end) << "\n";
+    if (base < stackEnd || end > dmTop) {
+        err = "buffer overlay " + hex(base) + ".." + hex(end) + " leaves the core DM window " + hex(stackEnd) + ".." +
+              hex(dmTop);
+        return false;
+    }
+    if (overlayBytes > limit) {
+        err = "DM overlay " + std::to_string(overlayBytes) + " B (stack + buffers) > DM limit " +
+              std::to_string(limit) + " B";
+        return false;
+    }
+    // ---- kernel program: dataflow-plan members, persistent members ----
+    static const std::regex planInc(R"re(^\s*#\s*include\s*"aiehlc_plan_\w+\.h".*$)re");
+    unsigned nPlan = 0, nPersist = 0;
+    for (auto &p : parts) {
+        std::string u;
+        if (!slurp(dir + p.uinc, u)) {
+            err = "missing user kernel " + dir + p.uinc;
+            return false;
+        }
+        for (auto &l : lines(u))
+            p.plan |= std::regex_match(l, planInc);
+        if (!makePersistentMember(p, err))
+            return false;
+        nPlan += p.plan;
+        nPersist += p.goLock >= 0;
+    }
+    if (nPersist != 0 && nPersist != parts.size()) {
+        err = std::to_string(nPersist) + " of " + std::to_string(parts.size()) +
+              " kernels are persistent (#pragma persistent_kernel): one program needs all or none";
+        return false;
+    }
+    for (size_t i = 1; i < parts.size(); ++i)
+        if (parts[i].goLock != parts[0].goLock) {
+            err = "kernels " + ks[0] + " and " + ks[i] + " wait on different go locks (" +
+                  std::to_string(parts[0].goLock) + " vs " + std::to_string(parts[i].goLock) + ")";
+            return false;
+        }
+    const bool persistent = nPersist != 0;
+    if (persistent && nPlan == parts.size())
+        shareShapes(parts, dir);
+    bool anyShared = false;
+    for (auto &p : parts)
+        anyShared |= p.nInst > 1;
+    bool kco = false; // KERNELCONFIGOFFLOAD: the core programs its own DMA (aie_kernel_runtime.h is in the TU)
+    for (auto &p : parts)
+        for (auto &l : p.mainLines)
+            kco |= l.find("aie_kc_encode_") != std::string::npos;
+    // ---- kernel_<fused>.cc ----
+    std::ostringstream o;
+    if (nPlan) // every member gets its own copy of the block calls, bound to its own plan (aie_block_io.h)
+        o << "#define AIEHLC_BLOCK_IO_CALLS_LATER\n#define AIEHLC_BLOCK_CHECK 0\n";
+    for (auto &l : parts[0].pre)
+        o << l << "\n";
+    // the user kernel files' #includes at global scope (their guards keep the namespaced re-include empty)
+    static const std::regex anyInc(R"(^\s*#\s*include\s*[<"].*$)");
+    std::set<std::string> seenInc;
+    for (auto &p : parts) {
+        std::string u;
+        if (!slurp(dir + p.uinc, u)) {
+            err = "missing user kernel " + dir + p.uinc;
+            return false;
+        }
+        for (auto &l : lines(u))
+            if (std::regex_match(l, anyInc) && !std::regex_match(l, planInc) && seenInc.insert(l).second)
+                o << l << "\n";
+    }
+    o << "// aiehlc --single-elf: ";
+    for (size_t i = 0; i < ks.size(); ++i)
+        o << (i ? " + " : "") << ks[i] << " (mode " << i << ")";
+    o << " in one core ELF; main() dispatches on " << "__aiehlc_mode" << "\n";
+    o << "extern \"C\" {\nvolatile uint32_t __aiehlc_mode = 0;\n}\n";
+    o << "// one DM region holds every mode's port buffers (each at its own kernel's address): only one mode runs\n";
+    o << "// dm_overlay_region " << hex(base) << " " << (end - base) << " stack " << hex(parts[0].stackBase) << " "
+      << parts[0].stackSize << "\n";
+    o << "v4int32 __aiehlc_dm_overlay[" << (end - base) / 16 << "];\n";
+    if (anyShared) // shape instances: the row of the member's tables this launch runs with
+        o << "static int __aiehlc_inst;\nstatic const int32_t *__aiehlc_pv;\n";
+    for (size_t i = 0; i < parts.size(); ++i) {
+        auto &p = parts[i];
+        if (p.rep >= 0) { // a shape instance: it runs its rep's body
+            o << "// ---- mode " << i << ": " << p.kernel << " = " << parts[p.rep].kernel << ", table row " << p.inst
+              << " ----\n";
+            continue;
+        }
+        if (p.nInst > 1) {
+            const size_t np = std::max<size_t>(p.pv[0].size(), 1);
+            o << "// shape instances of " << p.kernel << ": the literals that differ, one row per instance\n"
+              << "static const int32_t __aiehlc_pt_" << p.kernel << "[" << p.nInst << "][" << np << "] = {\n";
+            for (auto &row : p.pv) {
+                o << "    {";
+                for (size_t n = 0; n < np; ++n)
+                    o << (n ? ", " : "") << (n < row.size() ? row[n] : "0");
+                o << "},\n";
+            }
+            o << "};\n";
+        }
+        o << "// ---- mode " << i << ": " << p.kernel << " ----\n";
+        for (auto &d : p.defs)
+            o << d << "\n";
+        for (auto &b : p.bufs) {
+            o << "// dm_overlay " << p.kernel << " " << p.kernel << "__" << b.name << " " << hex(b.addr) << " "
+              << b.bytes() << "\n";
+            o << "static " << b.type << " *const " << p.kernel << "__" << b.name << " = (" << b.type
+              << " *)((char *)__aiehlc_dm_overlay + " << hex(b.addr - base) << ");\n";
+        }
+        if (nPlan)
+            o << "#define AIEHLC_BLOCK_IO_MEMBER\n";
+        o << "namespace aiehlc_k_" << p.kernel << " {\n";
+        o << "#include \"" << p.uinc << "\"\n";
+        std::string mt;
+        for (auto &l : p.mainLines)
+            mt += l + "\n";
+        mt.replace(0, std::string("int32_t main()").size(),
+                   "int32_t " + p.kernel + (persistent ? "_main(const int __aiehlc_cfg)" : "_main()"));
+        // KERNELCONFIGOFFLOAD BD lengths say sizeof(<buffer>): the buffer becomes a pointer below, so its
+        // byte size is spelled out first (else every core BD would be sizeof(pointer) = 4 B long)
+        for (auto &b : p.bufs)
+            mt = std::regex_replace(mt, std::regex("sizeof\\s*\\(\\s*" + b.name + "\\s*\\)"),
+                                    "((int)" + std::to_string(b.bytes()) + ")");
+        for (auto &b : p.bufs)
+            mt = std::regex_replace(mt, std::regex("\\b" + b.name + "\\b"), p.kernel + "__" + b.name);
+        o << mt;
+        o << "} // namespace aiehlc_k_" << p.kernel << "\n";
+        if (nPlan)
+            o << "#undef AIEHLC_BLOCK_IO_MEMBER\n";
+        if (p.plan)
+            o << "#include \"aiehlc_plan_" << p.kernel << "_undef.h\"\n";
+        for (auto &n : p.shapeUndefs)
+            o << "#undef " << n << "\n";
+        static const std::regex defName(R"(^#define\s+(\w+).*$)");
+        for (auto &d : p.defs) {
+            std::smatch m;
+            if (std::regex_match(d, m, defName))
+                o << "#undef " << m[1].str() << "\n";
+        }
+    }
+    o << "// kernel_decl " << fused << "\n";
+    if (persistent) {
+        // The program stays loaded: one pass of the loop per launch. The host writes the mode word, then
+        // releases the go lock; a member's register setup runs only when the mode changed.
+        o << "int32_t main() {\n  uint32_t last = 0xffffffffu;\n  int boot = 1;\n  for (;;) {\n"
+          << "    if (!boot)\n      acquire_greater_equal(" << parts[0].goLock << ", 1);\n    boot = 0;\n"
+          << "    const uint32_t mode = __aiehlc_mode;\n"
+             "    // 1: the first setup (the cores were started, no go taken); 2: a switch (this launch's go was taken\n"
+             "    // above, the go locks may hold the launches after it); 0: the member that ran last\n"
+             "    const int cfg = mode != last ? (last == 0xffffffffu ? 1 : 2) : 0;\n";
+        if (kco) // the previous member's BD chains may still be queued on this core's channels
+            o << "    if (cfg && last != 0xffffffffu)\n      aie_kc_dma_channels_reset();\n";
+        o << "    last = mode;\n";
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const Part &r = parts[i].rep >= 0 ? parts[parts[i].rep] : parts[i];
+            o << "    " << (i ? "else " : "") << "if (mode == " << i << "u) {\n";
+            if (r.nInst > 1)
+                o << "      __aiehlc_inst = " << parts[i].inst << ";\n      __aiehlc_pv = __aiehlc_pt_" << r.kernel
+                  << "[" << parts[i].inst << "];\n";
+            o << "      aiehlc_k_" << r.kernel << "::" << r.kernel << "_main(cfg);\n    }\n";
+        }
+        o << "  }\n  return 0;\n}\n";
+    } else {
+        o << "int32_t main() {\n  const uint32_t mode = __aiehlc_mode;\n";
+        for (size_t i = 0; i < parts.size(); ++i)
+            o << "  " << (i ? "else " : "") << "if (mode == " << i << "u)\n    return aiehlc_k_" << parts[i].kernel
+              << "::" << parts[i].kernel << "_main();\n";
+        o << "  return -1;\n}\n";
+    }
+    {
+        std::ofstream f(dir + "kernel_" + fused + ".cc");
+        f << o.str();
+        if (!f.good()) {
+            err = "cannot write kernel_" + fused + ".cc";
+            return false;
+        }
+    }
+    // ---- aieml_<fused>.bcf / .prx ----
+    {
+        std::ofstream f(dir + "aieml_" + fused + ".bcf");
+        for (auto &l : parts[0].bcfHead)
+            f << l << "\n";
+        f << "_symbol __aiehlc_dm_overlay " << hex(base) << "\n";
+        f << "_stack DM_stack " << hex(parts[0].stackBase) << " " << hex(parts[0].stackSize) << "\n";
+        for (auto &l : parts[0].bcfReserved)
+            f << l << "\n";
+    }
+    std::string prx;
+    if (!slurp(dir + "aieml_" + ks[0] + ".prx", prx)) {
+        err = "missing aieml_" + ks[0] + ".prx";
+        return false;
+    }
+    prx = std::regex_replace(prx, std::regex("aieml_" + ks[0] + "\\.bcf"), "aieml_" + fused + ".bcf");
+    {
+        std::ofstream f(dir + "aieml_" + fused + ".prx");
+        f << prx;
+    }
+    // the per-kernel programs leave the build (hostcompile compiles every kernel_*.cc); kept for reference
+    llvm::sys::fs::create_directories(dir + "single_elf_parts");
+    for (auto &k : ks)
+        for (std::string f : {"kernel_" + k + ".cc", "aieml_" + k + ".bcf", "aieml_" + k + ".prx"})
+            if (llvm::sys::fs::exists(dir + f))
+                llvm::sys::fs::rename(dir + f, dir + "single_elf_parts/" + f);
+    unsigned modeWrites = 0;
+    if (!rewriteHost(dir + "host.cc", ks, fused, modeWrites, err, persistent && nPlan != 0, planBase))
+        return false;
+    if (modeWrites == 0) {
+        err = "host.cc: no __Runtime_launch_kernel_group in host_canonicalized_<kernel>";
+        return false;
+    }
+    if (nCtrl) {
+        std::ofstream mf(dir + "single_elf_members_" + fused + ".txt");
+        for (auto &k : ks)
+            mf << k << "\n";
+        if (!mf.good()) {
+            err = "cannot write single_elf_members_" + fused + ".txt";
+            return false;
+        }
+    }
+    // kernel_list: the members become one core program (at the first member's place); other kernels stay
+    unsigned klN = 0;
+    {
+        std::string kls;
+        std::vector<std::string> keep;
+        bool put = false;
+        if (slurp(aout + "kernel_list", kls))
+            for (auto &l : lines(kls)) {
+                if (l.empty())
+                    continue;
+                if (std::find(ks.begin(), ks.end(), l) != ks.end()) {
+                    if (!put)
+                        keep.push_back(fused);
+                    put = true;
+                } else
+                    keep.push_back(l);
+            }
+        if (!put)
+            keep.push_back(fused);
+        std::ofstream kl(aout + "kernel_list");
+        for (auto &l : keep)
+            kl << l << "\n";
+        klN = keep.size();
+    }
+    llvm::outs() << "[single-elf] kernel_" << fused << ".cc modes=" << ks.size() << " mode_writes=" << modeWrites
+                 << " (host.cc __Runtime_set_core_mode before every launch) kernel_list=" << klN
+                 << " ctrlpkt_members=" << nCtrl << " plan_members=" << nPlan << " persistent=" << (persistent ? 1 : 0)
+                 << "\n";
+    return true;
+}
+// all kernels of the build on one mesh (by mesh variable) with equal arity -> one ELF; else a build error
+// AIEHLC_SINGLE_ELF_GROUPS="a,b;c,d,e": several core programs, each the kernels of one group (gap G3: all layer
+// kinds of a network do not fit one 16 KB program memory). A kernel in no group keeps its own ELF. The runtime
+// reloads the cores when a launch needs another program (aie_runtime.c rt_plan_kg_cached).
+static std::vector<std::vector<std::string>> groups() {
+    std::vector<std::vector<std::string>> gs;
+    if (const char *e = std::getenv("AIEHLC_SINGLE_ELF_GROUPS")) {
+        std::stringstream ss(e);
+        std::string g;
+        while (std::getline(ss, g, ';')) {
+            std::vector<std::string> ks;
+            std::stringstream gg(g);
+            std::string t;
+            while (std::getline(gg, t, ','))
+                if (!t.empty())
+                    ks.push_back(t);
+            if (!ks.empty())
+                gs.push_back(ks);
+        }
+    }
+    return gs;
+}
+// AIEHLC_SINGLE_ELF_ARITY=any: members with different port counts in one core program (default: refused). Every
+// member is emitted with its own generated main, port buffers and plan, so the program itself does not need
+// equal counts; the rule dates from multi-kernel builds that gave every kernel the largest port count.
+static bool anyArity() {
+    const char *e = std::getenv("AIEHLC_SINGLE_ELF_ARITY");
+    return e && std::string(e) == "any";
+}
+static bool check(const std::vector<MeshKernelDesc> &mks, std::vector<std::string> *ksOut,
+                  const std::vector<std::string> *group = nullptr) {
+    std::map<std::string, std::vector<const MeshKernelDesc *>> byMesh;
+    std::vector<std::string> order;
+    // "same mesh" = same core rectangle: partition columns/rows + mesh dims (meshVarName is not recorded, meshId is
+    // per kernel)
+    auto meshKey = [](const MeshKernelDesc &m) {
+        return "partition(" + std::to_string(m.partition.startCol) + ".." + std::to_string(m.partition.endCol) + "," +
+               std::to_string(m.partition.startRow) + ".." + std::to_string(m.partition.endRow) + ")/" +
+               std::to_string(m.meshRows) + "x" + std::to_string(m.meshCols);
+    };
+    // AIEHLC_SINGLE_ELF_KERNELS=a,b: fuse only these kernels (the others of the build keep their own ELFs)
+    std::vector<std::string> only;
+    if (group) {
+        only = *group;
+        for (auto &k : only)
+            if (std::none_of(mks.begin(), mks.end(), [&](const MeshKernelDesc &m) { return m.kernelName == k; })) {
+                llvm::errs() << "aiehlc: error: --single-elf: AIEHLC_SINGLE_ELF_GROUPS names " << k
+                             << ", which no launch of this build uses\n";
+                return false;
+            }
+        if (only.size() < 2) { // a program of one kernel: nothing to fuse (run() adds its plan index)
+            if (ksOut)
+                *ksOut = only;
+            return true;
+        }
+    } else if (const char *e = std::getenv("AIEHLC_SINGLE_ELF_KERNELS")) {
+        std::stringstream ss(e);
+        std::string t;
+        while (std::getline(ss, t, ','))
+            if (!t.empty())
+                only.push_back(t);
+        for (auto &k : only)
+            if (std::none_of(mks.begin(), mks.end(), [&](const MeshKernelDesc &m) { return m.kernelName == k; })) {
+                llvm::errs() << "aiehlc: error: --single-elf: AIEHLC_SINGLE_ELF_KERNELS names " << k
+                             << ", which no launch of this build uses\n";
+                return false;
+            }
+        if (only.size() < 2) {
+            llvm::errs() << "aiehlc: error: --single-elf: AIEHLC_SINGLE_ELF_KERNELS needs >= 2 kernels\n";
+            return false;
+        }
+    }
+    for (auto &m : mks) {
+        if (!only.empty() && std::find(only.begin(), only.end(), m.kernelName) == only.end())
+            continue;
+        const std::string key = meshKey(m);
+        if (!byMesh.count(key))
+            order.push_back(key);
+        byMesh[key].push_back(&m);
+    }
+    if (order.size() != 1) {
+        llvm::errs() << "aiehlc: error: --single-elf: the kernels launch on " << order.size()
+                     << " meshes (" << order[0] << ", " << (order.size() > 1 ? order[1] : std::string("?"))
+                     << "); one core ELF needs every kernel on the same mesh\n";
+        return false;
+    }
+    auto &g = byMesh[order[0]];
+    std::vector<std::string> ks;
+    for (auto *m : g) {
+        if (m->tensors.size() != g[0]->tensors.size() && !anyArity()) {
+            llvm::errs() << "aiehlc: error: --single-elf: kernels " << g[0]->kernelName << " (arity "
+                         << g[0]->tensors.size() << ") and " << m->kernelName << " (arity " << m->tensors.size()
+                         << ") on mesh " << order[0]
+                         << " have unequal arity; one core ELF needs equal port counts (GAP 2d6356)\n";
+            return false;
+        }
+        ks.push_back(m->kernelName);
+    }
+    bool equalArity = true;
+    for (auto *m : g)
+        equalArity &= m->tensors.size() == g[0]->tensors.size();
+    llvm::outs() << "[single-elf] mesh=" << order[0] << " kernels=" << ks.size() << " arity=" << g[0]->tensors.size()
+                 << (equalArity ? " (equal)\n" : " (the first member's; unequal: AIEHLC_SINGLE_ELF_ARITY=any)\n");
+    if (ksOut)
+        *ksOut = ks;
+    return true;
+}
+// A kernel that is a core program of its own in a build with program groups: its generated host function carries
+// the plan-select call the fused members get (the runtime tracks which plan the shared tiles hold). Placed by the
+// IR (DfscheduleExternPass, extern_call @aiehlc_plan_select); checked here.
+// AIEHLC_SOURCE_MEMO=1: the end of the definition head of host_canonicalized_<k> in `text` (npos: none), as the
+// regular expression of selectOnly finds it, without a regex pass over the whole host.cc per kernel (27 MB for a
+// 465-kernel program: 40 s of that front end). A match consists of a newline, blanks, the words static / inline /
+// void and white space in front of the name, and of no `;` or `{` between the name and the `{` that ends it; so
+// every match around one occurrence of the name lies in the window from the first character in front of it that
+// is neither white space nor a lower-case letter to the first `;` or `{` behind it. The occurrences are tried in
+// order: the first window with a match holds the leftmost match of the text.
+static size_t selectOnlyDefEnd(const std::string &text, const std::string &k, const std::regex &defRe) {
+    const std::string name = "host_canonicalized_" + k;
+    for (size_t p = text.find(name); p != std::string::npos; p = text.find(name, p + 1)) {
+        size_t b = p;
+        while (b > 0 && (std::isspace((unsigned char)text[b - 1]) || std::islower((unsigned char)text[b - 1])))
+            b--;
+        size_t e = text.find_first_of(";{", p + name.size());
+        e = e == std::string::npos ? text.size() : e + 1;
+        std::smatch m;
+        const std::string window = text.substr(b, e - b);
+        if (std::regex_search(window, m, defRe))
+            return b + (size_t)m.position(0) + (size_t)m.length(0);
+    }
+    return std::string::npos;
+}
+static bool selectOnly(const std::string &hostPath, const std::string &k, int plan, std::string &err) {
+    // AIEHLC_SOURCE_MEMO=1: host.cc is read once while it does not change (size and time of the file)
+    static std::string memoPath, memoText;
+    static std::filesystem::file_time_type memoTime;
+    static uintmax_t memoSize = 0;
+    const bool memo = convautotile::sourceMemoEnabled();
+    std::string own;
+    std::error_code ec1, ec2;
+    const uintmax_t size = memo ? std::filesystem::file_size(hostPath, ec1) : 0;
+    const auto time = memo ? std::filesystem::last_write_time(hostPath, ec2) : std::filesystem::file_time_type();
+    const bool hit = memo && !ec1 && !ec2 && memoPath == hostPath && memoSize == size && memoTime == time;
+    if (!hit) {
+        if (!slurp(hostPath, own)) {
+            err = "missing " + hostPath;
+            return false;
+        }
+        if (memo && !ec1 && !ec2)
+            memoPath = hostPath, memoSize = size, memoTime = time, memoText = own;
+    }
+    const std::string &text = hit ? memoText : own;
+    const std::regex defRe("\\n[ \\t]*(?:static\\s+)?(?:inline\\s+)?void\\s+host_canonicalized_" + k +
+                           "\\s*\\(\\s*XAie_DevInst\\s*\\*\\s*\\w+[^;{]*\\{");
+    std::smatch m;
+    size_t at = std::string::npos;
+    if (memo)
+        at = selectOnlyDefEnd(text, k, defRe);
+    else if (std::regex_search(text, m, defRe))
+        at = (size_t)m.position(0) + (size_t)m.length(0);
+    if (at == std::string::npos) {
+        err = "host.cc: no host_canonicalized_" + k + "(XAie_DevInst* ...) definition";
+        return false;
+    }
+    const size_t next = text.find("host_canonicalized_", at);
+    const std::string fn = text.substr(at, next == std::string::npos ? std::string::npos : next - at);
+    std::smatch pm;
+    static const std::regex planRe(R"(\b__Runtime_plan_select(?:_own)?\s*\([^,]*,\s*(\d+)\s*\))");
+    if (!std::regex_search(fn, pm, planRe) || std::stoi(pm[1].str()) != plan) {
+        err = "host.cc: host_canonicalized_" + k + " has no __Runtime_plan_select(.., " + std::to_string(plan) +
+              ") (the IR's extern_call @aiehlc_plan_select)";
+        return false;
+    }
+    return true;
+}
+// every group (or the one implicit group) on one mesh with equal arity, before any pipeline runs
+static bool checkAll(const std::vector<MeshKernelDesc> &mks) {
+    const auto gs = groups();
+    if (gs.empty())
+        return check(mks, nullptr);
+    for (auto &g : gs)
+        if (!check(mks, nullptr, &g))
+            return false;
+    return true;
+}
+// Each kernel's place in its core program, before any pipeline runs (run() assigns the same: mode = index in the
+// group's member list, plan = members of the groups before + mode). The pipeline gets them as
+// routing.kernel_program_{mode,plan,members}; DfscheduleExternPass turns them into the IR's member selection.
+struct MemberId {
+    int mode, plan, members;
+};
+static std::map<std::string, MemberId> memberIds(const std::vector<MeshKernelDesc> &mks) {
+    std::map<std::string, MemberId> ids;
+    const auto gs = groups();
+    if (gs.empty()) {
+        std::vector<std::string> ks;
+        if (check(mks, &ks))
+            for (size_t i = 0; i < ks.size(); i++)
+                ids[ks[i]] = {(int)i, (int)i, (int)ks.size()};
+        return ids;
+    }
+    int planBase = 0;
+    for (auto &g : gs) {
+        std::vector<std::string> ks;
+        if (!check(mks, &ks, &g))
+            return {};
+        for (size_t i = 0; i < ks.size(); i++)
+            ids[ks[i]] = {(int)i, planBase + (int)i, (int)ks.size()};
+        planBase += (int)ks.size();
+    }
+    return ids;
+}
+// kernel -> name of the fused core ELF blob it runs from (kernels that keep their own ELF are absent): the
+// program scope's `elf` of each op, so the launch entries name the fused blob without a later text patch
+static std::map<std::string, std::string> elfGroups(const std::vector<MeshKernelDesc> &mks) {
+    std::map<std::string, std::string> out;
+    const auto gs = groups();
+    if (gs.empty()) {
+        std::vector<std::string> ks;
+        if (check(mks, &ks))
+            for (auto &k : ks)
+                out[k] = fusedName(ks);
+        return out;
+    }
+    for (auto &g : gs) {
+        std::vector<std::string> ks;
+        if (!check(mks, &ks, &g))
+            return {};
+        if (ks.size() > 1)
+            for (auto &k : ks)
+                out[k] = fusedName(ks);
+    }
+    return out;
+}
+static bool run(const std::vector<MeshKernelDesc> &mks, const std::string &dir, const std::string &aout) {
+    std::string err;
+    const auto gs = groups();
+    if (gs.empty()) {
+        std::vector<std::string> ks;
+        if (!check(mks, &ks))
+            return false;
+        if (!fuse(ks, dir, aout, err)) {
+            llvm::errs() << "aiehlc: error: --single-elf: " << err << "\n";
+            return false;
+        }
+        return true;
+    }
+    for (auto &m : mks) { // every kernel belongs to a program: the runtime tracks the members' plans by index
+        bool in = false;
+        for (auto &g : gs)
+            in |= std::find(g.begin(), g.end(), m.kernelName) != g.end();
+        if (!in) {
+            llvm::errs() << "aiehlc: error: --single-elf: kernel " << m.kernelName
+                         << " is in no group of AIEHLC_SINGLE_ELF_GROUPS\n";
+            return false;
+        }
+    }
+    std::set<std::string> seen;
+    int planBase = 0;
+    for (auto &g : gs) {
+        for (auto &k : g)
+            if (!seen.insert(k).second) {
+                llvm::errs() << "aiehlc: error: --single-elf: AIEHLC_SINGLE_ELF_GROUPS names " << k << " twice\n";
+                return false;
+            }
+        std::vector<std::string> ks;
+        if (!check(mks, &ks, &g))
+            return false;
+        if (ks.size() == 1) { // its own ELF; the runtime still has to know which plan a launch runs
+            if (!selectOnly(dir + "host.cc", ks[0], planBase, err)) {
+                llvm::errs() << "aiehlc: error: --single-elf: " << err << "\n";
+                return false;
+            }
+            llvm::outs() << "[single-elf] " << ks[0] << ": a core program of its own (plan " << planBase << ")\n";
+            planBase += 1;
+            continue;
+        }
+        if (!fuse(ks, dir, aout, err, planBase)) {
+            llvm::errs() << "aiehlc: error: --single-elf: group " << ks[0] << ",...: " << err << "\n";
+            return false;
+        }
+        planBase += (int)ks.size();
+    }
+    llvm::outs() << "[single-elf] " << gs.size() << " core programs (AIEHLC_SINGLE_ELF_GROUPS)\n";
+    return true;
+}
+} // namespace single_elf
 static std::vector<std::string> kernel_name_list;
+static double g_parseStart = 0; // AIEHLC_PHASE_TIMES: when the source was handed to Clang
+// AIEHLC_KERNEL_EXPORT=1: the tiling path also writes aout/<kernel>.cc (ExportFunction).
+static bool kernelExportEnabled() {
+    const char *e = std::getenv("AIEHLC_KERNEL_EXPORT");
+    return e && *e && std::string(e) != "0";
+}
 static std::unordered_map<std::string, const clang::FunctionDecl*> globalKernelFuncs;
 // Per-kernel "fullconnect_auto" flag, set from a file-scope constexpr
 // `aie::GlobalPolicy <kernelName>_policy = {.fullconnect_auto = 0|1}` (bound by
 // name convention). true (default) = full-connect M×N cartesian DMA repeat;
 // false = no repeat (A/B each sent once).
 static std::unordered_map<std::string, bool> kernelFullConnectAuto;
+// #pragma halo_input_window: applies to the NEXT __global__ kernel after it (a kernel-scoped option, so a
+// program of several kernels can give it to some of them). The kernel's plan-fed inputs that have no traced
+// window (halo inputs) get core buffers of the plan's block instead of the kernel-wide cap; published as the
+// `halo_window` attribute on the kernel's routingcreatescheduletensor ops (routing::kScheduleHaloWindowAttr).
+static std::vector<clang::SourceLocation> haloWindowPragmaLocs; // every pragma seen, in source order
+static std::vector<clang::SourceLocation> haloWindowKernelLocs; // the __global__ kernels visited so far
+static std::set<std::string> kernelHaloInputWindow;             // the kernels a pragma applies to
+
+// Bind the halo_input_window pragmas to kernel `name` declared at `loc`: a pragma applies when it comes before
+// the kernel with no other kernel between the two.
+static void bindHaloWindowPragma(const clang::SourceManager &sm, const std::string &name, clang::SourceLocation loc) {
+    for (clang::SourceLocation p : haloWindowPragmaLocs) {
+        if (!sm.isBeforeInTranslationUnit(p, loc))
+            continue;
+        bool taken = false;
+        for (clang::SourceLocation k : haloWindowKernelLocs)
+            taken |= sm.isBeforeInTranslationUnit(p, k) && sm.isBeforeInTranslationUnit(k, loc);
+        if (!taken && kernelHaloInputWindow.insert(name).second)
+            llvm::outs() << "[TilingLinalg] kernel " << name << " halo_input_window=1 (#pragma halo_input_window)\n";
+    }
+    haloWindowKernelLocs.push_back(loc);
+}
+
+// Publish a kernel's #pragma halo_input_window on its routing module: every tensor declaration carries
+// `halo_window` (the lowering applies it to plan-fed inputs without a traced window only).
+static void publishHaloInputWindow(mlir::ModuleOp module, const std::string &kernelName) {
+    if (!kernelHaloInputWindow.count(kernelName))
+        return;
+    mlir::OpBuilder b(module.getContext());
+    int n = 0;
+    module.walk([&](mlir::Operation *op) {
+        if (op->getName().getStringRef() == "routing.routingcreatescheduletensor") {
+            op->setAttr("halo_window", b.getI64IntegerAttr(1));
+            n++;
+        }
+    });
+    llvm::outs() << "[TilingLinalg] halo_input_window: " << n << " tensor(s) of kernel " << kernelName << " marked\n";
+}
 static std::string userKernelBody;     // raw source text of __global__ function body (last kernel, backward compat)
 static std::string userKernelFuncName; // kernel function name from __global__ (last kernel, backward compat)
 static std::unordered_map<std::string, std::string> globalKernelBodies; // per-kernel: name -> cleaned body text
@@ -248,6 +1656,22 @@ static std::vector<std::string> userMacroDefines; // #define lines from user sou
 // per-port block descriptors: convautotile::kernelTUDecls). Appended to
 // userMacroDefines after the #define scan, which rebuilds that list.
 static std::vector<std::string> convKernelDecls;
+// AIEHLC_KERNEL_SCOPE=1 (convautotile/kernel_scope.h): the kernels each declaration above was made for,
+// and per kernel the text userMacroAndPrologueBlock gives its TU (its own member's #defines / prologue,
+// the unscoped ones, its own declarations). Both empty without scopes.
+static std::map<std::string, std::set<std::string>> convKernelDeclOwners;
+static std::map<std::string, std::string> scopedKernelBlocks;
+// Per kernel, the same declarations (main's template instances): several kernels in one source name their
+// port descriptors alike (aiehlc_desc_<port>), so each kernel TU gets only its own set, not the flat list.
+static std::map<std::string, std::vector<std::string>> convKernelDeclsByKernel;
+static void addKernelDecl(const std::string &kernel, const std::string &decl) {
+    convKernelDeclOwners[decl].insert(kernel);
+    if (std::find(convKernelDecls.begin(), convKernelDecls.end(), decl) == convKernelDecls.end())
+        convKernelDecls.push_back(decl);
+    auto &v = convKernelDeclsByKernel[kernel];
+    if (std::find(v.begin(), v.end(), decl) == v.end())
+        v.push_back(decl);
+}
 // Per kernel: the conv auto-tiling result (for a kernel-only source, the one the
 // kernel analysis proved against the traced load_buffer / store_buffer blocks).
 // The authority for per-core rounds and per-round block bytes: the tiling
@@ -259,8 +1683,92 @@ static std::map<std::string, convautotile::Derived> convDerivedByKernel;
 // checks its core windows against it and follows it where needed).
 static std::map<std::string, std::map<std::string, convautotile::PortBlock>> kernelBlocksByKernel;
 
+// #pragma aie_layout(<port>, offset, extent:stride, ...): per kernel port variable, the tensor's element address
+// in the caller's buffer (doc/design/dmaphop_dataflow_plan.md "Tensor layout"). Filled by the pragma handler.
+struct PortLayout {
+    int64_t offset = 0;
+    std::vector<int64_t> extents, strides; // outermost first, elements
+};
+static std::map<std::string, PortLayout> parsedPortLayouts;
+// The same pragmas keyed by where they stand in the parsed main file (port, file offset): a source with several
+// kernels (a program) declares each kernel's layouts above that kernel, and the ports of two kernels may share a
+// name. g_layoutText is the main file the offsets refer to (empty: a pragma came from another file).
+static std::map<std::pair<std::string, int64_t>, PortLayout> parsedPortLayoutsAt;
+static std::string g_layoutText;
+// The `__global__` windows of g_layoutText and, per kernel, where its definition starts (-1: not found): the
+// position was a regular expression over the whole main file per port of every kernel (125 s of the front end
+// of a 465-kernel program). Both are reset where g_layoutText is set.
+static std::vector<std::pair<size_t, size_t>> g_layoutWindows;
+static std::map<std::string, int64_t> g_layoutKernelAt;
+static bool g_layoutForeign = false; // a pragma stood in an included header: positions are not comparable
+
+// The layout of port `var` of `kernel`: the last #pragma aie_layout(var, ...) above the kernel's definition in the
+// main file; when that cannot be told (no position, kernel not found, no pragma above it) the last one parsed, as
+// for a one-kernel source.
+static const PortLayout *portLayoutFor(const std::string &kernel, const std::string &var) {
+    auto last = parsedPortLayouts.find(var);
+    if (last == parsedPortLayouts.end())
+        return nullptr;
+    if (g_layoutText.empty() || g_layoutForeign)
+        return &last->second;
+    auto known = g_layoutKernelAt.find(kernel);
+    if (known == g_layoutKernelAt.end()) {
+        const size_t pos = convautotile::kernelDefPos(g_layoutText, g_layoutWindows, kernel);
+        known = g_layoutKernelAt.emplace(kernel, pos == std::string::npos ? -1 : (int64_t)pos).first;
+    }
+    if (known->second < 0)
+        return &last->second;
+    const int64_t at = known->second;
+    const PortLayout *best = nullptr;
+    for (const auto &[key, L] : parsedPortLayoutsAt)
+        if (key.first == var && key.second < at)
+            best = &L; // ordered by offset within one var: the last one above the kernel wins
+    return best ? best : &last->second;
+}
+
+// A layout must address exactly the port's tensor (product of extents = its elements) and must be one-to-one
+// (no two logical elements on one address: sorted by stride, each stride is at least the span of the dims below).
+static bool checkPortLayout(const std::string &var, const PortLayout &L, const std::vector<int> &tensor,
+                            std::string &why) {
+    int64_t n = 1, m = 1;
+    for (int d : tensor)
+        n *= d;
+    for (int64_t e : L.extents)
+        m *= e;
+    if (L.extents.empty() || L.extents.size() != L.strides.size()) {
+        why = "needs extent:stride pairs";
+        return false;
+    }
+    if (m != n) {
+        why = "its extents cover " + std::to_string(m) + " elements, the port's aie::shape " + std::to_string(n);
+        return false;
+    }
+    std::vector<std::pair<int64_t, int64_t>> dims; // (stride, extent)
+    for (size_t d = 0; d < L.extents.size(); d++) {
+        if (L.extents[d] <= 0 || L.strides[d] <= 0 || L.offset < 0) {
+            why = "extents and strides must be > 0, the offset >= 0";
+            return false;
+        }
+        if (L.extents[d] > 1)
+            dims.push_back({L.strides[d], L.extents[d]});
+    }
+    std::sort(dims.begin(), dims.end());
+    int64_t span = 1;
+    for (const auto &[st, ex] : dims) {
+        if (st < span) {
+            why = "it is not one-to-one: stride " + std::to_string(st) + " is below the span " + std::to_string(span) +
+                  " of the dimensions inside it";
+            return false;
+        }
+        span = st * ex;
+    }
+    (void)var;
+    return true;
+}
+
 // The #routing.kernel_block payload of one port, or an empty one.
 static KernelBlock kernelBlockFor(const std::string &kernel, const std::string &var) {
+    convautotile::PhaseTimer pt("visit.kernelBlockFor");
     KernelBlock kb;
     auto k = kernelBlocksByKernel.find(kernel);
     if (k == kernelBlocksByKernel.end())
@@ -285,8 +1793,22 @@ static KernelBlock kernelBlockFor(const std::string &kernel, const std::string &
     kb.ring = p->second.opts.ring;
     kb.keep = p->second.opts.keep;
     kb.align = p->second.opts.align;
+    kb.planSlots = p->second.opts.depth > 2 ? p->second.opts.depth : 0;
     kb.parts = p->second.opts.parts;
     kb.axis = p->second.opts.axis;
+    if (const PortLayout *lay = portLayoutFor(kernel, var)) {
+        std::string why;
+        if (!checkPortLayout(var, *lay, p->second.tensor, why)) {
+            llvm::errs() << "aiehlc: error: #pragma aie_layout(" << var << ", ...) of " << kernel << ": " << why << "\n";
+            std::exit(1);
+        }
+        kb.layoutOffset = lay->offset;
+        kb.layoutExtents = lay->extents;
+        kb.layoutStrides = lay->strides;
+    }
+    kb.headerAt = p->second.opts.header ? p->second.opts.header_at : -1;
+    kb.modes = p->second.opts.modes;
+    kb.via = p->second.opts.via;
     return kb;
 }
 // Trace-routed kernel-only kernels: kernel -> port var -> traced block bytes
@@ -345,16 +1867,22 @@ static bool checkConvTilingAgainstAnalysis(const std::string &kernel, const Deri
 // passthrough the only way to reach TM from an aiehlc kernel is to hardcode the
 // undocumented address_space number the frontend happens to use.
 static std::string userKernelPrologue;
-
 // Text prepended to the user's __global__ body in the tiling / multi-kernel
 // paths: the user's #define lines, then the AIEHLC_KERNEL_PROLOGUE block
 // (file-scope helpers, static scratch arrays, ...). Before 2026-11-12 only the
 // macros were carried here, so a prologue was silently dropped in these paths.
-static std::string userMacroAndPrologueBlock() {
+// `kernel`: a kernel with its own scope (AIEHLC_KERNEL_SCOPE) gets the block made for it.
+// `extra`: further #define lines for this kernel only (its conv auto-tiling declarations).
+// `whole`: the whole-source block also for a kernel with its own scope (what its unit holds without scopes).
+static std::string userMacroAndPrologueBlock(const std::string &kernel = std::string(),
+                                             const std::vector<std::string> &extra = {}, bool whole = false) {
+    if (auto it = scopedKernelBlocks.find(kernel); !whole && it != scopedKernelBlocks.end())
+        return it->second;
     std::string out;
-    if (!userMacroDefines.empty()) {
+    if (!userMacroDefines.empty() || !extra.empty()) {
         out = "// User macro definitions from source file\n";
         for (const auto &macro : userMacroDefines) out += macro + "\n";
+        for (const auto &macro : extra) out += macro + "\n";
         out += "\n";
     }
     if (!userKernelPrologue.empty())
@@ -554,7 +2082,8 @@ public:
 		}
 
      void ExportFunction(FunctionDecl *FD, std::string kname) {
-	     /*
+         convautotile::PhaseTimer ptExport("visit.exportKernel");
+         /*
         if (FD->hasBody()) {
             llvm::outs() << FD->getNameAsString() << " Function Body:\n";
             FD->getBody()->printPretty(llvm::outs(), nullptr, PrintingPolicy(Context->getLangOpts()));
@@ -566,10 +2095,18 @@ public:
 			 kl.close();
 
 			 std::error_code error_code;
-			 //change the ext from .c into .cc to fix the aiecompiler compile issue
-			llvm::outs() << "Exporting File: " << AOUT+kname + ".cc" << "\n";
-			 std::ofstream fd(AOUT+kname + ".cc");
-			 auto str = GetFuncText(FD);
+             // change the ext from .c into .cc to fix the aiecompiler compile issue
+             //  aout/<kernel>.cc is the kernel source of the single-tile path (its wrapper.cc includes it). In the
+             //  tiling path nothing reads it -- the kernel's unit is worklocal/<kernel>.cc -- and with the program's
+             //  macros and prologue in it, it was 6 MB per kernel of a many-kernel program (2.8 GB for 465).
+             //  AIEHLC_KERNEL_EXPORT=1 writes it there too.
+             const bool exportFile = !isTilingLinalgMode || kernelExportEnabled();
+             std::ofstream fd;
+             if (exportFile) {
+                 llvm::outs() << "Exporting File: " << AOUT + kname + ".cc" << "\n";
+                 fd.open(AOUT + kname + ".cc");
+             }
+             auto str = GetFuncText(FD);
 			 //std::string toRemove = "__attribute__((annotate(\"__global__\")))";
 			//fixme, shoud only remove mem_address and global annotate attribute, correct way is to do
       // one more pass to remove the related attribute
@@ -707,7 +2244,7 @@ public:
              header += "#include \"kernel_log.h\"\n\n";
              // Add user macro definitions before kernel body
              std::string macroBlock;
-             if (!userMacroDefines.empty()) {
+             if (exportFile && !userMacroDefines.empty()) {
                  macroBlock = "\n// User macro definitions from source file\n";
                  for (const auto &macro : userMacroDefines) {
                      macroBlock += macro + "\n";
@@ -725,8 +2262,10 @@ public:
                                  "(AIEHLC_KERNEL_PROLOGUE_BEGIN/END)\n" +
                                  userKernelPrologue + "\n";
              }
-             str = header + macroBlock + prologueBlock + str;
-             fd << str << std::endl;
+             if (exportFile) {
+                 str = header + macroBlock + prologueBlock + str;
+                 fd << str << std::endl;
+             }
     }
 
 		 void printSourceRange(const clang::SourceRange &range, const clang::SourceManager &sourceManager) {
@@ -770,6 +2309,8 @@ public:
 
 							// Store function decl for later tensor parameter extraction
 							globalKernelFuncs[kernelName] = f;
+                            if (Context)
+                                bindHaloWindowPragma(Context->getSourceManager(), kernelName, f->getBeginLoc());
 
                             // GlobalPolicy binding by name convention: look up a file-scope
                             // constexpr `aie::GlobalPolicy <kernelName>_policy = {...}` and read
@@ -1453,6 +2994,206 @@ public:
 
                                 ParsedTensorInfo pti;
                                 pti.varName = kp->getNameAsString();
+                                // mtchain: a launch argument initialised from
+                                // __Runtime_AllocMemTile(...) is a MemTile-resident tensor.
+                                if (2 + i < CE->getNumArgs()) {
+                                    const Expr *ae = CE->getArg(2 + i)->IgnoreParenCasts();
+                                    // A band of the resident tensor: `t8 + b * BAND` (pointer + int).
+                                    while (const auto *bo = dyn_cast<BinaryOperator>(ae)) {
+                                        if (bo->getOpcode() != BO_Add && bo->getOpcode() != BO_Sub)
+                                            break;
+                                        const Expr *l = bo->getLHS()->IgnoreParenCasts();
+                                        const Expr *r = bo->getRHS()->IgnoreParenCasts();
+                                        ae = bo->getLHS()->getType()->isPointerType() ? l
+                                             : (bo->getOpcode() == BO_Add && bo->getRHS()->getType()->isPointerType())
+                                                 ? r
+                                                 : nullptr;
+                                        if (!ae)
+                                            break;
+                                    }
+                                    if (const auto *dre = dyn_cast_or_null<DeclRefExpr>(ae)) {
+                                        if (const auto *vd = dyn_cast<VarDecl>(dre->getDecl())) {
+                                            if (const Expr *init = vd->getInit()) {
+                                                const auto *ic = dyn_cast<CallExpr>(init->IgnoreParenCasts());
+                                                const FunctionDecl *icf = ic ? ic->getDirectCallee() : nullptr;
+                                                if (icf && icf->getNameAsString() == "__Runtime_AllocMemTile") {
+                                                    pti.residentMt = vd->getNameAsString();
+                                                    llvm::outs() << "[mtchain] kernel " << launchKernelName << " port "
+                                                                 << pti.varName << " <- " << pti.residentMt
+                                                                 << " (__Runtime_AllocMemTile): resident_mt\n";
+                                                }
+                                                // M1.3.2.1.2: v = __Runtime_MemTileView(t8, eb, off, iw, is, nd, w0, s0, ...)
+                                                if (icf && icf->getNameAsString() == "__Runtime_MemTileView" &&
+                                                    ic->getNumArgs() >= 6) {
+                                                    const Expr *b0 = ic->getArg(0)->IgnoreParenCasts();
+                                                    const auto *bdre = dyn_cast<DeclRefExpr>(b0);
+                                                    const auto *bvd = bdre ? dyn_cast<VarDecl>(bdre->getDecl()) : nullptr;
+                                                    const auto *bic = bvd && bvd->getInit()
+                                                                          ? dyn_cast<CallExpr>(bvd->getInit()->IgnoreParenCasts())
+                                                                          : nullptr;
+                                                    const FunctionDecl *bf = bic ? bic->getDirectCallee() : nullptr;
+                                                    aiehlc_mtview::View mv;
+                                                    std::vector<long> n;
+                                                    bool okv = bf && bf->getNameAsString() == "__Runtime_AllocMemTile";
+                                                    for (unsigned a = 1; okv && a < ic->getNumArgs(); ++a) {
+                                                        clang::Expr::EvalResult er;
+                                                        okv = ic->getArg(a)->EvaluateAsInt(er, vd->getASTContext());
+                                                        if (okv)
+                                                            n.push_back((long)er.Val.getInt().getExtValue());
+                                                    }
+                                                    okv = okv && n.size() >= 5 && n[4] >= 1 && (long)n.size() == 5 + 2 * n[4];
+                                                    if (okv) {
+                                                        mv.var = vd->getNameAsString();
+                                                        mv.base = bvd->getNameAsString();
+                                                        mv.elem_bytes = n[0];
+                                                        mv.offset = n[1];
+                                                        mv.iter_wrap = n[2];
+                                                        mv.iter_step = n[3];
+                                                        for (long d = 0; d < n[4]; ++d)
+                                                            mv.dims.push_back({n[5 + 2 * d], n[6 + 2 * d]});
+                                                        pti.residentMt = mv.base;
+                                                        pti.mtView = aiehlc_mtview::encode(mv);
+                                                        llvm::outs() << "[mtchain] kernel " << launchKernelName << " port "
+                                                                     << pti.varName << " <- " << mv.var
+                                                                     << " (__Runtime_MemTileView of " << mv.base
+                                                                     << "): resident_mt mt_view=" << pti.mtView << "\n";
+                                                    } else
+                                                        llvm::errs() << "[mtchain] ERROR: " << vd->getNameAsString()
+                                                                     << " = __Runtime_MemTileView(...): base not a "
+                                                                        "__Runtime_AllocMemTile tensor or arguments not "
+                                                                        "integer constants\n";
+                                                }
+                                                // megak M1.4.3.2.2.1 Pv: v = __Runtime_MemTileStagedView(h, src, n, slot,
+                                                //   sh0..sh{n-1}, eb, off, iw, is, nd, w0, s0, ...): the host writes h per
+                                                //   launch (MemTile g <- src bytes [g*slot, (g+1)*slot)); aiehlc PLACES the
+                                                //   slot after the per-MemTile slices of the function's other
+                                                //   __Runtime_AllocMemTile handles (+ kStagePad) and rejects a MemTile
+                                                //   overflow (memtile_view.h View::nslices).
+                                                if (icf && icf->getNameAsString() == "__Runtime_MemTileStagedView" &&
+                                                    ic->getNumArgs() >= 10) {
+                                                    auto allocOf = [](const VarDecl *x) -> const CallExpr * {
+                                                        const auto *c = x && x->getInit()
+                                                                            ? dyn_cast<CallExpr>(x->getInit()->IgnoreParenCasts())
+                                                                            : nullptr;
+                                                        const FunctionDecl *f = c ? c->getDirectCallee() : nullptr;
+                                                        return f && f->getNameAsString() == "__Runtime_AllocMemTile" &&
+                                                                       c->getNumArgs() == 1
+                                                                   ? c
+                                                                   : nullptr;
+                                                    };
+                                                    const auto *bdre = dyn_cast<DeclRefExpr>(ic->getArg(0)->IgnoreParenCasts());
+                                                    const auto *bvd = bdre ? dyn_cast<VarDecl>(bdre->getDecl()) : nullptr;
+                                                    const CallExpr *bic = allocOf(bvd);
+                                                    std::vector<long> n;
+                                                    bool okv = bic != nullptr;
+                                                    for (unsigned a = 2; okv && a < ic->getNumArgs(); ++a) {
+                                                        clang::Expr::EvalResult er;
+                                                        okv = ic->getArg(a)->EvaluateAsInt(er, vd->getASTContext());
+                                                        if (okv)
+                                                            n.push_back((long)er.Val.getInt().getExtValue());
+                                                    }
+                                                    const long ns = okv && !n.empty() ? n[0] : 0;
+                                                    // n = [ns, slot, sh*ns, eb, off, iw, is, nd, (w, s)*nd]
+                                                    okv = okv && ns >= 1 && ns <= 16 && (long)n.size() >= 2 + ns + 5;
+                                                    const long nd = okv ? n[2 + ns + 4] : 0;
+                                                    okv = okv && nd >= 1 && (long)n.size() == 2 + ns + 5 + 2 * nd;
+                                                    clang::Expr::EvalResult hr;
+                                                    okv = okv && bic->getArg(0)->EvaluateAsInt(hr, vd->getASTContext());
+                                                    std::string why;
+                                                    aiehlc_mtview::View mv;
+                                                    if (okv) {
+                                                        mv.var = vd->getNameAsString();
+                                                        mv.base = bvd->getNameAsString();
+                                                        mv.nslices = ns;
+                                                        mv.slot_bytes = n[1];
+                                                        for (long g = 0; g < ns; ++g)
+                                                            mv.shift.push_back(n[2 + g]);
+                                                        const long *q = &n[2 + ns];
+                                                        mv.elem_bytes = q[0];
+                                                        mv.offset = q[1];
+                                                        mv.iter_wrap = q[2];
+                                                        mv.iter_step = q[3];
+                                                        for (long d = 0; d < nd; ++d)
+                                                            mv.dims.push_back({q[5 + 2 * d], q[6 + 2 * d]});
+                                                        const long hb = (long)hr.Val.getInt().getExtValue();
+                                                        if (mv.slot_bytes <= 0 || mv.slot_bytes % 4 || hb != ns * mv.slot_bytes)
+                                                            why = "handle " + mv.base + " has " + std::to_string(hb) +
+                                                                  " B, not nslices x slot = " + std::to_string(ns) + " x " +
+                                                                  std::to_string(mv.slot_bytes) + " B (whole words)";
+                                                        // placement: after every other resident handle's per-MemTile slice
+                                                        long used = 0;
+                                                        std::string usedBy;
+                                                        const auto *fd = dyn_cast_or_null<FunctionDecl>(
+                                                            vd->getParentFunctionOrMethod());
+                                                        std::function<void(const Stmt *)> walk = [&](const Stmt *st) {
+                                                            if (!st)
+                                                                return;
+                                                            if (const auto *ds = dyn_cast<DeclStmt>(st))
+                                                                for (const Decl *dd : ds->decls())
+                                                                    if (const auto *ov = dyn_cast<VarDecl>(dd))
+                                                                        if (const CallExpr *oc = allocOf(ov);
+                                                                            oc && ov != bvd) {
+                                                                            clang::Expr::EvalResult orr;
+                                                                            if (oc->getArg(0)->EvaluateAsInt(orr, vd->getASTContext())) {
+                                                                                const long per =
+                                                                                    (long)orr.Val.getInt().getExtValue() / ns;
+                                                                                if (per > used) {
+                                                                                    used = per;
+                                                                                    usedBy = ov->getNameAsString();
+                                                                                }
+                                                                            }
+                                                                        }
+                                                            for (const Stmt *ch : st->children())
+                                                                walk(ch);
+                                                        };
+                                                        if (fd)
+                                                            walk(fd->getBody());
+                                                        mv.base_bytes = used ? used + aiehlc_mtview::kStagePad : 0;
+                                                        const long end = mv.base_bytes + mv.slot_bytes;
+                                                        if (why.empty() && end > aiehlc_mtview::kMemTileBytes)
+                                                            why = "MemTilePlace: staged slot of " + mv.base + " (" +
+                                                                  std::to_string(mv.slot_bytes) + " B per MemTile) placed at " +
+                                                                  std::to_string(mv.base_bytes) + " after " + usedBy + " (" +
+                                                                  std::to_string(used) + " B + pad " +
+                                                                  std::to_string(aiehlc_mtview::kStagePad) + ") ends at " +
+                                                                  std::to_string(end) + " B > MemTile capacity " +
+                                                                  std::to_string(aiehlc_mtview::kMemTileBytes) + " B";
+                                                        // every slice's row slice of the view must be a valid MemTile BD in
+                                                        // its slot (checked per slice at lowering; here the dims / words)
+                                                        if (why.empty()) {
+                                                            aiehlc_mtview::View one = mv;
+                                                            one.iter_wrap = 1;
+                                                            one.offset = 0;
+                                                            one.nslices = 0;
+                                                            aiehlc_mtview::Bd bd;
+                                                            std::string r = aiehlc_mtview::plan(one, mv.slot_bytes, bd);
+                                                            if (!r.empty())
+                                                                why = "MemTileStagedView: " + r;
+                                                        }
+                                                        if (why.empty()) {
+                                                            pti.residentMt = mv.base;
+                                                            pti.mtView = aiehlc_mtview::encode(mv);
+                                                            llvm::outs() << "[mtchain] kernel " << launchKernelName << " port "
+                                                                         << pti.varName << " <- " << mv.var
+                                                                         << " (__Runtime_MemTileStagedView of " << mv.base
+                                                                         << "): resident_mt staged MemTilePlace base=" << mv.base_bytes
+                                                                         << " slot=" << mv.slot_bytes << " end=" << end << " after "
+                                                                         << (usedBy.empty() ? std::string("-") : usedBy)
+                                                                         << " mt_view=" << pti.mtView << "\n";
+                                                        }
+                                                    } else
+                                                        why = "base not a __Runtime_AllocMemTile tensor or arguments not "
+                                                              "integer constants";
+                                                    if (!why.empty()) {
+                                                        llvm::errs() << "[mtchain] ERROR: " << vd->getNameAsString()
+                                                                     << " = __Runtime_MemTileStagedView(...): " << why << "\n";
+                                                        std::exit(1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 // Assign per-tensor GEMM shapes from M/N/K macros.
                                 // Shape is initially set to defaults; re-assigned after AST
                                 // resolution using resolved policy fields (pattern+distribution).
@@ -2251,11 +3992,17 @@ public:
                                     if (pti.pattern == 0 && pti.distribution == 0) // Broadcast+Row -> A
                                         pti.shape = {macroDimM, macroDimK};
                                     else if (pti.pattern == 0 && pti.distribution == 1) // Broadcast+Col -> B
-                                        pti.shape = {macroDimK, macroDimN};
+                                        // B is stored row-major [N][K] (d1 = N, d2 = K in its
+                                        // GemmSpace); as {K, N} each mesh column's chunk was offset
+                                        // by tile*N instead of tile*K -- only K == N worked (skill
+                                        // gemmnonsquareb). Identical shape when K == N.
+                                        pti.shape = {macroDimN, macroDimK};
                                     else // Gather/Scatter -> C
                                         pti.shape = {macroDimM, macroDimN};
                                 } else if (pti.policyResolved && pti.tdD1.base > 0 && pti.tdD2.base > 0 &&
                                            pti.tdD3.base <= 0) {
+                                    // No GEMM M / N / K (a kernel-only reduction / eltwise whose space the kernel
+                                    // analysis wrote): the port's own 2-D extent, d1 x d2 fullsize.
                                     pti.shape = {(int64_t)pti.tdD1.base, (int64_t)pti.tdD2.base};
                                 }
 
@@ -3159,6 +4906,8 @@ public:
                             }
                             mkd.tensors.push_back({pt.shape, pt.elementBitWidth, pt.isInput, shimDma,
                                                    kernelBlockFor(currentLaunchKernel, pt.varName)});
+                            mkd.tensors.back().residentMt = pt.residentMt;
+                            mkd.tensors.back().mtView = pt.mtView;
                         }
                         // Store per-kernel body from globalKernelBodies map
                         auto bodyIt = globalKernelBodies.find(currentLaunchKernel);
@@ -3488,12 +5237,12 @@ public:
              const llvm::RewriteBuffer *RewriteBuf =
                  Rewrite->getRewriteBufferFor(Rewrite->getSourceMgr().getMainFileID());
              if (RewriteBuf) {
-        //llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
-			//*/
-			 //std::ofstream fd("./new_t.c");
-				 RewriteBuf->write(llvm::outs());
-		 }
-			 /*
+                 // llvm::outs() << "Rewritten Source Code:\n" << RewriteBuf << "\n";
+                 //*/
+                 // std::ofstream fd("./new_t.c");
+                 RewriteBuf->write(llvm::outs());
+             }
+             /*
 			 auto& sc = Rewrite.getSourceMgr();
 			 auto mid = sc.getMainFileID();
 			 llvm::StringRef sourceCode = sc.getBufferData(mid);
@@ -3902,6 +5651,18 @@ class AieOutputTileMajorPragmaHandler : public clang::PragmaHandler {
     }
 };
 
+// #pragma halo_input_window (no arguments): see haloWindowPragmaLocs -- applies to the next __global__ kernel.
+class AieHaloInputWindowPragmaHandler : public clang::PragmaHandler {
+  public:
+    AieHaloInputWindowPragmaHandler() : PragmaHandler("halo_input_window") {}
+    void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer Introducer, clang::Token &Tok) override {
+        haloWindowPragmaLocs.push_back(Introducer.Loc);
+        llvm::outs() << "[aiehlc] Detected #pragma halo_input_window\n";
+        if (Tok.isNot(clang::tok::eod))
+            PP.DiscardUntilEndOfDirective();
+    }
+};
+
 // Bare marker pragma: #pragma persistent_kernel. See parsedPersistentKernel.
 class AiePersistentKernelPragmaHandler : public clang::PragmaHandler {
   public:
@@ -3940,12 +5701,123 @@ class AieControlPlanDedicatedShimPragmaHandler : public clang::PragmaHandler {
     }
 };
 
+class AieControlPlanSpineEastPragmaHandler : public clang::PragmaHandler {
+  public:
+    AieControlPlanSpineEastPragmaHandler() : PragmaHandler("control_plan_spine_east") {}
+    void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer, clang::Token &Tok) override {
+        parsedControlPlanSpineEast = true;
+        llvm::outs() << "[aiehlc] Detected #pragma control_plan_spine_east\n";
+        if (Tok.isNot(clang::tok::eod))
+            PP.DiscardUntilEndOfDirective();
+    }
+};
+
+class AieKprogDisjointPragmaHandler : public clang::PragmaHandler {
+  public:
+    AieKprogDisjointPragmaHandler() : PragmaHandler("kernel_program_disjoint") {}
+    void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer, clang::Token &Tok) override {
+        parsedKprogDisjoint = true;
+        llvm::outs() << "[aiehlc] Detected #pragma kernel_program_disjoint\n";
+        if (Tok.isNot(clang::tok::eod))
+            PP.DiscardUntilEndOfDirective();
+    }
+};
+
 class AieControlPlanShimBdCtrlPragmaHandler : public clang::PragmaHandler {
   public:
     AieControlPlanShimBdCtrlPragmaHandler() : PragmaHandler("control_plan_shim_bd_ctrl") {}
     void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer, clang::Token &Tok) override {
         parsedControlPlanShimBdCtrl = true;
         llvm::outs() << "[aiehlc] Detected #pragma control_plan_shim_bd_ctrl\n";
+        if (Tok.isNot(clang::tok::eod))
+            PP.DiscardUntilEndOfDirective();
+    }
+};
+
+// #pragma aie_layout(<port>, <offset>, <extent>:<stride>, ...): the port's logical tensor (its aie::shape, row-major
+// element index e) lives in the caller's buffer at element offset + sum_d i_d * stride_d, (i_0 ..) = e in the mixed
+// radix of the extents (outermost first). Numbers are integer literals, object-like macros of one literal, or
+// products of those (`48 * 8`).
+class AieLayoutPragmaHandler : public clang::PragmaHandler {
+  public:
+    AieLayoutPragmaHandler() : PragmaHandler("aie_layout") {}
+    static bool number(clang::Preprocessor &PP, clang::Token &Tok, int64_t &v) {
+        v = 1;
+        for (;;) {
+            int64_t f = 0;
+            if (Tok.is(clang::tok::numeric_constant)) {
+                if (llvm::StringRef(Tok.getLiteralData(), Tok.getLength()).getAsInteger(0, f))
+                    return false;
+            } else if (Tok.is(clang::tok::identifier)) {
+                const clang::MacroInfo *mi = PP.getMacroInfo(Tok.getIdentifierInfo());
+                if (!mi || mi->getNumTokens() != 1 || !mi->getReplacementToken(0).is(clang::tok::numeric_constant))
+                    return false;
+                const clang::Token &t = mi->getReplacementToken(0);
+                if (llvm::StringRef(t.getLiteralData(), t.getLength()).getAsInteger(0, f))
+                    return false;
+            } else
+                return false;
+            v *= f;
+            PP.Lex(Tok);
+            if (!Tok.is(clang::tok::star))
+                return true;
+            PP.Lex(Tok);
+        }
+    }
+    void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer, clang::Token &Tok) override {
+        PortLayout L;
+        std::string var;
+        bool ok = false;
+        PP.Lex(Tok);
+        if (Tok.is(clang::tok::l_paren)) {
+            PP.Lex(Tok);
+            if (Tok.is(clang::tok::identifier)) {
+                var = Tok.getIdentifierInfo()->getName().str();
+                PP.Lex(Tok);
+                ok = Tok.is(clang::tok::comma);
+                if (ok) {
+                    PP.Lex(Tok);
+                    ok = number(PP, Tok, L.offset);
+                }
+                while (ok && Tok.is(clang::tok::comma)) {
+                    int64_t e = 0, st = 0;
+                    PP.Lex(Tok);
+                    ok = number(PP, Tok, e) && Tok.is(clang::tok::colon);
+                    if (ok) {
+                        PP.Lex(Tok);
+                        ok = number(PP, Tok, st);
+                    }
+                    L.extents.push_back(e), L.strides.push_back(st);
+                }
+                ok = ok && Tok.is(clang::tok::r_paren) && !L.extents.empty();
+            }
+        }
+        if (!ok) {
+            llvm::errs() << "aiehlc: error: #pragma aie_layout: expected (<port>, <offset>, <extent>:<stride>, ...)\n";
+            std::exit(1);
+        }
+        parsedPortLayouts[var] = L;
+        {
+            const clang::SourceManager &SM = PP.getSourceManager();
+            const clang::SourceLocation loc = SM.getExpansionLoc(Tok.getLocation());
+            if (SM.getFileID(loc) == SM.getMainFileID()) {
+                // (the main file's buffer does not change while it is parsed: one copy, not one per pragma)
+                static const char *bufAt = nullptr;
+                const llvm::StringRef buf = SM.getBufferData(SM.getMainFileID());
+                if (buf.data() != bufAt || buf.size() != g_layoutText.size()) {
+                    g_layoutText = buf.str();
+                    g_layoutWindows = convautotile::globalDefWindows(g_layoutText);
+                    g_layoutKernelAt.clear();
+                    bufAt = buf.data();
+                }
+                parsedPortLayoutsAt[{var, (int64_t)SM.getFileOffset(loc)}] = L;
+            } else
+                g_layoutForeign = true;
+        }
+        llvm::outs() << "[aiehlc] Detected #pragma aie_layout(" << var << ", offset " << L.offset;
+        for (size_t d = 0; d < L.extents.size(); d++)
+            llvm::outs() << ", " << L.extents[d] << ":" << L.strides[d];
+        llvm::outs() << ")\n";
         if (Tok.isNot(clang::tok::eod))
             PP.DiscardUntilEndOfDirective();
     }
@@ -3969,6 +5841,10 @@ class AieControlPacketModePragmaHandler : public clang::PragmaHandler {
     }
 };
 
+// True when pos lies in a comment or on a preprocessor line: inside a block
+// comment, after a line-comment marker, or on a line whose first token is '#'
+// or a comment continuation ('*'). Used by the __global__ body guard, which
+// must only wrap a real kernel definition.
 static bool inCommentOrDirective(const std::string &s, size_t pos) {
     size_t ls = 0;
     if (pos > 0) {
@@ -3988,6 +5864,35 @@ static bool inCommentOrDirective(const std::string &s, size_t pos) {
     size_t close = s.rfind("*/", pos);
     return open != std::string::npos && (close == std::string::npos || close < open);
 }
+
+class AieMemtileStagingPragmaHandler : public clang::PragmaHandler {
+  public:
+    AieMemtileStagingPragmaHandler() : PragmaHandler("memtile_staging") {}
+    void HandlePragma(clang::Preprocessor &PP, clang::PragmaIntroducer, clang::Token &Tok) override {
+        PP.Lex(Tok);
+        if (Tok.is(clang::tok::l_paren)) {
+            for (PP.Lex(Tok); Tok.isNot(clang::tok::r_paren) && Tok.isNot(clang::tok::eod); PP.Lex(Tok)) {
+                if (Tok.is(clang::tok::comma))
+                    continue;
+                const llvm::StringRef stage = Tok.is(clang::tok::identifier) ? Tok.getIdentifierInfo()->getName() : "";
+                if (stage == "output")
+                    parsedMemtileStaging |= 1;
+                else if (stage == "input")
+                    parsedMemtileStaging |= 2;
+                else if (stage == "cblocked")
+                    parsedMemtileStaging |= 4;
+                else if (stage == "weights")
+                    parsedMemtileStaging |= 8;
+                else
+                    llvm::errs() << "[aiehlc] WARNING: #pragma memtile_staging: unknown stage '" << stage
+                                 << "' (output, input, cblocked, weights)\n";
+            }
+        }
+        llvm::outs() << "[aiehlc] Detected #pragma memtile_staging (mask " << parsedMemtileStaging << ")\n";
+        if (Tok.isNot(clang::tok::eod))
+            PP.DiscardUntilEndOfDirective();
+    }
+};
 
 class MyFrontendAction : public ASTFrontendAction {
 public:
@@ -4034,7 +5939,11 @@ public:
 			// std::cout <<"File is " << "Filename.str()" << std::endl;
  			clang::SourceManager &SourceMgr = CI.getSourceManager();
 
-			ReplaceGlobalKeyAndAddInclude(SourceMgr);
+            {
+                convautotile::PhaseTimer pt("begin.source");
+                ReplaceGlobalKeyAndAddInclude(SourceMgr);
+            }
+            g_parseStart = convautotile::phaseNow();
 
             clang::Preprocessor &PP = CI.getPreprocessor();
             PP.AddPragmaHandler(new AieDebugLevelPragmaHandler());
@@ -4044,9 +5953,14 @@ public:
             PP.AddPragmaHandler(new AieKernelConfigOffloadPragmaHandler());
             PP.AddPragmaHandler(new AieOutputTileMajorPragmaHandler());
             PP.AddPragmaHandler(new AiePersistentKernelPragmaHandler());
+            PP.AddPragmaHandler(new AieHaloInputWindowPragmaHandler());
             PP.AddPragmaHandler(new AieControlPlanDedicatedShimPragmaHandler());
+            PP.AddPragmaHandler(new AieControlPlanSpineEastPragmaHandler());
             PP.AddPragmaHandler(new AieControlPlanShimBdCtrlPragmaHandler());
+            PP.AddPragmaHandler(new AieKprogDisjointPragmaHandler());
+            PP.AddPragmaHandler(new AieMemtileStagingPragmaHandler());
             PP.AddPragmaHandler(new AieControlPacketModePragmaHandler());
+            PP.AddPragmaHandler(new AieLayoutPragmaHandler());
 
             return true;
 		}
@@ -4240,6 +6154,34 @@ public:
             }
         }
 
+        // Plan search for kernel-only kernels (convautotile/kernel_autotune.h): each
+        // `#pragma kernel_autotune(MACRO, v1, v2, ...)` becomes `#define MACRO <best>`.
+        void applyKernelAutotune(std::string &src) {
+            std::string log, err;
+            const bool ok = convautotile::applyKernelAutotune(src, userSourceDir, userSourceName, log, err);
+            llvm::outs() << log;
+            if (!ok) {
+                llvm::errs() << "[KernelAutotune] ERROR: " << err << "\n";
+                std::exit(1);
+            }
+        }
+
+        // Operator fusion (convautotile/kernel_fuse.h): `#pragma aie_fuse(producer, consumer)` -- the two
+        // kernel-only kernels become one when the kernel analysis proves that every core loads in the
+        // consumer exactly the blocks it stored in the producer.
+        void applyKernelFusion(std::string &src) {
+            convautotile::KernelFuseResult fr = convautotile::fuseKernels(src, userSourceDir, userSourceName);
+            if (!fr.found)
+                return;
+            for (auto &n : fr.notes)
+                llvm::outs() << "[KernelFuse] " << n << "\n";
+            if (!fr.ok) {
+                for (auto &e : fr.errors)
+                    llvm::errs() << "[KernelFuse] ERROR: " << e << "\n";
+                std::exit(1);
+            }
+        }
+
         // Lower the declarative conv2d model (aie::Conv2d + aie::Mapping +
         // aie::port<T, aie::IFM|WEIGHTS|OFM>) into the explicit GemmSpace form
         // before any other rewrite sees the text (src/llvm/convautotile/). The
@@ -4276,6 +6218,8 @@ public:
                     llvm::errs() << "[ConvAutoTile] WARNING: " << err << "\n";
             }
             convKernelDecls.clear();
+            convKernelDeclsByKernel.clear();
+            convKernelDeclOwners.clear();
             convDerivedByKernel.clear();
             kernelBlocksByKernel.clear();
             // Kernel-only sources (no aie::Conv2d / aie::Mapping; ports carry
@@ -4310,18 +6254,20 @@ public:
                     // (a recognized conv) the derivation the tiling must agree with.
                     for (auto &kd : ko.tu_decls)
                         for (auto &decl : kd.second)
-                            if (std::find(convKernelDecls.begin(), convKernelDecls.end(), decl) == convKernelDecls.end())
-                                convKernelDecls.push_back(decl);
+                            addKernelDecl(kd.first, decl);
                     for (auto &kd : ko.derived)
                         convDerivedByKernel[kd.first] = kd.second;
                     for (auto &kb : ko.blocks)
                         kernelBlocksByKernel[kb.first] = kb.second;
                     for (auto &kd : ko.window_bytes)
                         traceWindowBytesByKernel[kd.first] = kd.second;
-                    // GAP-MKROUTE: aiehlc emits ONE routing() for the whole program. Kernels whose
-                    // port topologies ((role, distribution) per port) differ would silently run on
-                    // one kernel's stream routes and hang on the board -> hard build error.
-                    // Same rule as script/test/multikernel_routing_check.py (1fbf524).
+                    // GAP-MKROUTE: kernels of one program with different port topologies ((role,
+                    // distribution) per port). This used to be a hard error because aiehlc emitted ONE
+                    // routing() for the whole program. A program with several mesh kernels now keeps every
+                    // kernel's routing_<kernel> / unrouting_<kernel> (routing_<kernel>.inc) and a launch
+                    // switches the partition to its kernel's routing (__Runtime_switch_routing, the program
+                    // scope), so mixed topologies are legal; they are reported, not refused (eager instances:
+                    // a weightless row op such as rope next to GEMMs).
                     {
                         std::map<std::string, std::vector<std::string>> topo;
                         std::vector<std::string> order;
@@ -4358,22 +6304,26 @@ public:
                         std::map<std::vector<std::string>, std::vector<std::string>> groups;
                         for (auto &k : order)
                             groups[topo[k]].push_back(k);
-                        if (groups.size() > 1) {
-                            for (auto &g : groups) {
-                                std::string t, ks;
-                                for (auto &x : g.first)
-                                    t += (t.empty() ? "" : " ") + x;
-                                for (auto &k : g.second)
-                                    ks += (ks.empty() ? "" : ",") + k;
-                                llvm::errs() << "[KernelAnalysis] MKROUTE topology " << t << ": " << g.second.size()
-                                             << " kernel(s) " << ks << "\n";
+                        // A program with a MemTile-resident tensor (__Runtime_AllocMemTile) gets one
+                        // routing_<k>() per kernel and __aie_launch switches to it
+                        // (__Runtime_switch_routing, bcae01a), so differing topologies are fine there.
+                        bool perKernelRouting = false;
+                        {
+                            std::istringstream ps(src);
+                            for (std::string line; std::getline(ps, line);) {
+                                size_t f = line.find_first_not_of(" \t");
+                                if (f != std::string::npos && line.compare(f, 2, "//") != 0 &&
+                                    line.compare(f, 1, "*") != 0 && line.find("__Runtime_AllocMemTile(") != std::string::npos)
+                                    perKernelRouting = true;
                             }
-                            llvm::errs() << "[KernelAnalysis] ERROR: MKROUTE kernels=" << order.size()
+                        }
+                        if (groups.size() > 1) {
+                            mkrouteMultiTopology = true;
+                            llvm::outs() << "[KernelAnalysis] note: MKROUTE kernels=" << order.size()
                                          << " topologies=" << groups.size()
-                                         << ": aiehlc emits one routing() for all kernels of a program; kernels "
-                                            "with different port topologies would hang on the board. Give every "
-                                            "kernel the same port topology (or build them as separate programs).\n";
-                            std::exit(1);
+                                         << (perKernelRouting ? ": MemTile-resident program" : ": DDR chain")
+                                         << ", each kernel launches on its own "
+                                            "routing_<k>() (__Runtime_switch_routing)\n";
                         }
                     }
                 }
@@ -4396,9 +6346,7 @@ public:
                     }
                     for (auto &kd : hs.tu_decls)
                         for (auto &decl : kd.second)
-                            if (std::find(convKernelDecls.begin(), convKernelDecls.end(), decl) ==
-                                convKernelDecls.end())
-                                convKernelDecls.push_back(decl);
+                            addKernelDecl(kd.first, decl);
                     for (auto &kd : hs.derived)
                         convDerivedByKernel[kd.first] = kd.second;
                 }
@@ -4427,14 +6375,14 @@ public:
                     llvm::outs() << "[ConvAutoTile]   note: " << n << "\n";
                 convDerivedByKernel[k.kernel] = d;
                 for (auto &decl : convautotile::kernelTUDecls(k))
-                    if (std::find(convKernelDecls.begin(), convKernelDecls.end(), decl) == convKernelDecls.end())
-                        convKernelDecls.push_back(decl);
+                    addKernelDecl(k.kernel, decl);
             }
         }
 
-        std::string GetKeyReplaceAndAddInclude(clang::SourceManager &SourceMgr, std::unordered_map<std::string,std::string>& funcMap) {
-			std::string ret;
-			// Get the main file entry
+        std::string GetKeyReplaceAndAddInclude(clang::SourceManager &SourceMgr,
+                                               std::unordered_map<std::string, std::string> &funcMap) {
+            std::string ret;
+            // Get the main file entry
 			const auto FileEntryRef = SourceMgr.getFileEntryRefForID(SourceMgr.getMainFileID());
 
 			if (FileEntryRef) {
@@ -4503,19 +6451,50 @@ public:
                 // aout/newfile.cpp, which is that buffer verbatim.
                 //
                 // Headers (`.h`) are left to Clang, as before.
-                checkSourceIncludes(SourceCodeString);
-                injectUserDefines(SourceCodeString);
-                inlineSourceIncludes(SourceCodeString);
-                convautotile::resolveConditionals(SourceCodeString);
-                applyKernelTemplates(SourceCodeString);
-                applyGemmAutoTiling(SourceCodeString);
-                applyConvAutoTiling(SourceCodeString);
+                {
+                    convautotile::PhaseTimer pt("src.checkIncludes");
+                    checkSourceIncludes(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.injectDefines");
+                    injectUserDefines(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.inlineIncludes");
+                    inlineSourceIncludes(SourceCodeString);
+                }
+                // Decide the conditionals the text readers cannot (before any reader; AIEHLC_TEXT_COND=0 disables).
+                {
+                    convautotile::PhaseTimer pt("src.conditionals");
+                    convautotile::resolveConditionals(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.templates");
+                    applyKernelTemplates(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.autotune");
+                    applyKernelAutotune(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.fusion");
+                    applyKernelFusion(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.gemmAutoTiling");
+                    applyGemmAutoTiling(SourceCodeString);
+                }
+                {
+                    convautotile::PhaseTimer pt("src.kernelAnalysis");
+                    applyConvAutoTiling(SourceCodeString);
+                }
 
                 // Collect user #define macros before any rewriting.
                 // Track #if/#else/#endif nesting to skip macros inside
                 // conditional blocks (they cause redefinition warnings when
                 // both branches are flattened into the kernel file).
-                {
+                // (A lambda over the text: with kernel scopes it runs once more per kernel, on that kernel's view.)
+                auto collectUserMacros = [&](const std::string &SourceCodeString) {
                     userMacroDefines.clear();
                     // Capture an optional AIEHLC_KERNEL_PROLOGUE_BEGIN/END block
                     // for verbatim emission at file scope in the kernel. Scanned
@@ -4548,18 +6527,45 @@ public:
                     std::string currentDefine;
                     bool inMultiLine = false;
                     int ifDepth = 0; // nesting depth of #if/#ifdef/#ifndef
-                    // A top-level conditional block is buffered; if it holds a #define (e.g. `#ifndef X` /
-                    // `#define X default` / `#endif`, so an including file can set X first) the kernel TU gets
-                    // the block with its directives, else nothing (as before).
-                    std::vector<std::string> condBlock;
-                    bool condHasDefine = false;
+                    // A top-level conditional block is buffered two ways. (1) megak M1.3.2.2.1.1 Pfix: a block made
+                    // only of preprocessor directives (#if*/#elif/#else/#endif/#define/#undef), comments and blank
+                    // lines is carried VERBATIM, so the kernel TU evaluates it like the host does
+                    // (AIEHLC_MACRO_COND_BLOCKS=0 turns this off). (2) Any other block that holds a #define (e.g.
+                    // `#ifndef X` / `#define X default` / `#endif` next to other lines) gives the kernel TU its
+                    // conditional directives and #defines only; a block without a #define gives nothing.
+                    const char *mcb = std::getenv("AIEHLC_MACRO_COND_BLOCKS");
+                    const bool keepCondBlocks = !(mcb && std::string(mcb) == "0");
+                    std::string condBlock;            // (1) the block verbatim
+                    std::vector<std::string> condDir; // (2) its directives and #defines
+                    bool condPure = true, condCont = false, condHasDefine = false;
+                    int condKept = 0;
                     auto emit = [&](const std::string &l) {
                         if (ifDepth > 0)
-                            condBlock.push_back(l);
+                            condDir.push_back(l);
                         else
                             userMacroDefines.push_back(l);
                     };
                     while (std::getline(iss, line)) {
+                        if (ifDepth > 0) { // inside a top-level conditional block: record it, judge purity
+                            condBlock += line + "\n";
+                            size_t fns = line.find_first_not_of(" \t");
+                            std::string t = fns == std::string::npos ? "" : line.substr(fns);
+                            const bool cont = condCont;
+                            condCont = !line.empty() && line.back() == '\\';
+                            if (!cont && !t.empty() && t[0] == '#') {
+                                std::string d = t.substr(1);
+                                d.erase(0, d.find_first_not_of(" \t"));
+                                if (!(d.rfind("if", 0) == 0 || d.rfind("elif", 0) == 0 || d.rfind("else", 0) == 0 ||
+                                      d.rfind("endif", 0) == 0 || d.rfind("define", 0) == 0 || d.rfind("undef", 0) == 0))
+                                    condPure = false;
+                                if (d.rfind("define", 0) == 0 && (line.find("AIEHLC_STUBS_DEFINED") != std::string::npos ||
+                                                                  line.find("AIEHLC_TILING_STUBS_DEFINED") != std::string::npos))
+                                    condPure = false;
+                            } else if (!cont && !t.empty() && !(t.rfind("//", 0) == 0) &&
+                                       !(t.rfind("/*", 0) == 0 && t.size() >= 4 && t.compare(t.size() - 2, 2, "*/") == 0)) {
+                                condPure = false;
+                            }
+                        }
                         if (inMultiLine) {
                             currentDefine += "\n" + line;
                             if (line.empty() || line.back() != '\\') {
@@ -4574,23 +6580,34 @@ public:
                         std::string trimmed = line.substr(firstNonSpace);
                         // Track preprocessor conditional nesting
                         if (trimmed.substr(0, 3) == "#if") {
+                            if (ifDepth == 0) {
+                                condBlock = line + "\n";
+                                condPure = true;
+                                condCont = !line.empty() && line.back() == '\\';
+                            }
                             ifDepth++;
-                            condBlock.push_back(line);
+                            condDir.push_back(line);
                             continue;
                         }
                         if (trimmed.substr(0, 5) == "#else" || trimmed.substr(0, 5) == "#elif") {
                             if (ifDepth > 0)
-                                condBlock.push_back(line);
+                                condDir.push_back(line);
                             continue;
                         }
                         if (trimmed.substr(0, 6) == "#endif") {
                             if (ifDepth > 0) {
-                                condBlock.push_back(line);
+                                condDir.push_back(line);
                                 if (--ifDepth == 0) {
-                                    if (condHasDefine)
-                                        userMacroDefines.insert(userMacroDefines.end(), condBlock.begin(),
-                                                                condBlock.end());
+                                    if (keepCondBlocks && condPure && !condBlock.empty()) {
+                                        if (condBlock.back() == '\n')
+                                            condBlock.pop_back();
+                                        userMacroDefines.push_back(condBlock);
+                                        condKept++;
+                                    } else if (condHasDefine) {
+                                        userMacroDefines.insert(userMacroDefines.end(), condDir.begin(), condDir.end());
+                                    }
                                     condBlock.clear();
+                                    condDir.clear();
                                     condHasDefine = false;
                                 }
                             }
@@ -4611,9 +6628,40 @@ public:
                             }
                         }
                     }
-                    // After the user's #defines so the kernel TU sees them first.
-                    userMacroDefines.insert(userMacroDefines.end(), convKernelDecls.begin(), convKernelDecls.end());
+                    llvm::outs() << "[aiehlc] macro scan: " << condKept
+                                 << " conditional #define block(s) carried verbatim (AIEHLC_MACRO_COND_BLOCKS="
+                                 << (keepCondBlocks ? 1 : 0) << ")\n";
+                    // After the user's #defines so the kernel TU sees them first. Several kernels with their
+                    // own declarations: each kernel TU gets its own set (the multi-kernel pipeline loop).
+                    if (convKernelDeclsByKernel.size() <= 1)
+                        userMacroDefines.insert(userMacroDefines.end(), convKernelDecls.begin(), convKernelDecls.end());
+                };
+                // AIEHLC_KERNEL_SCOPE=1: per kernel, the block of its own view of the source (its member's
+                // #defines and prologue plus the unscoped text) without the declarations made for other
+                // kernels only; then the whole-source lists again, which every other reader uses.
+                scopedKernelBlocks.clear();
+                for (auto &kp : convautotile::kernelScopeKernels(SourceCodeString)) {
+                    collectUserMacros(convautotile::kernelScopeView(SourceCodeString, kp.second));
+                    userMacroDefines.erase(std::remove_if(userMacroDefines.begin(), userMacroDefines.end(),
+                                                          [&](const std::string &d) {
+                                                              auto o = convKernelDeclOwners.find(d);
+                                                              return o != convKernelDeclOwners.end() &&
+                                                                     !o->second.count(kp.first);
+                                                          }),
+                                           userMacroDefines.end());
+                    // Several kernels with their own declarations: the list above carries none of them
+                    // (see collectUserMacros); this kernel's own follow its #defines, in the flat order.
+                    std::vector<std::string> ownDecls;
+                    if (convKernelDeclsByKernel.size() > 1)
+                        for (const std::string &d : convKernelDecls)
+                            if (convKernelDeclOwners[d].count(kp.first))
+                                ownDecls.push_back(d);
+                    const std::string block = userMacroAndPrologueBlock(std::string(), ownDecls);
+                    scopedKernelBlocks[kp.first] = block;
+                    llvm::outs() << "[aiehlc] kernel scope: " << kp.first << " sees " << userMacroDefines.size()
+                                 << " macro / declaration line(s) (AIEHLC_KERNEL_SCOPE)\n";
                 }
+                collectUserMacros(SourceCodeString);
 
                 size_t KeywordPos = 0;
 				for (auto x:funcMap ) {
@@ -4682,7 +6730,11 @@ public:
                                 KeywordPos += Replacement.size();
                             }
 
-                            // For __global__ functions, wrap body with #ifdef KERNEL_COMPILE
+                            // For __global__ functions, wrap body with #ifdef KERNEL_COMPILE.
+                            // Only a real kernel definition gets the guard: a comment that merely
+                            // mentions __global__ (or a directive line) would otherwise anchor the
+                            // guard on the next '{' in the text, e.g. a one-line #define, and the
+                            // #endif would then land before that macro's closing brace.
                             if (KeywordToReplace == "__global__" && !inCommentOrDirective(SourceCodeString, kwStart)) {
                                 // Find the opening brace of the function body
                                 auto openBracePos = SourceCodeString.find("{", KeywordPos);
@@ -5132,11 +7184,30 @@ public:
                     ret +=
                         "extern \"C\" void __Runtime_sync_for_cpu(XAie_DevInst *dev, void *ptr, __SIZE_TYPE__ size);\n";
                     ret += "extern \"C\" void __Runtime_teardown_all();\n";
+                    // mtchain runtime API (aie_runtime.h): MemTile-resident tensors + report.
+                    // Same linkage as aie_runtime.h (C++ when included from host.cc).
+                    ret += "void *__Runtime_AllocMemTile(__SIZE_TYPE__ bytes);\n";
+                    ret += "void __Runtime_FreeMemTile(void *handle);\n";
+                    ret += "int __Runtime_MemTileSetBands(void *handle, unsigned int band_bytes, unsigned int local_base);\n";
+                    ret += "void __Runtime_mtchain_note_run(void);\n";
+                    ret += "void __Runtime_mtchain_note_launch(void);\n";
+                    ret += "void __Runtime_mtchain_note_arg(const void *buf, __SIZE_TYPE__ bytes, int is_input);\n";
+                    ret += "unsigned int __Runtime_crc32(const void *data, __SIZE_TYPE__ bytes);\n";
+                    ret += "int __Runtime_mtchain_report(XAie_DevInst *dev, unsigned int d_crc32);\n";
                     // New programming model types: aieMesh + aieArray
                     ret += "struct aieMesh {\n";
                     ret += "    int rows, cols;\n";
                     ret += "    aiePartition partition;\n";
                     ret += "    int meshId;\n";
+                    ret += "};\n";
+                    // aieBatch: the launches of a persistent kernel inside its scope run as one batch
+                    // (aie_runtime.c "launch batches")
+                    ret += "void __Runtime_batch_scope_begin(int meshId, const unsigned char *uc_elf);\n";
+                    ret += "int __Runtime_batch_scope_end(void);\n";
+                    ret += "struct aieBatch {\n";
+                    ret += "    aieBatch(aieMesh m, const unsigned char *uc_elf = nullptr) { "
+                           "__Runtime_batch_scope_begin(m.meshId, uc_elf); }\n";
+                    ret += "    ~aieBatch() { __Runtime_batch_scope_end(); }\n";
                     ret += "};\n";
                     ret += "struct aieArray {\n";
                     ret += "    int nextMeshId = 0;\n";
@@ -5263,10 +7334,13 @@ public:
 				*/
 			}
 			return ret;
-		}
+        }
 
-		void EndSourceFileAction() override {
-			//  std::cout << "---------EndSourceFileAction---------" << std::endl;
+        void EndSourceFileAction() override {
+            //  std::cout << "---------EndSourceFileAction---------" << std::endl;
+            if (convautotile::phaseTimesEnabled())
+                convautotile::phaseAdd("clang.parse+visit", g_parseStart, convautotile::phaseNow() - g_parseStart);
+            convautotile::PhaseTimer ptEnd("end.total");
 
             // Stop immediately if Clang reported any compilation errors.
             // Running the MLIR pipeline on an erroneous AST produces misleading output.
@@ -5371,6 +7445,9 @@ public:
 
                             if (mkdPtr) {
                                 unsigned numPtrArgs = (unsigned)mkdPtr->tensors.size();
+                                // (no padding to the widest kernel's tensor count: every kernel has a launch
+                                // entry of its own with exactly its tensors, program/programemit.cpp, and its
+                                // trailing scalars land in that entry's parameter pack)
                                 // Rebuild the call with interleaved sizes
                                 std::string newCall = "__aie_launch(" + args[0] + ", " + args[1];
                                 for (unsigned ai = 2; ai < args.size(); ++ai) {
@@ -5428,10 +7505,145 @@ public:
             // ---- Multi-kernel loop: run pipeline per kernel ----
             if (isMultiKernel) {
                 llvm::outs() << "[TilingLinalg] Multi-kernel mode: " << parsedMeshKernels.size() << " kernels\n";
+                // --single-elf: one mesh + equal arity, checked before any pipeline runs (rejected = build error)
+                if (g_single_elf && !single_elf::checkAll(parsedMeshKernels))
+                    std::exit(1);
 
-                for (size_t ki = 0; ki < parsedMeshKernels.size(); ++ki) {
+                // ---- Program scope (routing level): the ops, their options, the launch sites in source order.
+                // The per-op options and the kernel program's member selection are pushed down from it; the ops
+                // are lowered in its order (resident producers first). doc/design/program_scope.md
+                program::Context &progCtx = program::Context::get();
+                progCtx.reset();
+                progCtx.setActive(true);
+                program::AppDesc app;
+                {
+                    app.source = llvm::sys::path::filename(getCurrentFile()).str();
+                    app.singleElf = g_single_elf;
+                    app.controlPacket = parsedControlPlanCtrlPacket;
+                    app.dedicatedShim = parsedControlPlanDedicatedShim;
+                    app.groupRegWrite = parsedControlPlanGroupRegWrite;
+                    app.shimBdCtrl = parsedControlPlanShimBdCtrl;
+                    app.controlPacketMode = parsedControlPacketMode;
+                    std::map<std::string, single_elf::MemberId> ids;
+                    std::map<std::string, std::string> elfs;
+                    if (g_single_elf) {
+                        ids = single_elf::memberIds(parsedMeshKernels);
+                        elfs = single_elf::elfGroups(parsedMeshKernels);
+                    }
+                    for (auto &mk : parsedMeshKernels) {
+                        program::OpDesc od;
+                        od.name = mk.kernelName;
+                        od.meshRows = mk.meshRows > 0 ? mk.meshRows : 2;
+                        od.meshCols = mk.meshCols > 0 ? mk.meshCols : 2;
+                        for (size_t ti = 0; ti < mk.tensors.size(); ++ti) {
+                            program::PortDesc pd;
+                            pd.name = ti < mk.portVarNames.size() ? mk.portVarNames[ti] : "t" + std::to_string(ti);
+                            pd.isInput = mk.tensors[ti].isInput;
+                            pd.elemBytes = mk.tensors[ti].elementBitWidth / 8;
+                            pd.shape = mk.tensors[ti].shape;
+                            pd.bytes = pd.elemBytes;
+                            for (auto d : pd.shape)
+                                pd.bytes *= d;
+                            pd.resident = mk.tensors[ti].residentMt;
+                            {
+                                const auto &kb = mk.tensors[ti].kernelBlock;
+                                int64_t last = kb.layoutOffset; // #pragma aie_layout: the highest element
+                                for (size_t d = 0; d < kb.layoutExtents.size() && d < kb.layoutStrides.size(); d++)
+                                    last += (kb.layoutExtents[d] - 1) * kb.layoutStrides[d];
+                                if (!kb.layoutExtents.empty())
+                                    pd.extent = (last + 1) * pd.elemBytes;
+                            }
+                            od.ports.push_back(pd);
+                        }
+                        od.kernelConfigOffload = parsedKernelConfigOffload;
+                        od.outputTileMajor = parsedOutputTileMajor;
+                        od.persistentKernel = parsedPersistentKernel;
+                        od.fullConnectAuto = mk.fullConnectAuto;
+                        auto it = ids.find(mk.kernelName);
+                        if (it != ids.end()) {
+                            od.mode = it->second.mode;
+                            od.plan = it->second.plan;
+                            od.members = it->second.members;
+                        }
+                        auto ei = elfs.find(mk.kernelName);
+                        if (ei != elfs.end())
+                            od.elfGroup = ei->second;
+                        app.ops.push_back(od);
+                    }
+                    program::parseSites(userRewrittenSource, app);
+                    program::parseBatches(userRewrittenSource, app);
+                    if (!program::planLowering(app))
+                        std::exit(1);
+                }
+                llvm::sys::fs::create_directories("ir/program");
+                std::string programIn;
+                if (const char *e = std::getenv("AIEHLC_PROGRAM_IR_IN"))
+                    programIn = e;
+                mlir::OwningOpRef<mlir::ModuleOp> programGiven;
+                if (!programIn.empty()) {
+                    convautotile::PhaseTimer ptRead("program.irIn.read");
+                    programGiven = program::readProgram(ctx, programIn);
+                    if (!programGiven) {
+                        llvm::errs() << "[Program] ERROR: AIEHLC_PROGRAM_IR_IN=" << programIn << " does not parse\n";
+                        std::exit(1);
+                    }
+                }
+                auto routingProgram = program::buildRoutingProgram(ctx, app);
+                if (mlir::failed(mlir::verify(*routingProgram))) {
+                    llvm::errs() << "[Program] ERROR: routing.program does not verify\n";
+                    std::exit(1);
+                }
+                // lowered override regions on routing.run (programlowered.h): taken by the callee's lowering, kept
+                // in the dumped program
+                if (programGiven && !program::lowered::takeProgramRegions(*programGiven))
+                    std::exit(1);
+                // declared external calls at launch sites (programextern.cpp): taken out before the comparison
+                if (programGiven && !program::externs::takeProgramExterns(*programGiven, app))
+                    std::exit(1);
+                if (programGiven && program::programLevel(*programGiven) == "routing") {
+                    if (!program::applyRoutingProgram(*programGiven, *routingProgram, app))
+                        std::exit(1);
+                    routingProgram = program::buildRoutingProgram(ctx, app);
+                }
+                program::lowered::keepProgramRegions(*routingProgram);
+                program::externs::keepProgramExterns(*routingProgram);
+                // MemTile regions kept across launch groups (dfschedule.memtile_region, planregionir.h): an edited
+                // `base` from AIEHLC_PROGRAM_IR_IN goes into the residency facts before the first member is lowered
+                dfplan::RegionContext regionCtx;
+                regionCtx.meshColsOf = [&app](const std::string &k) {
+                    for (auto &o : app.ops)
+                        if (o.name == k)
+                            return o.meshCols;
+                    return 0;
+                };
+                regionCtx.isOutput = [&app](const std::string &k, const std::string &port) {
+                    for (auto &o : app.ops) {
+                        if (o.name != k)
+                            continue;
+                        for (size_t i = 0; i < o.ports.size(); i++)
+                            if (o.ports[i].name == port || std::to_string(i) == port)
+                                return o.ports[i].isInput ? 0 : 1;
+                    }
+                    return -1;
+                };
+                if (!dfplan::memTileRegionsIn(programGiven ? *programGiven : mlir::ModuleOp(), regionCtx))
+                    std::exit(1);
+                program::dumpProgram(*routingProgram, "ir/program/0_routing_program.mlir");
+                program::dumpProgram(*routingProgram, outputDir + "/program_routing.mlir");
+                llvm::outs() << "[Program] routing.program: " << app.ops.size() << " op(s), " << app.sites.size()
+                             << " launch site(s); lowering order:";
+                for (auto &n : app.lowering)
+                    llvm::outs() << " " << n;
+                llvm::outs() << "\n";
+
+                for (size_t li = 0; li < app.lowering.size(); ++li) {
+                    size_t ki = 0;
+                    while (ki < parsedMeshKernels.size() && parsedMeshKernels[ki].kernelName != app.lowering[li])
+                        ++ki;
                     auto &mkd = parsedMeshKernels[ki];
-                    llvm::outs() << "[TilingLinalg] === Pipeline run " << ki << ": kernel=" << mkd.kernelName
+                    const program::OpDesc &opd = app.ops[ki];
+                    mkd.fullConnectAuto = opd.fullConnectAuto;
+                    llvm::outs() << "[TilingLinalg] === Pipeline run " << li << ": kernel=" << mkd.kernelName
                                  << " mesh=" << mkd.meshRows << "x" << mkd.meshCols << " ===\n";
 
                     int rows = mkd.meshRows > 0 ? mkd.meshRows : 2;
@@ -5524,29 +7736,30 @@ public:
                         // Opt-in control-plane resource reservation (see
                         // #pragma control_plan_op_control_packet). Publish the flag
                         // so the pipeline gates reserveControlPlaneResources on it.
+                        // application-wide options: routing.program `want`; per-op options: routing.opdecl `want`
                         module->setAttr("routing.control_plan_op_control_packet",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedControlPlanCtrlPacket ? 1 : 0));
-                        // Opt-in GroupRegWritePass (see #pragma
-                        // CONTROL_PLAN_GROUP_REG_WRITE). Publish the flag so the
-                        // host pipeline gates the pass on it.
+                                        fcAttrBuilder.getI64IntegerAttr(app.controlPacket ? 1 : 0));
                         module->setAttr("routing.control_plan_group_reg_write",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedControlPlanGroupRegWrite ? 1 : 0));
-                        // Opt-in kernel config offload (see #pragma
-                        // KERNELCONFIGOFFLOAD). Publish the flag so the pipeline
-                        // gates the offload codegen on it.
+                                        fcAttrBuilder.getI64IntegerAttr(app.groupRegWrite ? 1 : 0));
                         module->setAttr("routing.kernel_config_offload",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedKernelConfigOffload ? 1 : 0));
-                        // Opt-in tile-major conv output (see #pragma output_tile_major).
+                                        fcAttrBuilder.getI64IntegerAttr(opd.kernelConfigOffload ? 1 : 0));
                         module->setAttr("routing.output_tile_major",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedOutputTileMajor ? 1 : 0));
-                        if (parsedPersistentKernel) // #pragma persistent_kernel (dataflow plan)
+                                        fcAttrBuilder.getI64IntegerAttr(opd.outputTileMajor ? 1 : 0));
+                        if (opd.persistentKernel) // #pragma persistent_kernel (dataflow plan)
                             module->setAttr("routing.persistent_kernel", fcAttrBuilder.getI64IntegerAttr(1));
+                        publishHaloInputWindow(module, mkd.kernelName); // #pragma halo_input_window
                         module->setAttr("routing.control_plan_dedicated_shim",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedControlPlanDedicatedShim ? 1 : 0));
+                                        fcAttrBuilder.getI64IntegerAttr(app.dedicatedShim ? 1 : 0));
+                        if (parsedControlPlanSpineEast) // #pragma control_plan_spine_east
+                            module->setAttr("routing.control_plan_spine_east", fcAttrBuilder.getI64IntegerAttr(1));
                         module->setAttr("routing.control_plan_shim_bd_ctrl",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedControlPlanShimBdCtrl ? 1 : 0));
+                                        fcAttrBuilder.getI64IntegerAttr(app.shimBdCtrl ? 1 : 0));
+                        if (optLevel() > 0)
+                            module->setAttr("routing.opt_level", fcAttrBuilder.getI64IntegerAttr(optLevel()));
                         module->setAttr("routing.control_packet_mode",
-                                        fcAttrBuilder.getI64IntegerAttr(parsedControlPacketMode));
+                                        fcAttrBuilder.getI64IntegerAttr(app.controlPacketMode));
+                        module->setAttr("routing.memtile_staging",
+                                        fcAttrBuilder.getI64IntegerAttr(parsedMemtileStaging));
                     }
 
                     // Replace aie::get_*() calls in kernel body with computed integer literals
@@ -5638,11 +7851,23 @@ public:
 
                     // Prepend user macros to kernel body
                     std::string kernelBodyWithMacros = resolvedBody;
-                    if (!resolvedBody.empty())
-                        kernelBodyWithMacros = userMacroAndPrologueBlock() + resolvedBody;
+                    std::vector<std::string> ownDecls; // this kernel's own declarations only
+                    if (!resolvedBody.empty()) {
+                        if (convKernelDeclsByKernel.size() > 1) {
+                            auto it = convKernelDeclsByKernel.find(mkd.kernelName);
+                            if (it != convKernelDeclsByKernel.end()) ownDecls = it->second;
+                        }
+                        kernelBodyWithMacros = userMacroAndPrologueBlock(mkd.kernelName, ownDecls) + resolvedBody;
+                    }
+                    // AIEHLC_KERNEL_SCOPE=1: the unit of a kernel with its own scope declares its local cursors
+                    // in the order of the whole-program unit (the ports the whole prologue names come first).
+                    setBlockIoUnitPorts(
+                        scopedKernelBlocks.count(mkd.kernelName) && !resolvedBody.empty()
+                            ? blockIoCallPorts(userMacroAndPrologueBlock(mkd.kernelName, ownDecls, true))
+                            : std::vector<std::vector<std::string>>());
 
                     // First kernel writes host.cc fresh; subsequent kernels append
-                    bool appendMode = (ki > 0);
+                    bool appendMode = (li > 0); // the first op lowered writes the header of host.cc
                     // In multi-kernel mode, always suffix host function with kernel name
                     std::string hostFuncSuffix = mkd.kernelName;
                     // Don't pass userRewrittenSource in multi-kernel mode — we emit it ourselves after all runs
@@ -5665,6 +7890,52 @@ public:
                     const std::string mkManK = outputDir + "/ctrlpkt_manifest_" + mkd.kernelName + ".json";
                     llvm::sys::fs::remove(mkNresp);
                     llvm::sys::fs::remove(mkManK);
+                    if (opd.mode >= 0) { // kernel program member: routing.opdecl `derived {mode, plan, members}`
+                        mlir::OpBuilder ab(&ctx);
+                        module->setAttr("routing.kernel_program_mode", ab.getI64IntegerAttr(opd.mode));
+                        module->setAttr("routing.kernel_program_plan", ab.getI64IntegerAttr(opd.plan));
+                        module->setAttr("routing.kernel_program_members", ab.getI64IntegerAttr(opd.members));
+                        // unfused members (each its own core program, two or more in the program): one shared go
+                        // lock for all of them, the top of the core lock range (planresource.cpp goLockTop)
+                        if (opd.elfGroup.empty()) {
+                            int unfused = 0;
+                            for (const program::OpDesc &o : app.ops)
+                                unfused += o.mode >= 0 && o.elfGroup.empty();
+                            if (unfused >= 2)
+                                module->setAttr("routing.kernel_program_go_top", ab.getI64IntegerAttr(1));
+                        }
+                        // one core program waits on ONE go lock: a later member of the same core ELF takes the go
+                        // lock of the first member lowered (members that come out the same are unchanged)
+                        for (const program::OpDesc &o : app.ops) {
+                            if (o.name == opd.name || o.mode < 0 || o.elfGroup != opd.elfGroup)
+                                continue;
+                            auto f = progCtx.allFacts().find(o.name);
+                            if (f == progCtx.allFacts().end() || !f->second.lowered || f->second.goLock < 0)
+                                continue;
+                            module->setAttr("routing.kernel_program_go_lock", ab.getI64IntegerAttr(f->second.goLock));
+                            break;
+                        }
+                        if (parsedKprogDisjoint) { // the members lowered before keep their plan resources
+                            std::string taken;
+                            for (const program::OpDesc &o : app.ops) {
+                                auto f = progCtx.allFacts().find(o.name);
+                                if (o.name != opd.name && o.mode >= 0 && o.elfGroup == opd.elfGroup &&
+                                    f != progCtx.allFacts().end() && f->second.lowered)
+                                    taken += f->second.planTaken;
+                            }
+                            module->setAttr("routing.kernel_program_own", ab.getI64IntegerAttr(1));
+                            module->setAttr("routing.kernel_program_taken", ab.getStringAttr(taken));
+                        } else if (const char *cls = std::getenv("AIEHLC_PLAN_BD_CLASSES")) {
+                            // the second class of a set: its MemTile BDs from the top of their bank
+                            const bool top = bdClassOf(cls, opd.name) == 1;
+                            module->setAttr("routing.kernel_program_bd_top", ab.getI64IntegerAttr(top ? 1 : 0));
+                            if (top)
+                                llvm::outs()
+                                    << "[plan-bd-classes] " << opd.name << ": MemTile BDs from the top of their bank\n";
+                        }
+                    }
+                    progCtx.beginOp(mkd.kernelName);
+                    convautotile::PhaseTimer ptRun("pipeline.run");
                     if (!TilingLinalgPipeline::runPipeline(
                             ctx, module, outputDir, kernelBodyWithMacros, mkd.kernelFuncName, parsedDebugLevel,
                             /*userRewrittenSource=*/"", {}, mkd.maxPPBytes, aieGenStr, hostFuncSuffix, appendMode,
@@ -5672,6 +7943,7 @@ public:
                         llvm::errs() << "[TilingLinalg] Pipeline FAILED for kernel: " << mkd.kernelName << "\n";
                         std::exit(1);
                     }
+                    ptRun.stop();
                     if (llvm::sys::fs::exists(mkSites)) {
                         if (!llvm::sys::fs::rename(mkSites, mkSitesK))
                             llvm::outs() << "[TilingLinalg] AOT control-packet sites for kernel " << mkd.kernelName
@@ -5689,6 +7961,7 @@ public:
                                          << mkd.kernelName << ": " << mkManK << " (nresp=" << kn << ")\n";
                         }
                     }
+                    progCtx.endOp();
                     mkd.numHostDdrArgs = hostDdrArgs;
                     llvm::outs() << "[TilingLinalg] Pipeline completed for kernel: " << mkd.kernelName
                                  << " (hostDdrArgs=" << hostDdrArgs << ")\n";
@@ -5939,11 +8212,21 @@ public:
                     stream << "    aiePartition partition;\n";
                     stream << "    int meshId;\n";
                     stream << "};\n";
+                    stream << "struct aieBatch { // the launches of a persistent kernel in this scope: one batch\n";
+                    stream << "    aieBatch(aieMesh m, const unsigned char *uc_elf = nullptr) { "
+                              "__Runtime_batch_scope_begin(m.meshId, uc_elf); }\n";
+                    stream << "    ~aieBatch() { __Runtime_batch_scope_end(); }\n";
+                    stream << "};\n";
                     // This library's stream-switch setup (routing.cc), passed to the runtime
                     // explicitly: with routing() made local per library (aiekernel isolation),
                     // several aiehlc libraries can share one ELF. Weak: a host-only build has
                     // no routing.cc, and the runtime then falls back to the global routing().
                     stream << "void routing(XAie_DevInst* dev) __attribute__((weak));\n";
+                    // several kernels: the partition starts with routing() too (routing.cc: the routing of the
+                    // kernel lowered last, with its inverse `unrouting`); a launch whose kernel has other routes
+                    // switches from there (__Runtime_switch_routing / _delta, program/programemit.cpp). Starting
+                    // with another kernel's routing_<k> would leave routes the switch does not take back.
+                    const std::string firstRoute = "routing";
                     stream << "struct aieArray {\n";
                     stream << "    int nextMeshId = 0;\n";
                     stream << "    XAie_DevInst* _dev = nullptr;\n";
@@ -5954,12 +8237,12 @@ public:
                     stream << "    aieMesh partition(aiePartition p, int rows, int cols) {\n";
                     stream << "        int meshId = nextMeshId++;\n";
                     stream << "        _dev = __Runtime_init_mesh_partition_with(meshId, p.startCol, p.endCol - "
-                              "p.startCol + 1, routing);\n";
+                              "p.startCol + 1, " << firstRoute << ");\n";
                     stream << "        return aieMesh{rows, cols, p, meshId};\n";
                     stream << "    }\n";
                     stream << "    aieMesh partition(int rows, int cols) {\n";
                     stream << "        int meshId = nextMeshId++;\n";
-                    stream << "        _dev = __Runtime_init_mesh_partition_with(meshId, 0, cols, routing);\n";
+                    stream << "        _dev = __Runtime_init_mesh_partition_with(meshId, 0, cols, " << firstRoute << ");\n";
                     stream << "        return aieMesh{rows, cols, {0, cols - 1, 0, rows - 1}, meshId};\n";
                     stream << "    }\n";
                     stream << "    void* alloc(size_t size) { return __Runtime_alloc_buffer(_dev, size); }\n";
@@ -5980,138 +8263,83 @@ public:
                     stream << "inline void aieSetDevice(int) {}\n";
                     stream << "inline void aieDeviceSynchronize() {}\n";
 
-                    // Emit extern declarations for per-kernel binary symbols
-                    // (must appear before __aie_launch which references them)
-                    for (auto &mkd : parsedMeshKernels) {
-                        stream << "extern unsigned char _binary_kernel_" << mkd.kernelName << "_start[];\n";
-                        stream << "extern unsigned char _binary_kernel_" << mkd.kernelName << "_end[];\n";
-                        stream << "extern unsigned int _binary_kernel_" << mkd.kernelName << "_size;\n";
-                    }
-
-                    // AOT control packets (multi-kernel): kc.sh encodes ctrlpkt_sites_<kernel>.txt into
-                    // host_ctrlpkt_<kernel>.h (table host_ctrlpkt_<kernel>_table); each dispatch registers
-                    // its kernel's table right before the launch, so every launch matches its own sites.
-                    std::set<std::string> mkAot;
-                    for (auto &mkd : parsedMeshKernels) {
-                        if (llvm::sys::fs::exists(outputDir + "/ctrlpkt_sites_" + mkd.kernelName + ".txt")) {
-                            mkAot.insert(mkd.kernelName);
-                            stream << "#include \"host_ctrlpkt_" << mkd.kernelName << ".h\"\n";
-                        }
-                    }
-                    // Kernel-ELF load AOT: kc.sh encodes ctrlpkt_manifest_<kernel>.json into
-                    // kernel_<kernel>_ctrlpkt.h; each dispatch selects its kernel's blob (or clears the
-                    // previous kernel's blob so a kernel without one never replays a foreign ELF).
-                    std::set<std::string> mkKpkt;
-                    for (auto &mkd : parsedMeshKernels) {
-                        if (llvm::sys::fs::exists(outputDir + "/ctrlpkt_manifest_" + mkd.kernelName + ".json")) {
-                            mkKpkt.insert(mkd.kernelName);
-                            stream << "#include \"kernel_" << mkd.kernelName << "_ctrlpkt.h\"\n";
-                        }
-                    }
-                    auto emitAotRegister = [&](const MeshKernelDesc &mkd, const char *indent) {
-                        if (mkKpkt.count(mkd.kernelName))
-                            stream << indent << "__Runtime_ctrl_kernel_pkt_set(kernel_" << mkd.kernelName
-                                   << "_ctrlpkt, (unsigned int)sizeof(kernel_" << mkd.kernelName << "_ctrlpkt));\n";
-                        else if (!mkKpkt.empty())
-                            stream << indent << "__Runtime_ctrl_kernel_pkt_set(0, 0u);\n";
-                        if (mkAot.count(mkd.kernelName))
-                            stream << indent << "__Runtime_ctrl_aot_register(&host_ctrlpkt_" << mkd.kernelName
-                                   << "_table);\n";
-                    };
-
-                    // Find max DDR args across all kernels for __aie_launch signature
+                    // ---- Program scope (dfschedule level): every op's derived facts, the switches between ops
+                    // (route deltas), MemTile-resident edges; checked, then the launch entries are printed from
+                    // it. Nothing below writes launch code by hand. doc/design/program_scope.md
+                    program::LoweredInfo progInfo;
                     unsigned maxDdrArgs = 0;
                     for (auto &mkd : parsedMeshKernels) {
-                        if (mkd.numHostDdrArgs > maxDdrArgs)
-                            maxDdrArgs = mkd.numHostDdrArgs;
+                        program::LoweredOp lo;
+                        lo.ddrArgs = mkd.numHostDdrArgs;
+                        // AOT control packets: kc.sh encodes ctrlpkt_sites_<kernel>.txt into host_ctrlpkt_<kernel>.h
+                        // and ctrlpkt_manifest_<kernel>.json into kernel_<kernel>_ctrlpkt.h
+                        lo.aotTable = llvm::sys::fs::exists(outputDir + "/ctrlpkt_sites_" + mkd.kernelName + ".txt");
+                        lo.kernelPkt =
+                            llvm::sys::fs::exists(outputDir + "/ctrlpkt_manifest_" + mkd.kernelName + ".json");
+                        progInfo.ops[mkd.kernelName] = lo;
+                        maxDdrArgs = std::max(maxDdrArgs, mkd.numHostDdrArgs);
                     }
-
-                    auto emitSyncCalls = [](llvm::raw_fd_ostream &os, const MeshKernelDesc &mkd,
-                                            const std::string &indent, bool beforeLaunch) {
-                        unsigned limit = mkd.numHostDdrArgs;
-                        if (limit > mkd.tensors.size())
-                            limit = mkd.tensors.size();
-                        for (unsigned i = 0; i < limit; ++i) {
-                            os << indent << (beforeLaunch ? "__Runtime_sync_for_dev" : "__Runtime_sync_for_cpu")
-                               << "(dev, _t" << i << ", _s" << i << ");\n";
-                        }
-                    };
-
-                    // Emit unified __aie_launch with strcmp dispatch (aieMesh overload)
-                    if (maxDdrArgs > 0) {
-                        stream << "inline void __aie_launch(const char* kernel, aieMesh mesh";
-                        for (unsigned i = 0; i < maxDdrArgs; ++i)
-                            stream << ", void* _t" << i << ", size_t _s" << i;
-                        stream << ", ...) {\n";
-                        stream << "    XAie_DevInst* dev = __Runtime_get_partition_dev(mesh.meshId);\n";
-                        for (size_t ki = 0; ki < parsedMeshKernels.size(); ++ki) {
-                            auto &mkd = parsedMeshKernels[ki];
-                            std::string hostFunc = "host_canonicalized_" + mkd.kernelName;
-                            stream << "    " << (ki == 0 ? "if" : "} else if") << " (strcmp(kernel, \""
-                                   << mkd.kernelName << "\") == 0) {\n";
-                            stream << "        __Runtime_set_kernel_elf(_binary_kernel_" << mkd.kernelName
-                                   << "_start);\n";
-                            // Flush+invalidate ALL buffers (inputs AND outputs) before DMA
-                            emitSyncCalls(stream, mkd, "        ", /*beforeLaunch=*/true);
-                            emitAotRegister(mkd, "        ");
-                            stream << "        " << hostFunc << "(dev";
-                            for (unsigned i = 0; i < mkd.numHostDdrArgs; ++i)
-                                stream << ", _t" << i;
-                            stream << ");\n";
-                            // No post-launch sync needed (cache lines already invalidated)
-                            emitSyncCalls(stream, mkd, "        ", /*beforeLaunch=*/false);
-                        }
-                        stream << "    }\n";
-                        stream << "}\n";
-
-                        // aieDim overload (backward compat)
-                        stream << "inline void __aie_launch(const char* kernel, aieDim mesh";
-                        for (unsigned i = 0; i < maxDdrArgs; ++i)
-                            stream << ", void* _t" << i << ", size_t _s" << i;
-                        stream << ", ...) {\n";
-                        stream << "    (void)kernel;\n";
-                        stream << "    XAie_DevInst* dev;\n";
-                        stream << "    if (mesh.hasPartition) {\n";
-                        stream << "        dev = __Runtime_explicit_init_partition(mesh.partition.startCol, "
-                                  "mesh.partition.endCol - mesh.partition.startCol + 1);\n";
-                        stream << "    } else {\n";
-                        stream << "        dev = __Runtime_explicit_init();\n";
-                        stream << "    }\n";
-                        // aieDim only supports single kernel (backward compat) — dispatch first kernel
-                        if (!parsedMeshKernels.empty()) {
-                            auto &mkd0 = parsedMeshKernels[0];
-                            std::string hostFunc = "host_canonicalized_" + mkd0.kernelName;
-                            stream << "    __Runtime_set_kernel_elf(_binary_kernel_" << mkd0.kernelName << "_start);\n";
-                            // Flush+invalidate ALL buffers (inputs AND outputs) before DMA
-                            emitSyncCalls(stream, mkd0, "    ", /*beforeLaunch=*/true);
-                            emitAotRegister(mkd0, "    ");
-                            stream << "    " << hostFunc << "(dev";
-                            for (unsigned i = 0; i < mkd0.numHostDdrArgs; ++i)
-                                stream << ", _t" << i;
-                            stream << ");\n";
-                            // No post-launch sync needed (cache lines already invalidated)
-                            emitSyncCalls(stream, mkd0, "    ", /*beforeLaunch=*/false);
-                        }
-                        stream << "    __Runtime_explicit_teardown(dev);\n";
-                        stream << "}\n";
-                    } else {
-                        // No DDR args variant (template)
-                        stream << "template<typename... Args>\n";
-                        stream << "inline void __aie_launch(const char* kernel, aieMesh mesh, Args... args) {\n";
-                        stream << "    XAie_DevInst* dev = __Runtime_get_partition_dev(mesh.meshId);\n";
-                        for (size_t ki = 0; ki < parsedMeshKernels.size(); ++ki) {
-                            auto &mkd = parsedMeshKernels[ki];
-                            std::string hostFunc = "host_canonicalized_" + mkd.kernelName;
-                            stream << "    " << (ki == 0 ? "if" : "} else if") << " (strcmp(kernel, \""
-                                   << mkd.kernelName << "\") == 0) {\n";
-                            stream << "        __Runtime_set_kernel_elf(_binary_kernel_" << mkd.kernelName
-                                   << "_start);\n";
-                            emitAotRegister(mkd, "        ");
-                            stream << "        " << hostFunc << "(dev);\n";
-                        }
-                        stream << "    }\n";
-                        stream << "}\n";
+                    // mtchain: kernels whose flows differ (a MemTile-resident tensor is gathered by one kernel and
+                    // broadcast by the next) each get their own stream-switch setup (routing_<k>, unrouting_<k>)
+                    bool perKernelRouting = mkrouteMultiTopology && parsedMeshKernels.size() > 1;
+                    for (auto &mkd : parsedMeshKernels)
+                        for (auto &t : mkd.tensors)
+                            if (!t.residentMt.empty())
+                                perKernelRouting = true;
+                    // ops whose stream-switch setups differ (e.g. two kernel-only kernels of one core program, one
+                    // broadcasting its weights along a row, the other streaming them per core): each its own routing
+                    if (!perKernelRouting && parsedMeshKernels.size() > 1 && program::opsRoutesDiffer(app)) {
+                        perKernelRouting = true;
+                        llvm::outs() << "[Program] the ops' routes differ: per-kernel routing, each launch switches "
+                                        "to routing_<op>()\n";
                     }
+                    progInfo.perKernelRouting = perKernelRouting;
+                    // the switches between ops (route deltas from the ops' routing IR): programroute.cpp
+                    convautotile::PhaseTimer ptSw("program.deriveSwitches");
+                    program::deriveSwitches(app, progInfo);
+                    ptSw.stop();
+                    convautotile::PhaseTimer ptLow("program.lower");
+                    auto dfProgram = program::lowerToDfschedule(ctx, *routingProgram, app, progInfo);
+                    // the MemTile regions beside the program, and alone (the file to edit: AIEHLC_PROGRAM_IR_IN)
+                    if (dfplan::appendMemTileRegions(*dfProgram, regionCtx)) {
+                        mlir::OwningOpRef<mlir::ModuleOp> regions(mlir::ModuleOp::create(mlir::UnknownLoc::get(&ctx)));
+                        dfplan::appendMemTileRegions(*regions, regionCtx);
+                        program::dumpProgram(*regions, "ir/program/2_memtile_regions.mlir");
+                        program::dumpProgram(*regions, outputDir + "/program_memtile_regions.mlir");
+                    }
+                    ptLow.stop();
+                    convautotile::PhaseTimer ptDump("program.dump");
+                    convautotile::PhaseTimer ptIn("program.dump.irIn"); // AIEHLC_PROGRAM_IR_IN, dfschedule level
+                    if (programGiven && program::programLevel(*programGiven) == "dfschedule" &&
+                        !program::applyDfscheduleProgram(*programGiven, *dfProgram, app))
+                        std::exit(1);
+                    ptIn.stop();
+                    const bool dfDumped = program::dumpProgram(*dfProgram, "ir/program/1_dfschedule_program.mlir");
+                    program::dumpProgram(*routingProgram, outputDir + "/program_routing.mlir"); // again: the
+                    // first op's pipeline run starts from an empty output directory
+                    // The same module again: the text is printed once and the file copied (947 MB for a program
+                    // of 465 ops, 20 s per print); printed again only if that cannot be done.
+                    if (!dfDumped || llvm::sys::fs::copy_file("ir/program/1_dfschedule_program.mlir",
+                                                              outputDir + "/program_dfschedule.mlir"))
+                        program::dumpProgram(*dfProgram, outputDir + "/program_dfschedule.mlir");
+                    ptDump.stop();
+                    convautotile::PhaseTimer ptCheck("program.check");
+                    const bool progOk = program::checkProgram(*dfProgram);
+                    ptCheck.stop();
+                    convautotile::PhaseTimer ptWrite("program.checks.json+manifest");
+                    progCtx.writeChecks(outputDir + "/checks.json");
+                    program::writeManifest(outputDir + "/manifest.json", app, *dfProgram, aiehlcBuildId());
+                    ptWrite.stop();
+                    if (!progOk) {
+                        llvm::errs() << "[Program] ERROR: the program's checks failed (" << outputDir
+                                     << "/checks.json)\n";
+                        if (programGiven)
+                            program::pointAtFailedChecks(*programGiven);
+                        std::exit(1);
+                    }
+                    program::emitLaunchGlue(stream, *dfProgram);
+                    userRewrittenSource = program::rewriteSites(userRewrittenSource, app, *dfProgram);
+                    progCtx.setActive(false);
 
                     // Append user's rewritten source
                     stream << userRewrittenSource << "\n";
@@ -6300,12 +8528,18 @@ public:
                                     fcAttrBuilder.getI64IntegerAttr(parsedOutputTileMajor ? 1 : 0));
                     if (parsedPersistentKernel) // #pragma persistent_kernel (dataflow plan)
                         module->setAttr("routing.persistent_kernel", fcAttrBuilder.getI64IntegerAttr(1));
+                    publishHaloInputWindow(module, singleKernelFuncName); // #pragma halo_input_window
                     module->setAttr("routing.control_plan_dedicated_shim",
                                     fcAttrBuilder.getI64IntegerAttr(parsedControlPlanDedicatedShim ? 1 : 0));
+                    if (parsedControlPlanSpineEast) // #pragma control_plan_spine_east
+                        module->setAttr("routing.control_plan_spine_east", fcAttrBuilder.getI64IntegerAttr(1));
                     module->setAttr("routing.control_plan_shim_bd_ctrl",
                                     fcAttrBuilder.getI64IntegerAttr(parsedControlPlanShimBdCtrl ? 1 : 0));
+                    if (optLevel() > 0)
+                        module->setAttr("routing.opt_level", fcAttrBuilder.getI64IntegerAttr(optLevel()));
                     module->setAttr("routing.control_packet_mode",
                                     fcAttrBuilder.getI64IntegerAttr(parsedControlPacketMode));
+                    module->setAttr("routing.memtile_staging", fcAttrBuilder.getI64IntegerAttr(parsedMemtileStaging));
                 }
 
                 // Replace aie::get_*() calls in kernel body with computed integer literals
@@ -6416,6 +8650,15 @@ public:
             }
 
             llvm::outs() << "[TilingLinalg] Pipeline completed. Output in: " << outputDir << "\n";
+            if (g_single_elf) {
+                if (!isMultiKernel)
+                    llvm::outs() << "[single-elf] one kernel: nothing to fuse\n";
+                else {
+                    convautotile::PhaseTimer ptSe("singleElf");
+                    if (!single_elf::run(parsedMeshKernels, outputDir, std::string(AOUT)))
+                        std::exit(1);
+                }
+            }
             // Copy user #include "..." headers to outputDir so host.cc is self-contained.
             if (!userSourceDir.empty() && !userRewrittenSource.empty()) {
                 std::regex includeRegex(R"(#\s*include\s*\"([^\"]+)\")");
@@ -6492,7 +8735,7 @@ public:
             aiefrontend.RunPass(fname);
         }
         //  std::cout << "----------------end-----------------" << std::endl;
-  	}
+        }
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                    StringRef file) override {
 
@@ -6534,9 +8777,87 @@ static llvm::cl::opt<std::string> IncludePath(
 llvm::cl::OptionCategory MyToolCategory("aiehlc options");
 static llvm::cl::opt<bool> LLVMAie(
 			"use-llvm-aie", llvm::cl::desc("Enable use of LLVM AIE"), llvm::cl::init(false), llvm::cl::cat(MyToolCategory));
+static llvm::cl::opt<bool> SingleElf(
+			"single-elf", llvm::cl::desc("Emit the kernels of one mesh (equal arity) as ONE core ELF with a mode word "
+			"(__aiehlc_mode); env AIEHLC_SINGLE_ELF=1 does the same"), llvm::cl::init(false), llvm::cl::cat(MyToolCategory));
+
+// `aiehlc program lower-aiegraph <in.mlir> <outdir> [--executor none|host_replay|uc_replay] [--batch N]
+//  [--order image_major|layer_major] [--check]`: aiegraph.func / aiegraph.program -> aiegraph.program ->
+// routing.program, written to <outdir>/program_aiegraph.mlir and program_routing.mlir. --check also lowers the
+// program to the dfschedule level without the ops' pipeline runs (no shim facts) and decides the edge
+// predicates (P1.4: what an op writes is what its reader takes), into <outdir>/checks.json.
+static int aiegraphProgramCli(mlir::MLIRContext &ctx, int argc, const char **argv) {
+    if (argc < 2) {
+        llvm::errs() << "usage: aiehlc program lower-aiegraph <in.mlir> <outdir> [--executor X] [--batch N] "
+                        "[--order O] [--check]\n";
+        return 2;
+    }
+    aiegraph::ProgramWant want;
+    bool check = false;
+    for (int i = 2; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--check")
+            check = true;
+        else if (a == "--executor" && i + 1 < argc)
+            want.executor = argv[++i];
+        else if (a == "--batch" && i + 1 < argc)
+            want.batch = std::atoll(argv[++i]);
+        else if (a == "--order" && i + 1 < argc)
+            want.order = argv[++i];
+    }
+    std::ifstream in(argv[0]);
+    if (!in) {
+        llvm::errs() << "[Program] ERROR: cannot read " << argv[0] << "\n";
+        return 1;
+    }
+    std::stringstream ss;
+    ss << in.rdbuf();
+    aiegraph::LoweredProgram lp;
+    std::string err;
+    if (!aiegraph::lowerToRoutingProgram(ctx, ss.str(), want, lp, err)) {
+        llvm::errs() << "[Program] ERROR: " << argv[0] << ": " << err << "\n";
+        return 1;
+    }
+    const std::string out = argv[1];
+    llvm::sys::fs::create_directories(out);
+    std::ofstream(out + "/program_aiegraph.mlir") << lp.aiegraphText;
+    std::ofstream(out + "/program_routing.mlir") << lp.routingText;
+    llvm::outs() << "[Program] aiegraph.program -> routing.program: " << lp.app.ops.size() << " op(s), "
+                 << lp.app.sites.size() << " run(s), " << lp.app.batches.size() << " batch(es) -> " << out << "\n";
+    if (!check)
+        return 0;
+    program::Context &pc = program::Context::get();
+    pc.reset();
+    pc.setActive(true);
+    program::LoweredInfo info;
+    for (auto &o : lp.app.ops)
+        info.ops[o.name] = program::LoweredOp();
+    auto routing = program::buildRoutingProgram(ctx, lp.app);
+    auto df = program::lowerToDfschedule(ctx, *routing, lp.app, info);
+    program::dumpProgram(*df, out + "/program_dfschedule.mlir");
+    const bool ok = program::checkProgram(*df);
+    pc.writeChecks(out + "/checks.json");
+    pc.setActive(false);
+    return ok ? 0 : 1;
+}
 
 int main(int argc, const char **argv) {
 
+    // `aiehlc --list-escapes <dir | file> ...` (= `aiehlc escapes`): every override region and external call, with
+    // their users and the promotion candidates (escapescan.h, tutorial/understandcompiler/escapehatch.md)
+    if (argc > 1 && (strcmp(argv[1], "--list-escapes") == 0 || strcmp(argv[1], "escapes") == 0))
+        return escapes::cli(argc - 2, argv + 2);
+    // `aiehlc tape <log | .tape | .mlir> ...`: the `tape` dialect's tool (= aiehlc-tape)
+    if (argc > 1 && strcmp(argv[1], "tape") == 0)
+        return tape::tapeCli(argc - 2, argv + 2);
+    // `aiehlc program describe | check | selftest`: the program scope's own tools (no source, no build)
+    if (argc > 1 && strcmp(argv[1], "program") == 0) {
+        mlir::MLIRContext pctx;
+        TilingLinalgPipeline::registerDialects(pctx);
+        if (argc > 2 && strcmp(argv[2], "lower-aiegraph") == 0)
+            return aiegraphProgramCli(pctx, argc - 3, argv + 3);
+        return program::cli(pctx, argc - 2, argv + 2);
+    }
 	trycreatefolder(AOUT);
 	// std::cout << "main--" << IncludePath.getValue() << std::endl;
 	// /*
@@ -6559,6 +8880,15 @@ int main(int argc, const char **argv) {
     }
     CommonOptionsParser &OptionsParser = ExpectedParser.get();
 	use_llvm_aie = LLVMAie;
+	{
+		const char *se = std::getenv("AIEHLC_SINGLE_ELF");
+		g_single_elf = SingleElf || (se && std::string(se) == "1");
+		// A kernel program shares 16 KB of program memory among its members: the per-tile values of the output
+		// DMA come from a table read by one arm instead of one arm per core (two members on 4 x 4: 12.2 ->
+		// 4.7 KB of program memory), unless the caller chose (AIEHLC_KCO_TILE_TABLE=0 / =1 / =kernels).
+		if (g_single_elf)
+			setenv("AIEHLC_KCO_TILE_TABLE", "1", 0);
+	}
     //*/
     /*
     auto& OriginalCompilations = OptionsParser.getCompilations();

@@ -4,6 +4,9 @@
  ******************************************************************************/
 
 #include "passdfscheduletokernelapi.h"
+#include <cstdlib>
+#include <sstream>
+#include <string>
 #include "hw/ResourceManager.h"
 #include "dataflowplan/dataflowplan.h"
 #include "dataflowplan/plantarget.h"
@@ -37,6 +40,7 @@ struct WindowInfo {
     int32_t bufferSize = 0;    // Per-window buffer size from window_def attribute
     int32_t numRounds = 0;     // Number of ping-pong rounds (0 = use bufferSize as fallback)
     std::string direction;     // "in" or "out"
+    std::string elemType;      // C element suffix of its ping buffer (int8 / int16 / int32 / float); "" = kernel default
     int32_t channel = 0;       // Core-tile DMA channel (S2MM in / MM2S out)
     bool singleBuffer = false; // Single-buffer (no pong) mode
     // KERNELCONFIGOFFLOAD resources resolved by BlueprintToScheduleKernelPass.
@@ -63,6 +67,7 @@ struct CoreOffloadEntry {
     int32_t packetId = 0;
     bool enablePacket = false;
     int32_t oooBdId = -1;
+    int32_t pongOooBdId = -1; // the pong BD's shim BD when it differs (one shim BD per block), else -1
     int32_t bdLenBytes = 0;
     int32_t ppDepth = 2;
 };
@@ -122,17 +127,40 @@ static void collectAggregatedOutTiles(KernelModuleOp kernelModuleOp, SmallVector
     }
 }
 
+/// The window element suffix (int8 / int16 / int32 / float) of a buffer_def's memref<..xvector<..>>; "" if
+/// the type says nothing. A kernel may mix them (int8 inputs, an int32 output).
+static std::string bufferElemType(BufferDefOp bufferOp) {
+    auto memref = dyn_cast<MemRefType>(bufferOp.getBufferTypeAttr().getValue());
+    if (!memref)
+        return "";
+    auto vec = dyn_cast<VectorType>(memref.getElementType());
+    Type e = vec ? vec.getElementType() : memref.getElementType();
+    if (e.isInteger(32))
+        return "int32";
+    if (e.isInteger(16))
+        return "int16";
+    if (e.isInteger(8))
+        return "int8";
+    if (e.isF32())
+        return "float";
+    return "";
+}
+
 /// dfschedule.module -> convert entire body line-by-line then erase module.
 /// Always matches and does full conversion so we do not depend on nested patterns
 /// firing first (conversion may try the parent before descending into regions).
 struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
     KernelModuleToEmitCPattern(const TypeConverter &tc, MLIRContext *ctx, int partStartCol,
-                               std::string planKernelBlock = "", int planGoLock = -1, std::set<int> planS2mm = {})
+                               std::string planKernelBlock = "", int planGoLock = -1, std::set<int> planS2mm = {},
+                               bool planRiders = false, std::set<int> planMm2s = {})
         : OpConversionPattern(tc, ctx), partStartCol(partStartCol), planKernelBlock(std::move(planKernelBlock)),
-          planGoLock(planGoLock), planS2mm(std::move(planS2mm)) {}
+          planGoLock(planGoLock), planS2mm(std::move(planS2mm)), planRiders(planRiders), planMm2s(std::move(planMm2s)) {
+    }
     std::string planKernelBlock; // lowered dataflow-plan ops of the kernel module (dfplan::lowerKernelPlanOps)
     int planGoLock;              // dfschedule.plan_go_lock: persistent kernel go lock, -1 = none
     std::set<int> planS2mm;      // S2MM channels of the plan's core channel_start ops
+    bool planRiders = false;     // dfschedule.plan_riders: the plan has rider streams (a shared core channel)
+    std::set<int> planMm2s;      // MM2S channels of the plan's core channel_start ops (kept outputs)
     // MemTile rows below the core rows (the plan's tile kinds); from the plan's own
     // core tiles: the lowest core row - 1.
 
@@ -154,6 +182,10 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
 
         // Build map: window symbol name -> (ping_buffer, pong_buffer, acquire_lock, release_lock)
         llvm::StringMap<WindowInfo> windowInfoMap;
+        llvm::StringMap<std::string> bufferElem; // buffer symbol -> window element suffix
+        for (Operation &inner : body)
+            if (auto bufferOp = dyn_cast<BufferDefOp>(&inner))
+                bufferElem[bufferOp.getSymName()] = bufferElemType(bufferOp);
         for (Operation &inner : body) {
             if (auto windowDefOp = dyn_cast<WindowDefOp>(&inner)) {
                 DictionaryAttr winAttrs = windowDefOp.getWindowAttrs();
@@ -184,6 +216,8 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                     info.acquireLockHwId = a.getInt();
                 if (auto a = winAttrs.getAs<IntegerAttr>("release_lock_hw_id"))
                     info.releaseLockHwId = a.getInt();
+                if (auto b = bufferElem.find(info.pingBuffer); b != bufferElem.end())
+                    info.elemType = b->second;
                 windowInfoMap[windowDefOp.getSymName().str()] = info;
             }
         }
@@ -213,6 +247,7 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 e.packetId = geti("packet_id", 0);
                 e.enablePacket = getb("enable_packet");
                 e.oooBdId = geti("ooo_bd_id", -1);
+                e.pongOooBdId = geti("pong_ooo_bd_id", -1);
                 e.bdLenBytes = geti("bd_len_bytes", 0);
                 e.ppDepth = geti("pp_depth", 2);
                 offloadPlan.push_back(e);
@@ -303,9 +338,16 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 // Output window: Kernel writes data then releases lockids[1].
                 //   Kernel acquire: acquire_greater_equal(lockids[0], 1)  -- wait for "buffer free"
                 //   Kernel release: release(lockids[1], 1)               -- signal "data ready"
-                std::string cType = elementType + "_t"; // e.g. "int32_t", "int8_t"
-                std::string winInType = "input_window_" + elementType;   // e.g. "input_window_int32"
-                std::string winOutType = "output_window_" + elementType; // e.g. "output_window_int32"
+                // one set of helpers per element type in use: the kernel's default and each window's own
+                // (overloads, so int8 inputs and an int32 output coexist)
+                llvm::SmallVector<std::string, 4> elemTypes{elementType};
+                for (const auto &w : windowInfoMap)
+                    if (!w.second.elemType.empty() && !llvm::is_contained(elemTypes, w.second.elemType))
+                        elemTypes.push_back(w.second.elemType);
+                for (const std::string &et : elemTypes) {
+                std::string cType = et + "_t"; // e.g. "int32_t", "int8_t"
+                std::string winInType = "input_window_" + et;   // e.g. "input_window_int32"
+                std::string winOutType = "output_window_" + et; // e.g. "output_window_int32"
                 rewriter.create<emitc::VerbatimOp>(
                     loc, "inline " + cType + "* acquire_output_window(" + winOutType + "* win) {\n"
                          "  window_internal* w = (window_internal*)win;\n"
@@ -338,6 +380,7 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                          "  w->heads[w->current_bufid] = w->head;\n"
                          "  w->current_bufid = select((w->heads[1] == 0), w->current_bufid, 1 - w->current_bufid);\n"
                          "}");
+                }
 
                 continue;
             }
@@ -380,6 +423,17 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                         bufSize = (slotBytes + elemBytes - 1) / elemBytes;
                 } catch (const std::runtime_error &) {
                     // No ResourceMgr (standalone pass run): keep the memref size.
+                }
+                // ... and up to the buffers' 32-byte alignment. A buffer that ends short of it leaves a gap in
+                // front of the next buffer, and the linker puts small statics there -- the kernel's block cursors
+                // (4 bytes each) landed right behind a 72-byte buffer. The core DMA writes whole 16-byte units, so
+                // a transfer of 72 bytes also overwrote the 8 bytes after it: the cursors. A varying subset of the
+                // cores then read their input from the wrong slot, every launch (measured for buffers of 72, 140,
+                // 200, 264 bytes -- the sizes whose gap holds the cursors; kernel_program/dw_plan.cc).
+                {
+                    const int64_t kAlign = 32, bytes = bufSize * elemBytes;
+                    if (bytes % kAlign)
+                        bufSize = ((bytes + kAlign - 1) / kAlign * kAlign + elemBytes - 1) / elemBytes;
                 }
                 std::string line = vecType + " " + bufferOp.getSymName().str() + "[" + std::to_string(bufSize) + "];";
                 rewriter.create<emitc::VerbatimOp>(loc, line);
@@ -481,11 +535,12 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
     // aie_kc_encode_bd: constant "0, 0, 0, -1" for S2MM (circuit-switched), and
     // per-tile literals for MM2S. `indent` keeps the emitted C readable when this
     // sits inside a get_coreid() dispatch arm.
-    // lenBytes > 0 overrides sizeof(buffer): the host's BD length (CoreOffloadTileConfig::bdLenBytes)
+    // lenBytes > 0 or lenExpr (non-empty) overrides sizeof(buffer): the host's BD length (CoreOffloadTileConfig::bdLenBytes)
     // is authoritative, and an output buffer's C declaration can under-state it (conv2dstem
     // declares v4int8[196] = 784 B for a 3136 B BCF slot), which deadlocks the shim S2MM.
+    // pktPong (non-empty): the pong BD's tail when it names another shim BD than the ping (one shim BD per block).
     static std::string emitWindowBdAndLocks(const WindowInfo &w, StringRef pktArgs, StringRef indent,
-                                            int32_t lenBytes = 0, StringRef lenExpr = "") {
+                                            int32_t lenBytes = 0, StringRef lenExpr = "", StringRef pktPong = "") {
         const std::string in = indent.str();
         // Register writes go through core_reg_write (aie_kernel_runtime.h), which
         // issues the TILE-LOCAL offset into the core's TM space via TM_W.
@@ -519,6 +574,7 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         const std::string ping = w.pingBuffer;
         const std::string pong = w.pongBuffer.empty() ? w.pingBuffer : w.pongBuffer;
         const std::string pkt = pktArgs.str();
+        const std::string pktP = pktPong.empty() ? pkt : pktPong.str();
         const std::string pingLen = !lenExpr.empty() ? lenExpr.str()
                                     : lenBytes > 0   ? std::to_string(lenBytes)
                                                      : "sizeof(" + ping + ")";
@@ -547,10 +603,13 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         const std::string pingId = std::to_string(w.pingBdId), pongId = std::to_string(w.pongBdId);
         const std::string bdLen = !lenExpr.empty() ? "the length in the table" : pingLen + " B";
         if (w.singleBuffer)
-            s += in + "  // One BD (" + pingId + ", no chain), " + bdLen + " from " + ping + ".\n";
+            s += in + "  // One BD (" + pingId + (w.numRounds > 1 ? ", chained to itself" : ", no chain") + "), " +
+                 bdLen + " from " + ping + ".\n";
         else
             s += in + "  // Two BDs chained in a ring, " + pingId + " (ping) <-> " + pongId + " (pong), each " + bdLen +
                  ".\n";
+        if (!w.singleBuffer && pktP != pkt)
+            s += in + "  // Ping = block 0, pong = block 1 of each launch: each names its own shim BD (ooo bd id).\n";
         if (isOut)
             s += in + "  // The DMA waits on lock " + bdAcq +
                  " (the kernel filled a buffer), sends it, then frees it on lock " + bdRel + ".\n";
@@ -560,13 +619,17 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         s += in + "  // aie_kc_encode_bd(regs, bd, buffer, bytes, next bd, wait lock, -1, release lock, +1,\n" + in +
              "  //                  packet on, packet id, packet type, ooo bd id)\n";
         if (w.singleBuffer) {
-            // Single buffer: one BD, no next chaining.
+            // Single buffer: one BD. Taken once (resident): no chaining. Refilled every round (a
+            // {.depth = 1} input in a loop, num_rounds > 1): chained to itself, as the host plan
+            // does (next_bd = own id) -- unchained, the DMA stopped after the first block and the
+            // core waited for the second one forever (magika_conv.cc weight slabs: wait_io TIMEOUT).
+            const std::string selfNext = w.numRounds > 1 ? std::to_string(w.pingBdId) : "-1";
             s += in + "  _n = aie_kc_encode_bd(_kc, " + std::to_string(w.pingBdId) + ", (uintptr_t)" + ping + ", " +
-                 pingLen + ", -1, " + bdAcq + ", -1, " + bdRel + ", 1, " + pkt + ");\n" + flush;
+                 pingLen + ", " + selfNext + ", " + bdAcq + ", -1, " + bdRel + ", 1, " + pkt + ");\n" + flush;
         } else {
             // Ping-pong: pong BD (next -> ping) then ping BD (next -> pong).
             s += in + "  _n = aie_kc_encode_bd(_kc, " + std::to_string(w.pongBdId) + ", (uintptr_t)" + pong + ", " +
-                 pongLen + ", " + std::to_string(w.pingBdId) + ", " + bdAcq + ", -1, " + bdRel + ", 1, " + pkt +
+                 pongLen + ", " + std::to_string(w.pingBdId) + ", " + bdAcq + ", -1, " + bdRel + ", 1, " + pktP +
                  ");\n" + flush;
             s += in + "  _n = aie_kc_encode_bd(_kc, " + std::to_string(w.pingBdId) + ", (uintptr_t)" + ping + ", " +
                  pingLen + ", " + std::to_string(w.pongBdId) + ", " + bdAcq + ", -1, " + bdRel + ", 1, " + pkt +
@@ -616,12 +679,13 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
         const char *force = std::getenv("AIEHLC_KCO_BRANCHES");
         if (tiles.size() < 2 || (force && *force && std::string(force) != "0"))
             return "";
-        bool lenSame = true, lenAllSet = true, enSame = true;
+        bool lenSame = true, lenAllSet = true, enSame = true, pongSet = false;
         for (const auto *e : tiles) {
+            pongSet |= e->pongOooBdId >= 0;
             lenSame &= e->bdLenBytes == tiles[0]->bdLenBytes;
             lenAllSet &= e->bdLenBytes > 0;
             enSame &= e->enablePacket == tiles[0]->enablePacket;
-            for (int32_t v : {e->col, e->row, e->packetId, e->oooBdId, e->bdLenBytes})
+            for (int32_t v : {e->col, e->row, e->packetId, e->oooBdId, e->bdLenBytes, e->pongOooBdId})
                 if (v < -32768 || v > 32767)
                     return "";
         }
@@ -661,11 +725,71 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 s += std::string(tiles[i]->enablePacket ? "1" : "0") + (i + 1 < n ? ", " : "");
             s += "};\n";
         }
+        if (pongSet) {
+            s += "    // _kco_pong[_t] = the pong BD's ooo bd id: block 1 of each launch has its own shim BD.\n";
+            s += "    static const short _kco_pong[" + std::to_string(n) + "] = {";
+            for (size_t i = 0; i < n; ++i)
+                s += std::to_string(tiles[i]->pongOooBdId >= 0 ? tiles[i]->pongOooBdId : tiles[i]->oooBdId) +
+                     (i + 1 < n ? ", " : "");
+            s += "};\n";
+        }
         const std::string en = enSame ? (tiles[0]->enablePacket ? "1" : "0") : "_kco_en[_t]";
         const std::string pkt = en + ", _kco_tab[_t][2], 0, _kco_tab[_t][3]";
         s += emitWindowBdAndLocks(w, pkt, "  ", lenSame ? tiles[0]->bdLenBytes : 0,
-                                  lenSame ? "" : "(uint32_t)_kco_tab[_t][4]");
+                                  lenSame ? "" : "(uint32_t)_kco_tab[_t][4]",
+                                  pongSet ? en + ", _kco_tab[_t][2], 0, _kco_pong[_t]" : "");
         s += "  }\n";
+        return s;
+    }
+
+    // aiehlc.sh --kco-table (AIEHLC_KCO_TABLE=1), the opt-in form of the aiednn flow; the default is
+    // emitOutTileTable above. The MM2S arm(s) of the per-tile dispatch. Only (col,row) -> packet enable, packet
+    // id, ooo bd id and BD length vary between tiles; one straight-line arm per tile
+    // grew .text by ~310 B per core and overflowed the 16 KB program memory at 8x8, so
+    // more than one tile becomes a const table in data memory + ONE arm in a lookup loop.
+    static std::string emitOutTileDispatch(const WindowInfo &w, ArrayRef<const CoreOffloadEntry *> outTiles) {
+        bool fitsTable = true;
+        for (const CoreOffloadEntry *e : outTiles)
+            fitsTable &= e->col < 128 && e->row < 128 && e->packetId < 128 && e->oooBdId < 128 && e->bdLenBytes < 32768;
+        const char *tableEnv = std::getenv("AIEHLC_KCO_TABLE");
+        const bool tableOn = tableEnv && *tableEnv && std::string(tableEnv) != "0";
+        if (!tableOn || outTiles.size() == 1 || !fitsTable) {
+            std::string s;
+            for (size_t i = 0; i < outTiles.size(); ++i) {
+                const CoreOffloadEntry &e = *outTiles[i];
+                const std::string pkt = std::string(e.enablePacket ? "1" : "0") + ", " + std::to_string(e.packetId) +
+                                        ", 0, " + std::to_string(e.oooBdId);
+                s += std::string("  ") + (i == 0 ? "if" : "else if") + " (_col == " + std::to_string(e.col) +
+                     " && _row == " + std::to_string(e.row) + ") {\n" +
+                     emitWindowBdAndLocks(w, pkt, "  ", 0, e.bdLenBytes > 0 ? std::to_string(e.bdLenBytes) : "") + "  }\n";
+            }
+            return s;
+        }
+        // {col, row, en_packet, pkt_id, ooo_bd_id} as int8 (col < 38, row < 11, ids < 32) plus,
+        // only when the host overrides sizeof(buffer), an int16 BD length: ~7 B per tile in
+        // the 1 KB of core DM kept for linker globals (CoreMemAllocator::stackSize).
+        const std::string n = std::to_string(outTiles.size());
+        std::string s = "  static const int8_t _kco_out[" + n + "][5] = {\n";
+        bool anyLen = false;
+        for (const CoreOffloadEntry *e : outTiles) {
+            s += "    {" + std::to_string(e->col) + ", " + std::to_string(e->row) + ", " +
+                 (e->enablePacket ? "1" : "0") + ", " + std::to_string(e->packetId) + ", " +
+                 std::to_string(e->oooBdId) + "},\n";
+            anyLen |= e->bdLenBytes > 0;
+        }
+        s += "  };\n";
+        std::string len;
+        if (anyLen) {
+            s += "  static const int16_t _kco_out_len[" + n + "] = {";
+            for (size_t i = 0; i < outTiles.size(); ++i)
+                s += (i ? ", " : "") + std::to_string(outTiles[i]->bdLenBytes > 0 ? outTiles[i]->bdLenBytes : 0);
+            s += "};\n";
+            len = "(_kco_out_len[_t] ? (int)_kco_out_len[_t] : (int)sizeof(" + w.pingBuffer + "))";
+        }
+        s += "  for (int _t = 0; _t < " + n + "; _t++) {\n";
+        s += "    if (_kco_out[_t][0] != _col || _kco_out[_t][1] != _row)\n      continue;\n";
+        s += emitWindowBdAndLocks(w, "_kco_out[_t][2], _kco_out[_t][3], 0, _kco_out[_t][4]", "    ", 0, len);
+        s += "    break;\n  }\n";
         return s;
     }
 
@@ -689,6 +813,25 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
     // LOCK_REL_ID fields are 4 bits wide. Passing 48 there would write past the
     // lock array into the LOCKS_EVENT_SELECTION registers and silently truncate
     // the BD fields. window_init() still takes the intrinsic macro names.
+    // AIEHLC_KCO_TILE_TABLE=1 (every kernel) or =k1,k2 (these kernels): table-driven MM2S dispatch
+    static bool kcoTileTable(KernelModuleOp kernelModuleOp) {
+        const char *e = std::getenv("AIEHLC_KCO_TILE_TABLE");
+        if (!e || !*e || std::string(e) == "0")
+            return false;
+        if (std::string(e) == "1")
+            return true;
+        std::string name;
+        for (Operation &inner : kernelModuleOp.getBody().front())
+            if (auto d = dyn_cast<KernelDeclOp>(&inner))
+                name = d.getSymName().str();
+        std::stringstream ss(e);
+        std::string t;
+        while (std::getline(ss, t, ','))
+            if (!t.empty() && t == name)
+                return true;
+        return false;
+    }
+
     LogicalResult emitCoreDmaConfigBlocks(ConversionPatternRewriter &rewriter, Location loc,
                                           KernelModuleOp kernelModuleOp,
                                           const llvm::StringMap<WindowInfo> &windowInfoMap,
@@ -710,6 +853,29 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
             // plan programs itself is NOT armed here -- the plan's block below owns that
             // channel (its BDs, locks and start queue). The window's buffers and
             // window_init stay, so the kernel signature is unchanged.
+            // A rider (dmaphop_dataflow_plan.md "Riders") shares its host's channel: its generated stand-in window
+            // sits on a channel number the core does not have -- the plan's chain on the host's channel fills it.
+            if (!isOut && planRiders && w.channel >= dfplan::planTarget().coreS2mmChannels) {
+                rewriter.create<emitc::VerbatimOp>(loc, "// " + windowDefOp.getSymName().str() +
+                                                            ": a dataflow-plan rider (filled on its host's S2MM channel)");
+                continue;
+            }
+            // Likewise an input window the generated flows numbered past the core's S2MM channels while the plan
+            // owns them (two planned inputs next to kept outputs: the generated numbering counts the outputs too)
+            // -- arming it would write the plan's BDs and locks (rd4x4: window_in_1 on "channel 2" took the plan's
+            // lock 2, the first operand's second E lock, and stalled its S2MM chain).
+            if (!isOut && !planCoreS2mm.empty() && w.channel >= dfplan::planTarget().coreS2mmChannels) {
+                rewriter.create<emitc::VerbatimOp>(loc, "// " + windowDefOp.getSymName().str() +
+                                                            ": generated channel " + std::to_string(w.channel) +
+                                                            ", served by the dataflow plan's S2MM channels");
+                continue;
+            }
+            if (isOut && planMm2s.count(w.channel)) { // a kept output: the plan sends from its own slots
+                rewriter.create<emitc::VerbatimOp>(loc, "// " + windowDefOp.getSymName().str() + ": core MM2S ch " +
+                                                            std::to_string(w.channel) +
+                                                            " programmed by the dataflow plan (kept output)");
+                continue;
+            }
             if (!isOut && planCoreS2mm.count(w.channel)) {
                 rewriter.create<emitc::VerbatimOp>(loc, "// " + windowDefOp.getSymName().str() + ": core S2MM ch " +
                                                             std::to_string(w.channel) +
@@ -741,6 +907,12 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 // pass did not run.
                 SmallVector<CoreOffloadEntry> aggTiles;
                 collectAggregatedOutTiles(kernelModuleOp, aggTiles);
+                for (auto &a : aggTiles) // the pong BD's shim BD is only in the plan
+                    for (const auto &e : offloadPlan)
+                        if (e.isOutput && e.col == a.col && e.row == a.row) {
+                            a.pongOooBdId = e.pongOooBdId;
+                            break;
+                        }
 
                 SmallVector<const CoreOffloadEntry *> outTiles;
                 for (const auto &e : aggTiles)
@@ -775,10 +947,53 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                 // get_coreid() is the ABSOLUTE column; plan columns are partition-
                 // relative (host coordinates), so rebase or arms land on the wrong
                 // tiles -- and tiles past the partition origin offset arm nothing.
-                block +=
-                    "  int _col = (int)(_cid >> 16) - " + std::to_string(partStartCol) + "; // partition start col\n";
+                // AIEHLC_PART_COL_PITCH=N (unset: the line below as before): the column modulo the pitch, so that
+                // one kernel object serves every partition whose start column is congruent modulo N (the
+                // instances of one program on partitions of N columns); a partition is at most N columns wide.
+                if (const int pitch = dfplan::partColPitch())
+                    block += "  int _col = (int)(_cid >> 16) - " + std::to_string(partStartCol % pitch) +
+                             "; // partition start col modulo the partition pitch\n  while (_col >= " +
+                             std::to_string(pitch) + ") _col -= " + std::to_string(pitch) + ";\n";
+                else
+                    block += "  int _col = (int)(_cid >> 16) - " + std::to_string(partStartCol) +
+                             "; // partition start col\n";
                 block += "  int _row = (int)(_cid & 0x1F);\n";
-                const std::string table = emitOutTileTable(w, outTiles);
+                bool anyPong = false;
+                for (const auto *e : outTiles)
+                    anyPong |= e->pongOooBdId >= 0;
+                if (kcoTileTable(kernelModuleOp) && outTiles.size() > 1 && !anyPong) {
+                    // megak M1.4.3.2.1 (AIEHLC_KCO_TILE_TABLE): one arm reading a per-tile table instead of one
+                    // arm per tile -- 16 unrolled arms are ~4 KB of program memory, which two kernels sharing one
+                    // 16 KB core ELF (aiehlc --single-elf) cannot afford. Same values, same write order.
+                    block += "  static const int16_t _kt[" + std::to_string(outTiles.size()) +
+                             "][6] = { // col, row, enable_packet, packet_id, ooo_bd_id, bd_len_bytes\n";
+                    for (const auto *e : outTiles) {
+                        const std::string len =
+                            e->bdLenBytes > 0 ? std::to_string(e->bdLenBytes) : std::string("-1");
+                        block += "    {" + std::to_string(e->col) + ", " + std::to_string(e->row) + ", " +
+                                 (e->enablePacket ? "1" : "0") + ", " + std::to_string(e->packetId) + ", " +
+                                 std::to_string(e->oooBdId) + ", " + len + "},\n";
+                    }
+                    block += "  };\n";
+                    block += "  int _ti = -1;\n";
+                    block += "  for (int _i = 0; _i < " + std::to_string(outTiles.size()) +
+                             "; _i++)\n    if (_kt[_i][0] == _col && _kt[_i][1] == _row) { _ti = _i; break; }\n";
+                    block += "  if (_ti >= 0) {\n";
+                    // a missing bd length (-1) falls back to sizeof(buffer), as the per-tile arms do
+                    const std::string lenExpr = "(_kt[_ti][5] > 0 ? (int)_kt[_ti][5] : (int)sizeof(" +
+                                                w.pingBuffer + "))";
+                    block += emitWindowBdAndLocks(w, "_kt[_ti][2], _kt[_ti][3], 0, _kt[_ti][4]", "  ", 0, lenExpr);
+                    block += "  }\n";
+                    block += "}";
+                    rewriter.create<emitc::VerbatimOp>(loc, block);
+                    continue;
+                }
+                // aiehlc.sh --kco-table (AIEHLC_KCO_TABLE=1): the aiednn flow's int8 table in data memory
+                // (emitOutTileDispatch); the default is the _kco_tab form (emitOutTileTable), arms as its fallback
+                const char *kcoTableEnv = std::getenv("AIEHLC_KCO_TABLE");
+                const bool kcoTableOptIn =
+                    kcoTableEnv && *kcoTableEnv && std::string(kcoTableEnv) != "0" && !anyPong && outTiles.size() > 1;
+                const std::string table = kcoTableOptIn ? emitOutTileDispatch(w, outTiles) : emitOutTileTable(w, outTiles);
                 block += table;
                 if (table.empty())
                     block += "  // One arm per core tile (" + std::to_string(outTiles.size()) +
@@ -793,12 +1008,16 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                              " && _row == " + std::to_string(e.row) + ") { // core (" + std::to_string(e.col) + "," +
                              std::to_string(e.row) + "): packet id " + std::to_string(e.packetId) + ", ooo bd id " +
                              std::to_string(e.oooBdId) + "\n";
-                    block += emitWindowBdAndLocks(w, pkt, "  ", e.bdLenBytes);
+                    const std::string pktPong =
+                        e.pongOooBdId < 0 ? std::string()
+                                          : std::string(e.enablePacket ? "1" : "0") + ", " +
+                                                std::to_string(e.packetId) + ", 0, " + std::to_string(e.pongOooBdId);
+                    block += emitWindowBdAndLocks(w, pkt, "  ", e.bdLenBytes, "", pktPong);
                     block += "  }\n";
                 }
                 // No else: a core tile outside the plan has no host-programmed MM2S
                 // either, so arming nothing is the correct and safe outcome.
-                if (table.empty())
+                if (table.empty() || kcoTableOptIn)
                     block += "  // No else: a core not listed sends no output in the plan, so it arms nothing.\n";
                 block += "}";
             }
@@ -902,10 +1121,15 @@ struct KernelModuleToEmitCPattern : public OpConversionPattern<KernelModuleOp> {
                     std::string cArg = (it != valueToCName.end()) ? it->second : "/*unknown*/";
                     if (!argList.empty())
                         argList += ", ";
+                    std::string et = elementType; // the window's own element type when its buffer says so
+                    if (StringRef(cArg).starts_with("window_"))
+                        if (auto w = windowInfoMap.find(StringRef(cArg).drop_front(7)); w != windowInfoMap.end() &&
+                                                                                         !w->second.elemType.empty())
+                            et = w->second.elemType;
                     if (isa<InputWindowType>(arg.getType())) {
-                        argList += "get_input_async_window_" + elementType + "(" + cArg + ")";
+                        argList += "get_input_async_window_" + et + "(" + cArg + ")";
                     } else {
-                        argList += "get_output_async_window_" + elementType + "(" + cArg + ")";
+                        argList += "get_output_async_window_" + et + "(" + cArg + ")";
                     }
                 }
                 rewriter.create<emitc::VerbatimOp>(loc, "// kernel_invoke " + callee);
@@ -964,10 +1188,12 @@ void DfscheduleToKernelApiPass::runOnOperation() {
     // Dataflow plan ops in a kernel module (DataflowPlanToDfschedule) -> the core's own DMA config text,
     // emitted with the KERNELCONFIGOFFLOAD blocks; the ops are erased here.
     std::string planBlock;
-    std::set<int> planS2mm;
+    std::set<int> planS2mm, planMm2s;
     moduleOp.walk([&](dfschedule::ConfigChannelStartOp c) {
         if (c.getDirection() == "S2MM")
             planS2mm.insert((int)c.getChannel());
+        else if (auto tag = c->getAttrOfType<StringAttr>("dfplan.tag"); tag && tag.getValue().starts_with("out/"))
+            planMm2s.insert((int)c.getChannel()); // a kept output's MM2S channel (plandma deriveKeptOut)
     });
     moduleOp.walk([&](KernelModuleOp km) { planBlock += dfplan::lowerKernelPlanOps(km, partStartCol); });
     int goLock = -1;
@@ -975,7 +1201,9 @@ void DfscheduleToKernelApiPass::runOnOperation() {
         goLock = (int)a.getInt();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<KernelModuleToEmitCPattern>(typeConverter, ctx, partStartCol, planBlock, goLock, planS2mm);
+    const bool planRiders = moduleOp->hasAttr("dfschedule.plan_riders");
+    patterns.add<KernelModuleToEmitCPattern>(typeConverter, ctx, partStartCol, planBlock, goLock, planS2mm, planRiders,
+                                             planMm2s);
 
     if (failed(applyPartialConversion(moduleOp, target, std::move(patterns))))
         signalPassFailure();

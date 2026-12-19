@@ -10,6 +10,7 @@
  * single operations. Include r18_tail_params.h (r18_tail_gen_data.py: R18Q_SCALE, R18Q_ZP, R18Q_PAD) first.
  *   r18_quant_border(img)     once per image buffer: the frame's 3-px border = the padding value
  *   r18_quantize(x, img)      the 224 x 224 interior (pixel (h, w) at row h + 3, px w + 5)
+ *   r18_quantize_rows(x, img, h0, h1)   interior rows h0 .. h1 - 1 only (the same bytes)
  ******************************************************************************/
 #ifndef R18_QUANT_H
 #define R18_QUANT_H
@@ -35,8 +36,9 @@ static inline void r18_quant_border(int8_t *img) {
         }
 }
 
-__attribute__((optimize("O3"))) static inline void r18_quantize(const r18q_f32 *x, int8_t *img) {
-    for (int h = 0; h < 224; h++) {
+/* rows [h0, h1) of the interior (a slice, so a program can run it in the gaps of its waits) */
+__attribute__((optimize("O3"))) static inline void r18_quantize_rows(const r18q_f32 *x, int8_t *img, int h0, int h1) {
+    for (int h = h0; h < h1; h++) {
         int8_t *dst = img + ((h + 3) * R18Q_PITCH + R18Q_X0 + 3) * 4;
 #if defined(__aarch64__)
         const float32x4_t s = vdupq_n_f32(R18Q_SCALE), zp = vdupq_n_f32(R18Q_ZP);
@@ -73,4 +75,6 @@ __attribute__((optimize("O3"))) static inline void r18_quantize(const r18q_f32 *
 #endif
     }
 }
+
+static inline void r18_quantize(const r18q_f32 *x, int8_t *img) { r18_quantize_rows(x, img, 0, 224); }
 #endif

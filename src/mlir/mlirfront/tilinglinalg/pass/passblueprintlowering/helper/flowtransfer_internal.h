@@ -101,6 +101,9 @@ struct BlueprintPassState {
     // shim S2MM needs one BD per core and no per-round host loop. See
     // buildOutputTileDescriptor.
     bool outputTileMajor = false;
+    // a MemTile BD lock protocol was rejected (assignMemTileLocks emitError): the pass fails (was: diagnostic only,
+    // the BDs stayed unlocked and the build exited 0 -- GAP ffffec)
+    bool mtLockError = false;
 };
 
 // KERNELCONFIGOFFLOAD: lowest tile row that is a compute core able to run
@@ -165,6 +168,10 @@ struct MultipleInputOffsetParams {
 // former file-local statics; kept in namespace blueprint_sched to avoid clashes.
 // ---------------------------------------------------------------------------
 int traceToFuncArgIndex(Value v);
+int traceToFuncArg(Value v, Operation **owner); // the index; *owner = the func op (null if not traced)
+// the kernel's window number of a flow's port (inputs / outputs each sorted by function argument) and the function's
+// input count; false when its argument cannot be traced
+bool kernelPortRank(dfscheblueprint::FlowConfigOp dmaEnd, bool isInput, int &rank, int &numInputs);
 int traceFlowConfigToFuncArgIndex(dfscheblueprint::FlowConfigOp flowConfig);
 
 // lookupSymbolOp is a template so its definition must live in the header.
@@ -233,6 +240,11 @@ struct KernelBlockUse {
     routing::KernelBlockAttr attr; // null: not a traced kernel-only port
     bool check = false;
     bool follow = false;
+    bool rowContiguous = false; // the block covers every trailing dim
+    // An input {tr, tc} block of an [R, C] tensor that does not span its rows (no
+    // .tile): tileStrides / tileWraps hold its 2-D shim dims. The host follows it
+    // where the GEMM model would ship a linear run (applyKernelBlockShim).
+    bool block2D = false;
     int64_t blockElems = 0;           // core window, elements
     int64_t rounds = 1;               // blocks per core per launch
     int64_t roundsJ = 1;              // inner-loop rounds (offset decode)
@@ -247,6 +259,11 @@ KernelBlockUse resolveKernelBlock(const routing::TensorRoutingInfoMap &info, int
 // blocks; emits an error on `op` and returns failure on a mismatch.
 LogicalResult checkKernelBlock(Operation *op, const KernelBlockUse &u, int64_t windowElems, int64_t rounds,
                                StringRef who);
+// #pragma halo_input_window before the kernel (per kernel; AIEHLC_HALO_INPUT_WINDOW=1 = every kernel of the
+// build), opt-in: the core block of a plan-fed input with no traced window (a halo
+// input), taken from the dataflow plan copy (largest chunk of the arg's streams). 0 = rule off / not applicable.
+// Shared by the host core iterations, the core buffer allocation and the kernel buffer declaration.
+int64_t plannedHaloInputBlockBytes(const routing::TensorRoutingInfoMap &info, int funcArgIdx);
 TilingClassification classifyTiling(const routing::GemmTilingScalars &t);
 bool isNOuterPolicy(ModuleOp moduleOp);
 
@@ -289,6 +306,14 @@ struct FlowLoweringCtx {
     dfscheblueprint::FlowConfigOp shimFlowConfig = nullptr;
     dfscheblueprint::FlowConfigOp coreFlowConfig = nullptr;
     bool shimIsSender = false;
+    // mtchain: the non-core end is a MemTile (resident_mt tensor), not a shim.
+    bool memTileEnd = false;
+    // M1.3.2.1.2: MM2S of a __Runtime_MemTileView (memtile_view.h encode; module attr aiehlc.mt_view_<arg>):
+    // the flow's MemTile BD is the view (<= 4 dims + iteration), not the port's linear layout.
+    std::string mtView;
+    // M1.3.2.2.1.1: the MemTile-ended flow's partition of its tensor (bytes; -1 / 0 = unknown) and the MemTile-local
+    // byte address the partition starts at (= its DDR-identical offset, or 0 when that would end past 512 KB).
+    int64_t mtPartOffBytes = -1, mtPartBytes = 0, mtRootBytes = 0, mtLocalBase = 0;
     dfscheblueprint::TileGroupOp shimTileGroup = nullptr;
     dfscheblueprint::TileGroupOp coreTileGroup = nullptr;
     uint32_t basePacketId = 0;
@@ -328,6 +353,16 @@ struct FlowLoweringCtx {
     bool isManyToOne = false;
     bool useOOO = false;
     SmallVector<int32_t> shimPerTileBdIds;
+    // #pragma aie_layout output (applyLayoutGather): each gathered core's BD offset in the caller's buffer, and
+    // why the layout could not be gathered (reported by checkOooGather)
+    SmallVector<int64_t> layoutTileOffsets;
+    std::string layoutError;
+    int64_t layoutBlockStep = 0; // the layout gather's byte step from one block of a core to the next (rounds > 1)
+    // Several blocks per core and launch through a layout: one shim BD per (core, block k) instead of one BD whose
+    // iteration walks the blocks (layoutBlockBdCount). blockBds = K, 0 = off. The core's MM2S BD k sends to
+    // shimBlockBdIds[core][k], so each shim BD runs once per launch and its iteration stays free for the image.
+    int64_t blockBds = 0;
+    SmallVector<SmallVector<int32_t, 4>> shimBlockBdIds;
     Value lastShimBdHandle;
     SmallVector<Value> shimBdHandles;
     int64_t ooElementSizeBytes = 1;
@@ -427,6 +462,7 @@ struct CoreTileCtx {
     bool coreBdEnablePacket = false;
     int32_t coreBdPacketId = 0;
     int32_t coreOooBdId = -1;
+    int32_t corePongOooBdId = -1; // the pong BD's shim BD when it differs from the ping's (FlowLoweringCtx::blockBds)
     Value firstCoreBdHandle;
     // KERNELCONFIGOFFLOAD: BD ids reserved for the chain the CORE programs itself
     // (reserveOffloadedCoreBds). -1 when not offloaded or reservation failed.
@@ -508,10 +544,26 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
 
     // --- host helpers (flowtransfer_host.cpp) ---
     void emitShimTileAndParams(FlowLoweringCtx &c) const;
+    void assignMemTileLocks(FlowLoweringCtx &c) const; // mtchain: MemTile FULL/EMPTY BD locks
+    // M1.3.2.2 Pa: an un-looped MemTileView MM2S BD -> a chain of g BDs walked t times ("" or the reason)
+    std::string chainViewBd(FlowLoweringCtx &c, dfschedule::ConfigDmaBdOp bd0, int64_t g, int64_t t,
+                            SmallVector<dfschedule::ConfigDmaBdOp> &chain) const;
     LogicalResult computeShimBdParams(FlowLoweringCtx &c) const;
     // Kernel-only input: shim BD length / addressing from the kernel's blocks.
-    void applyKernelBlockShim(FlowLoweringCtx &c) const;
+    LogicalResult applyKernelBlockShim(FlowLoweringCtx &c) const;
+    // Kernel-only output whose blocks stack down dim 0: the gather's per-round size
+    // and round count from the kernel's blocks.
+    LogicalResult applyKernelBlockGather(FlowLoweringCtx &c) const;
     void emitShimBdOoo(FlowLoweringCtx &c) const;
+    // the per-core OOO shim BDs of emitShimBdOoo: allocated, created and chained (blockBds: K per core)
+    void emitOooShimBds(FlowLoweringCtx &c, int64_t rowsPerRound) const;
+    // K = blocks per core and launch when a layout output gets one shim BD per block, else 0
+    int64_t layoutBlockBdCount(FlowLoweringCtx &c) const;
+    // A kernel-only output with a declared layout (#routing.tensor_layout): each core's blocks placed through the
+    // layout, one BD walk per block, the rounds on the BD iteration. false = no layout on this output.
+    bool applyLayoutGather(FlowLoweringCtx &c) const;
+    // The OOO shim BDs against what they must express: the BD iteration counter and, for a traced
+    // kernel-only output (#routing.kernel_block), the DDR bytes each core's blocks land on.
     LogicalResult checkOooGather(FlowLoweringCtx &c) const;
     void emitShimBdNonOoo(FlowLoweringCtx &c) const;
     void classifyScheduleMode(FlowLoweringCtx &c) const;

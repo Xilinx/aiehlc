@@ -397,9 +397,14 @@ def dmaphop_dealloc_buffer : dmaphopop<"dealloc_buffer"> {
 // dfschedule ops (config.tile_bd / lock_set / channel_enable / channel_start, config.dma_bd ...).
 // Attribute-only ops (attr-dict), read and validated by pass/dataflowplan with errors at the op's
 // location, then erased before the blueprint.
-class dmaphop_PlanOp<string mnemonic, string sum> : dmaphopop<mnemonic> {
+// `lowered { builtin.module ... }` (optional, at most one plan op of a module): a lowered override region
+// (pass/program/programlowered.h): the kernel's dfschedule host module written by hand; the build takes it instead
+// of the host module it derives (DataflowPlanToDfschedule ... DfscheduleExternPass) and checks it as an
+// AIEHLC_DFSCHEDULE_IR_IN edit. Empty: not printed.
+class dmaphop_PlanOp<string mnemonic, string sum> : dmaphopop<mnemonic, [NoTerminator, IsolatedFromAbove]> {
   let summary = sum;
-  let assemblyFormat = "attr-dict";
+  let regions = (region MaxSizedRegion<1>:$lowered);
+  let assemblyFormat = "attr-dict (`lowered` custom<LoweredRegion>($lowered)^)?";
 }
 def dmaphop_plan : dmaphop_PlanOp<"plan",
   "Plan header: replaced / shared kernel args, persistent launch, BD write-once">;
@@ -409,5 +414,37 @@ def dmaphop_plan_stream : dmaphop_PlanOp<"plan_stream",
   "One shared operand's stream: staging, ring, residency, chunk geometry, host mesh rows">;
 def dmaphop_plan_resources : dmaphop_PlanOp<"plan_resources",
   "Pinned DMA-program resources (BD / lock ids, buffer addresses), as read back from the dfschedule program">;
+
+// --- 10. Escape hatch: declared external calls (tutorial/understandcompiler/escapehatch.md, plan phase 6) ---
+// The same four fields as dfschedule.extern_decl / extern_call (desc, claims, needs, callee + args + site), at the
+// dmaphop level. Taken out of the module where the dmaphop IR is read back (AIEHLC_DMAPHOP_IR_IN), kept in the
+// dmaphop dumps, lowered to the dfschedule ops of the same name: DfscheduleExternPass places and checks them (a
+// refusal names the line of the dmaphop IR file). No tile values here: a call passes literal arguments only.
+def dmaphop_ExternDeclOp : dmaphopop<"extern_decl", [Symbol, SymbolName, AiehlcPublicSymbol, NoTerminator, SingleBlock]> {
+  let summary = "Declare an external operation at the dmaphop level (lowered to dfschedule.extern_decl)";
+  let arguments = (ins
+    SymbolNameAttr:$sym_name,
+    StrAttr:$callee,
+    DefaultValuedAttr<StrAttr, "\"host\"">:$site,
+    UnitAttr:$dev,
+    DefaultValuedAttr<I32Attr, "0">:$n_operands,
+    DefaultValuedAttr<I32Attr, "0">:$n_args,
+    OptionalAttr<ArrayAttr>:$claims,
+    OptionalAttr<ArrayAttr>:$needs,
+    OptionalAttr<StrAttr>:$desc
+  );
+  let regions = (region AnyRegion:$reference);
+  let assemblyFormat = "$sym_name attr-dict-with-keyword $reference";
+}
+def dmaphop_ExternCallOp : dmaphopop<"extern_call"> {
+  let summary = "Call a declared external operation of the dmaphop level (lowered to dfschedule.extern_call)";
+  let arguments = (ins
+    FlatSymbolRefAttr:$decl,
+    OptionalAttr<ArrayAttr>:$args,
+    OptionalAttr<StrAttr>:$at,
+    OptionalAttr<StrAttr>:$note
+  );
+  let assemblyFormat = "$decl `(` `)` attr-dict";
+}
 
 #endif // DMAPHOP_OPS

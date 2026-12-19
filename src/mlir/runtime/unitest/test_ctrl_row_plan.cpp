@@ -12,6 +12,8 @@ acr_rc acr_plan_chain(acr_oplist *, acr_portbook *, uint8_t row, uint8_t col_lo,
 acr_rc acr_plan_row_add(acr_state *, acr_oplist *, acr_portbook *, uint8_t shim_col, uint8_t row, uint8_t col_lo,
                         uint8_t col_hi, uint8_t ctrl_id, int is_top);
 acr_rc acr_plan_return_chain(acr_oplist *, acr_portbook *, uint8_t row, uint8_t col_lo, uint8_t col_hi, int is_top);
+uint8_t acr_shim_row_id(uint8_t k);
+acr_rc acr_plan_shim_row(acr_oplist *fwd, acr_oplist *ret, acr_portbook *b, uint8_t col_lo, uint8_t col_hi);
 }
 
 static int count_kind(const acr_oplist *o, acr_op_kind k) {
@@ -418,10 +420,139 @@ static int test_is_ret_tagging() {
     return 0;
 }
 
+static int test_shim_row() {
+    static acr_oplist fwd, ret;
+    static acr_portbook b = {};
+    fwd.n = ret.n = 0;
+    const uint8_t lo = 1, hi = 5;
+    assert(acr_plan_shim_row(&fwd, &ret, &b, lo, hi) == ACR_OK);
+    for (uint8_t k = 0; k <= hi - lo; k++) {
+        uint8_t id = acr_shim_row_id(k);
+        for (uint8_t c = lo; c <= hi; c++) {
+            int own = 0, east = 0;
+            for (int i = 0; i < fwd.n; i++) {
+                const acr_op *op = &fwd.ops[i];
+                if (op->kind != ACR_OP_SLOT || op->col != c || op->row != 0 || ((id ^ op->pkt_id) & op->mask))
+                    continue;
+                own += op->msel == ACR_SHIMROW_MSEL_OWN;
+                east += op->msel == ACR_SHIMROW_MSEL_FWD;
+            }
+            assert(own + east == 1);
+            assert(own == (c == lo + k));
+            if (own)
+                break;
+        }
+    }
+    for (uint8_t c = lo; c <= hi; c++) {
+        assert(count_master(&fwd, c, ACR_CTRL) == 1);
+        assert(count_master(&fwd, c, ACR_EAST) == (c < hi));
+        assert(count_master(&ret, c, ACR_WEST) == 1);
+        assert(count_slots(&ret, c) == 1 + (c < hi));
+    }
+    for (int i = 0; i < fwd.n; i++)
+        assert(!fwd.ops[i].is_ret && fwd.ops[i].row == 0);
+    for (int i = 0; i < ret.n; i++)
+        assert(ret.ops[i].is_ret && ret.ops[i].row == 0);
+    acr_oplist again = {};
+    acr_oplist again_ret = {};
+    assert(acr_plan_shim_row(&again, &again_ret, &b, lo, hi) == ACR_ERR_PORT_CONFLICT);
+    assert(acr_plan_shim_row(&again, &again_ret, &b, 1, 6) == ACR_ERR_BOUNDS);
+    return 0;
+}
+
+// A chain WEST of the spine column (control lane 1) is the mirror image of the chain east of it, on the second
+// vertical port pair and, on the spine column, on its own arbiters.
+static acr_port mirror_port(acr_port p) { return p == ACR_WEST ? ACR_EAST : p == ACR_EAST ? ACR_WEST : p; }
+static bool vertical(acr_port p) { return p == ACR_NORTH || p == ACR_SOUTH; }
+
+static int plan_rows(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t shim, uint8_t lo, uint8_t hi) {
+    for (uint8_t row = 3; row <= 6; row++)
+        if (acr_plan_row_add(s, o, b, shim, row, lo, hi, 1, row == 6) != ACR_OK)
+            return 1;
+    return 0;
+}
+
+static int test_west_of_spine_mirror() {
+    assert(acr_chain_lane(4, 5, 8) == RT_RES_LANE_EAST && acr_chain_lane(4, 4, 8) == RT_RES_LANE_EAST);
+    assert(acr_chain_lane(4, 0, 3) == RT_RES_LANE_WEST);
+    assert(acr_chain_lane(4, 0, 4) == -1 && acr_chain_lane(4, 3, 5) == -1);
+    static acr_state se, sw;
+    static acr_portbook be, bw;
+    static acr_oplist oe, ow;
+    se = {}, sw = {}, be = {}, bw = {}, oe.n = ow.n = 0;
+    assert(plan_rows(&se, &oe, &be, 0, 1, 4) == 0); // spine 0, mesh 1..4 (today's instance)
+    assert(plan_rows(&sw, &ow, &bw, 4, 0, 3) == 0); // spine 4, mesh 0..3 (the mirrored instance)
+    assert(se.lane == RT_RES_LANE_EAST && sw.lane == RT_RES_LANE_WEST && se.nrows == 4 && sw.nrows == 4);
+    assert(oe.n == ow.n && oe.n > 0);
+    for (int i = 0; i < oe.n; i++) {
+        const acr_op *e = &oe.ops[i], *w = &ow.ops[i];
+        const bool slave = e->kind != ACR_OP_MASTER_EN, master = e->kind == ACR_OP_MASTER_EN || e->kind == ACR_OP_CCT;
+        assert(w->kind == e->kind && w->row == e->row && w->col == 4 - e->col);
+        assert(w->slot == e->slot && w->pkt_id == e->pkt_id && w->mask == e->mask && w->msel == e->msel);
+        assert(w->mselen == e->mselen && w->keep_header == e->keep_header && w->is_ret == e->is_ret);
+        if (slave) {
+            assert(w->sport == mirror_port(e->sport) && e->sidx == 0);
+            assert(w->sidx == (vertical(e->sport) ? RT_RES_LANE_WEST : 0));
+        }
+        if (master) {
+            assert(w->mport == mirror_port(e->mport) && e->midx == 0);
+            assert(w->midx == (vertical(e->mport) ? RT_RES_LANE_WEST : 0));
+        }
+        if (e->kind == ACR_OP_SLOT || e->kind == ACR_OP_MASTER_EN)
+            assert(w->arbiter == e->arbiter + (w->col == 4 ? RT_RES_LANE_ARB_STEP : 0));
+    }
+    // the head forwards WEST and takes the merged responses from the WEST; nothing leaves the partition eastwards
+    assert(master_mselen(&ow, 4, ACR_WEST) == 0xB && count_master(&ow, 4, ACR_EAST) == 0);
+    assert(count_master(&ow, 4, ACR_CTRL) == 0); // the spine column is not a target
+    assert(master_mselen(&ow, 0, ACR_EAST) == 0x3 && count_master(&ow, 0, ACR_WEST) == 0);
+
+    // one fabric is on one side of its spine; the spine column inside a chain is refused
+    acr_oplist o2 = {};
+    assert(acr_plan_row_add(&sw, &o2, &bw, 4, 7, 5, 8, 1, 1) == ACR_ERR_BOUNDS);
+    assert(acr_plan_row_add(&se, &o2, &be, 5, 7, 1, 4, 1, 1) == ACR_ERR_BOUNDS);
+    acr_state s3 = {};
+    acr_portbook b3 = {};
+    assert(acr_plan_row_add(&s3, &o2, &b3, 4, 3, 2, 6, 1, 1) == ACR_ERR_BOUNDS && o2.n == 0);
+    return 0;
+}
+
+// Two fabrics share spine column 4: mesh 0..3 west of it (lane 1) and mesh 5..8 east of it (lane 0). No stream
+// port is programmed by both, and on the tiles they share their arbiters are disjoint.
+static int test_two_fabrics_share_spine() {
+    static acr_state se, sw;
+    static acr_portbook be, bw;
+    static acr_oplist oe, ow;
+    se = {}, sw = {}, be = {}, bw = {}, oe.n = ow.n = 0;
+    assert(plan_rows(&sw, &ow, &bw, 4, 0, 3) == 0 && plan_rows(&se, &oe, &be, 4, 5, 8) == 0);
+    int shared_tiles = 0;
+    for (int i = 0; i < ow.n; i++) {
+        const acr_op *w = &ow.ops[i];
+        assert(w->col <= 4);
+        for (int j = 0; j < oe.n; j++) {
+            const acr_op *e = &oe.ops[j];
+            assert(e->col >= 4);
+            if (e->col != w->col || e->row != w->row)
+                continue;
+            shared_tiles++;
+            const bool ws = w->kind != ACR_OP_MASTER_EN, wm = w->kind == ACR_OP_MASTER_EN || w->kind == ACR_OP_CCT;
+            const bool es = e->kind != ACR_OP_MASTER_EN, em = e->kind == ACR_OP_MASTER_EN || e->kind == ACR_OP_CCT;
+            assert(!(ws && es && w->sport == e->sport && w->sidx == e->sidx)); // a slave port of both
+            assert(!(wm && em && w->mport == e->mport && w->midx == e->midx)); // a master port of both
+            const bool wa = w->kind == ACR_OP_SLOT || w->kind == ACR_OP_MASTER_EN;
+            const bool ea = e->kind == ACR_OP_SLOT || e->kind == ACR_OP_MASTER_EN;
+            assert(!(wa && ea && w->arbiter == e->arbiter));
+        }
+    }
+    assert(shared_tiles > 0);
+    for (int i = 0; i < ow.n; i++) // lane 1 stays inside the tile's budget: arbiters 0..7, vertical index 0..1
+        assert(ow.ops[i].arbiter <= 7 && ow.ops[i].sidx <= 1 && ow.ops[i].midx <= 1);
+    return 0;
+}
+
 int main() {
     if (test_book() || test_slot_classes() || test_east_forward() || test_forward_slot_table() || test_return_chain() ||
         test_spine_reuse() || test_shared_head_fanout() || test_top_head_no_north_climb() || test_relay_head() ||
-        test_is_ret_tagging())
+        test_is_ret_tagging() || test_shim_row() || test_west_of_spine_mirror() || test_two_fabrics_share_spine())
         return 1;
     printf("PASS\n");
     return 0;

@@ -48,7 +48,7 @@ def test_file_is_canonical_and_complete(path, layers, proof):
 
 def test_r18_residual_add_and_fused_downsample():
     net = net_json.load(str(R18))
-    assert net.plan_env() == {"R18_FUSE_DS": "1"}
+    assert net.plan_env() == {"R18_FUSE_DS": "1", "R18_C3W": "2,3,4,5,8,9,10"}
     L = net.layers
     # layer 3: conv2 of the first block; its addend is the max pool's tensor (the block input)
     assert L[3]["inputs"] == [{"tensor": 2, "plane": 0}, {"tensor": 1, "plane": 0, "role": "add"}]

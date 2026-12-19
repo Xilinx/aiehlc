@@ -14,6 +14,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 
@@ -401,6 +402,7 @@ class Analyzer {
   private:
     const std::string &src_;
     const TraceKernel &k_;
+    mutable long bodyLine_ = -1; // newlines in front of the kernel body (lineOf), counted on first use
     int rows_, cols_;
     std::string srcName_;
     std::vector<Tok> t_;
@@ -436,9 +438,15 @@ class Analyzer {
         static const std::string none;
         return i >= 0 && i < n() ? t_[i].s : none;
     }
+    // The line of a token. The lines in front of the kernel body are counted once (a token is at or behind
+    // bodyOpen): the count from the start of a whole-program text per token was 45 s of a 465-kernel front end.
     int lineOf(long tok) const {
         size_t off = tok >= 0 && tok < n() ? t_[tok].off : 0;
-        return 1 + (int)std::count(src_.begin(), src_.begin() + off, '\n');
+        if (off < k_.bodyOpen || k_.bodyOpen > src_.size())
+            return 1 + (int)std::count(src_.begin(), src_.begin() + off, '\n');
+        if (bodyLine_ < 0)
+            bodyLine_ = (long)std::count(src_.begin(), src_.begin() + k_.bodyOpen, '\n');
+        return 1 + (int)(bodyLine_ + std::count(src_.begin() + k_.bodyOpen, src_.begin() + off, '\n'));
     }
     std::string textOf(long b, long e) const;
     Node parse(long b, long e, long zero = -1) const { return ExprParser(t_, b, e, zero).parse(); }
@@ -449,6 +457,7 @@ class Analyzer {
     std::vector<std::pair<long, long>> splitArgs(long open) const;
 
     void parseMacros(const std::string &prelude);
+    void parseMacrosText(const std::string &prelude);
     void scanDecls();
     void addDeclarators(long name, long end);
     void addPtrDecl(long name, const std::string &type);
@@ -558,7 +567,8 @@ std::vector<std::pair<long, long>> Analyzer::splitArgs(long open) const {
 }
 
 void Analyzer::build(const std::string &prelude) {
-    std::string blank = sourceBlankComments(src_);
+    // (only the body is read; tokenize looks at most two characters past its end for a 3-character operator)
+    std::string blank = sourceBlankCommentsPrefix(src_, k_.bodyClose + 3);
     t_ = tokenize(blank, k_.bodyOpen, k_.bodyClose + 1);
     match_.assign(n(), -1);
     std::vector<long> st;
@@ -588,6 +598,30 @@ void Analyzer::build(const std::string &prelude) {
 // `struct T { int f0, f1, ...; };` + `static constexpr T var = {v0, v1, ...};`
 // become the constants `var.f0`, `var.f1`, ...
 void Analyzer::parseMacros(const std::string &prelude) {
+    // The definitions of the last prelude are kept: the kernels of a program are analysed one after the other
+    // with the same prelude (the program's #define list, 30 000 lines for 465 kernels: 70 s of tokenizing).
+    // They depend on the prelude's text only, and this runs first on an empty table (build()).
+    static std::mutex mu;
+    static std::string memoPrelude;
+    static std::vector<Def> memoDefs;
+    static bool memoValid = false;
+    const bool fresh = defs_.empty() && defByName_.empty();
+    if (fresh) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (memoValid && memoPrelude == prelude) {
+            defs_ = memoDefs;
+            for (size_t i = 0; i < defs_.size(); i++)
+                defByName_.insert({defs_[i].name, (int)i});
+            return;
+        }
+    }
+    parseMacrosText(prelude);
+    if (fresh) {
+        std::lock_guard<std::mutex> lock(mu);
+        memoPrelude = prelude, memoDefs = defs_, memoValid = true;
+    }
+}
+void Analyzer::parseMacrosText(const std::string &prelude) {
     std::map<std::string, std::vector<std::string>> fields;
     auto addDef = [&](const std::string &name, const Node &expr, const std::string &text) {
         Def d;
@@ -1013,6 +1047,10 @@ void Analyzer::scanUnmodelled() {
     for (long i = 1; i + 1 < n(); i++) {
         if (t_[i].kind != 'i' || declNames_.count(i) || consumed_.count(i) || s(i - 1) == "." || s(i - 1) == "->" ||
             isAssignOp(s(i + 1)) || findPtr(t_[i].s, i) < 0)
+            continue;
+        // aie::launch_header(block): the block's last 64 bytes, inside it by construction (the kernel analysis
+        // places the header there and checks the block holds it)
+        if (i >= 2 && s(i - 1) == "(" && s(i - 2) == "launch_header" && s(i + 1) == ")")
             continue;
         long b = i;
         while (b > 0 && s(b - 1) != ";" && s(b - 1) != "{" && s(b - 1) != "}")

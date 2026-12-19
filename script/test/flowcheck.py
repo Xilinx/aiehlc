@@ -17,6 +17,18 @@ Routing : routing.cc stream-switch programming, simulated: circuit connections,
           neighbour links (master NORTH i -> slave SOUTH i of the tile above, ...).
 Host    : host.cc "Create IO" comments: a DMA IO on the producer / consumer shim
           tile and channel of every flow.
+A push whose producer is a MemTile (resident_mt, mtchain) starts at that MemTile's
+DMA slave (its MM2S channel); it has no shim IO.
+
+Resident: residentroutes.json (written next to routing.cc when the dataflow plan's
+          residency moved routes, planresident.h residentRouteFactsJson): a
+          resident input / kept operand starts at the MemTile's MM2S channel
+          instead of the shim (a transit input: the shim stream ends at the
+          MemTile's S2MM capture channel, the MemTile feeds the consumers), a
+          resident output ends at the MemTile's S2MM channel. The provenance map
+          keeps the shim ends; without this file those routes read as missing.
+          In program scope (multi-kernel) routing.cc, the map and this file are
+          the LAST kernel's (routing() + every kernel's routing_<k>.inc).
 
 A flow passes when the endpoints its data reaches are exactly its consumers, no
 other flow reaches them, and host.cc has the shim IO. Exit 0 = consistent.
@@ -55,6 +67,7 @@ class Switches:
         self.pkt_master = defaultdict(list)  # (c,r) -> [(mstT, mstI, arbiter, mselEn)]
         self.shim_in = set()                 # (c, port): shim DMA -> stream mux
         self.shim_out = set()                # (c, port): stream -> shim DMA demux
+        self.pl_in = set()                   # (c, port): PL -> AIE interface (XAie_PlToAieIntfEnable)
         for line in text.splitlines():
             m = re.search(rf"XAie_StrmConnCctEnable\(\w+, {LOC}, (\w+), (\d+), (\w+), (\d+)\)", line)
             if m:
@@ -74,6 +87,10 @@ class Switches:
             m = re.search(rf"XAie_StrmPktSwMstrPortEnable\(\w+, {LOC}, (\w+), (\d+), \w+, (\d+), (\d+)\)", line)
             if m:
                 self.pkt_master[(int(m[1]), int(m[2]))].append((m[3], int(m[4]), int(m[5]), int(m[6])))
+                continue
+            m = re.search(rf"XAie_PlToAieIntfEnable\(\w+, {LOC}, (\d+),", line)
+            if m:
+                self.pl_in.add((int(m[1]), int(m[3])))
                 continue
             m = re.search(rf"XAie_EnableShimDmaToAieStrmPort\(\w+, {LOC}, (\d+)\)", line)
             if m:
@@ -129,6 +146,33 @@ def host_ios(text):
     return ios
 
 
+def resident_cuts(wl):
+    """residentroutes.json: (col, shim channel, "mm2s" | "s2mm") -> the cut (row, mem_ch, cap_ch); the kernel."""
+    f = wl / "residentroutes.json"
+    if not f.is_file():
+        return {}, None
+    d = json.loads(f.read_text())
+    return {(c["col"], c["shim_ch"], c["dir"]): c for c in d.get("cuts", [])}, d.get("kernel")
+
+
+def shim_source(fid, sw, c, ch, port, cut, want, s2mm_port_to_ch, errors):
+    """The sources of a push from shim (c,0) MM2S ch: the shim itself, or with a resident cut the MemTile's MM2S
+    channel (and for a transit input the shim stream to the MemTile's capture channel)."""
+    if cut is None or cut["cap_ch"] >= 0:
+        if (c, port) not in sw.shim_in:
+            errors.append(f"{fid}: shim ({c},0) MM2S ch{ch} -> SOUTH {port} is not enabled in routing.cc")
+    if cut is None:
+        got, notes = sw.deliver((c, 0, "SOUTH", port), None, s2mm_port_to_ch)
+        return [(f"shim({c},0).mm2s{ch}", got, notes, want)]
+    r, m = cut["row"], cut["mem_ch"]
+    got, notes = sw.deliver((c, r, "DMA", m), None, s2mm_port_to_ch)
+    out = [(f"mem({c},{r}).mm2s{m} (resident, for shim ({c},0) ch{ch})", got, notes, want)]
+    if cut["cap_ch"] >= 0:  # transit: the shim's stream ends at the MemTile's capture channel
+        got, notes = sw.deliver((c, 0, "SOUTH", port), None, s2mm_port_to_ch)
+        out.append((f"shim({c},0).mm2s{ch} (transit)", got, notes, {("core", c, r, cut["cap_ch"])}))
+    return out
+
+
 def check(worklocal):
     wl = Path(worklocal)
     prov = json.loads((wl / "dmaphopprovenacemap.json").read_text())
@@ -138,6 +182,8 @@ def check(worklocal):
     s2mm_port_to_ch = {p: ch for ch, p in s2mm.items()}
     errors, flows, owner = [], [], defaultdict(list)
     replaced = []
+    cuts, kernel = resident_cuts(wl)
+    used = set()
     for path in prov["communication_paths"]:
         fid = path["id"]
         if "plan_replaced" in path:  # realized by the dataflow plan; its routes are checked below
@@ -145,28 +191,35 @@ def check(worklocal):
             continue
         st = {s["role"]: s for s in path["stages"]}
         prod, cons = st["producer"], st["consumer"]
-        if path["direction"] == "push":
+        if path["direction"] == "push" and prod["tile"].get("type") == "mem":
+            # a MemTile-resident producer (resident_mt, mtchain): its MM2S channel is the
+            # switch's DMA slave of that MemTile; no shim IO
+            c, r, ch = prod["tile"]["col"], prod["tile"]["row"], prod["channel"]
+            want = {("core", t["col"], t["row"], t["dma_port"]) for t in cons["tiles"]}
+            got, notes = sw.deliver((c, r, "DMA", ch), None, s2mm_port_to_ch)
+            sources = [(f"mem({c},{r}).mm2s{ch}", got, notes, want)]
+        elif path["direction"] == "push":
             c, ch = prod["tile"]["col"], prod["channel"]
             want = {("core", t["col"], t["row"], t["dma_port"]) for t in cons["tiles"]}
-            port = mm2s.get(ch)
-            if (c, port) not in sw.shim_in:
-                errors.append(f"{fid}: shim ({c},0) MM2S ch{ch} -> SOUTH {port} is not enabled in routing.cc")
             if (c, 0, ch, "MM2S") not in ios:
                 errors.append(f"{fid}: host.cc creates no MM2S IO on shim ({c},0) ch{ch}")
-            got, notes = sw.deliver((c, 0, "SOUTH", port), None, s2mm_port_to_ch)
-            sources = [(f"shim({c},0).mm2s{ch}", got, notes)]
+            cut = cuts.get((c, ch, "mm2s"))
+            used.add((c, ch, "mm2s")) if cut else None
+            sources = shim_source(fid, sw, c, ch, mm2s.get(ch), cut, want, s2mm_port_to_ch, errors)
         else:
             c, ch = cons["tile"]["col"], cons["channel"]
-            want = {("shim", c, ch)}
-            if (c, s2mm.get(ch)) not in sw.shim_out:
+            cut = cuts.get((c, ch, "s2mm"))
+            want = {("shim", c, ch)} if cut is None else {("core", c, cut["row"], cut["mem_ch"])}  # (MemTile S2MM)
+            if cut is None and (c, s2mm.get(ch)) not in sw.shim_out:
                 errors.append(f"{fid}: SOUTH {s2mm.get(ch)} -> shim ({c},0) S2MM ch{ch} is not enabled in routing.cc")
+            used.add((c, ch, "s2mm")) if cut else None
             if (c, 0, ch, "S2MM") not in ios:
                 errors.append(f"{fid}: host.cc creates no S2MM IO on shim ({c},0) ch{ch}")
             sources = []
             for t in prod["tiles"]:
                 got, notes = sw.deliver((t["col"], t["row"], "DMA", t["dma_port"]), t.get("pkt_id"), s2mm_port_to_ch)
-                sources.append((f"core({t['col']},{t['row']}).mm2s{t['dma_port']}", got, notes))
-        for name, got, notes in sources:
+                sources.append((f"core({t['col']},{t['row']}).mm2s{t['dma_port']}", got, notes, want))
+        for name, got, notes, want in sources:
             for n in sorted(set(notes)):
                 errors.append(f"{fid} from {name}: {n}")
             for e in got:
@@ -177,31 +230,44 @@ def check(worklocal):
             if extra:
                 errors.append(f"{fid} from {name}: also reaches {sorted(extra)}")
         flows.append({"id": fid, "direction": path["direction"], "want": sorted(map(list, want)),
-                      "reached": sorted({tuple(e) for _, g, _ in sources for e in g})})
+                      "reached": sorted({tuple(e) for _, g, _, _ in sources for e in g})})
     for i, r in enumerate(prov.get("plan_routes", [])):  # dmaphop.plan_route: the plan's own nets
         fid = f"plan_route_{i}"
         c, row, ch = r["src_col"], r["src_row"], r["src_ch"]
         want = {("core", *map(int, d.split(","))) for d in r["dsts"].split()}
-        if r["src_kind"] == "shim":
-            port = mm2s.get(ch)
-            if (c, port) not in sw.shim_in:
-                errors.append(f"{fid}: shim ({c},0) MM2S ch{ch} -> SOUTH {port} is not enabled in routing.cc")
-            got, notes = sw.deliver((c, 0, "SOUTH", port), None, s2mm_port_to_ch)
+        pl = r.get("src_pl", -1)
+        if r["src_kind"] == "shim" and pl >= 0:  # PLIO: the PDI's PL mover enters on the shim's PL port `pl`
+            if (c, pl) not in sw.pl_in:
+                errors.append(f"{fid}: PL port {pl} of shim ({c},0) is not enabled in routing.cc")
+            got, notes = sw.deliver((c, 0, "SOUTH", pl), None, s2mm_port_to_ch)
+            sources = [(f"({c},{row}) pl{pl}", got, notes, want)]
+        elif r["src_kind"] == "shim":
+            cut = cuts.get((c, ch, "mm2s"))
+            used.add((c, ch, "mm2s")) if cut else None
+            sources = shim_source(fid, sw, c, ch, mm2s.get(ch), cut, want, s2mm_port_to_ch, errors)
+            if cut is None:  # (the name of a plain plan route as before)
+                sources = [(f"({c},{row}) ch{ch}",) + sources[0][1:]]
         else:
             got, notes = sw.deliver((c, row, "DMA", ch), None, s2mm_port_to_ch)
-        for n in sorted(set(notes)):
-            errors.append(f"{fid}: {n}")
-        for e in got:
-            owner[e].append(fid)
-        if want - got:
-            errors.append(f"{fid} from ({c},{row}) ch{ch}: does not reach {sorted(want - got)}")
-        if got - want:
-            errors.append(f"{fid} from ({c},{row}) ch{ch}: also reaches {sorted(got - want)}")
-        flows.append({"id": fid, "direction": "plan", "want": sorted(map(list, want)), "reached": sorted(got)})
+            sources = [(f"({c},{row}) ch{ch}", got, notes, want)]
+        for name, got, notes, w in sources:
+            for n in sorted(set(notes)):
+                errors.append(f"{fid}: {n}")
+            for e in got:
+                owner[e].append(fid)
+            if w - got:
+                errors.append(f"{fid} from {name}: does not reach {sorted(w - got)}")
+            if got - w:
+                errors.append(f"{fid} from {name}: also reaches {sorted(got - w)}")
+        flows.append({"id": fid, "direction": "plan", "want": sorted(map(list, want)),
+                      "reached": sorted({tuple(e) for _, g, _, _ in sources for e in g})})
     for e, fids in owner.items():
         if len(set(fids)) > 1:
             errors.append(f"{e} is reached by several flows: {sorted(set(fids))}")
-    return {"ok": not errors, "errors": errors, "flows": flows, "plan_replaced": replaced}
+    for k in sorted(set(cuts) - used):  # a cut route no flow of the map names: the facts and the map disagree
+        errors.append(f"residentroutes.json: the {k[2].upper()} cut of shim ({k[0]},0) ch{k[1]} belongs to no flow")
+    return {"ok": not errors, "errors": errors, "flows": flows, "plan_replaced": replaced,
+            "resident": len(used), "kernel": kernel}
 
 
 def main():
@@ -216,6 +282,8 @@ def main():
         for e in r["errors"]:
             print("FLOWCHECK ERROR:", e)
         extra = f", {len(r['plan_replaced'])} replaced by the dataflow plan" if r["plan_replaced"] else ""
+        if r["kernel"] is not None:
+            extra += f", {r['resident']} through a MemTile (residency, residentroutes.json; kernel {r['kernel']})"
         print(f"flowcheck: {'OK' if r['ok'] else 'FAIL'} -- {len(r['flows'])} flows{extra}, {len(r['errors'])} error(s)")
     return 0 if r["ok"] else 1
 

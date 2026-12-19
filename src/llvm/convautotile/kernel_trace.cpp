@@ -6,20 +6,27 @@
  ******************************************************************************/
 #include "kernel_trace.h"
 #include "conv_desugar.h"
+#include "kernel_scope.h"
 #include "kernel_static.h"
 #include "trace_routing.h"
 #include "text_cond.h"
+#include "trace_cache.h"
+#include "fe_text.h"
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/wait.h>
 #include <fstream>
+#include "block_io_names.h"
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -84,11 +91,15 @@ std::vector<std::string> splitTop(const std::string &s) {
 }
 
 int elemBytesOf(const std::string &windowType) {
-    // "float16" before "float": a float16 / bfloat16 window is 16-bit, a float window 32-bit
-    if (windowType.find("int16") != std::string::npos || windowType.find("float16") != std::string::npos)
+    // most specific first: "cint16" contains "int16", "bfloat16" contains "float"
+    if (windowType.find("cint32") != std::string::npos || windowType.find("cfloat") != std::string::npos)
+        return 8;
+    if (windowType.find("cint16") != std::string::npos)
+        return 4;
+    if (windowType.find("int16") != std::string::npos || windowType.find("bfloat16") != std::string::npos ||
+        windowType.find("float16") != std::string::npos)
         return 2;
-    if (windowType.find("int32") != std::string::npos || windowType.find("float") != std::string::npos ||
-        windowType.find("cint16") != std::string::npos)
+    if (windowType.find("int32") != std::string::npos || windowType.find("float") != std::string::npos)
         return 4;
     return 1;
 }
@@ -230,9 +241,9 @@ std::vector<TraceKernel> findKernels(const std::string &src, const std::map<std:
 
 // The #define lines of the .cc itself (what the kernel TU sees), with the preprocessor conditionals around
 // them -- a `#ifndef X` / `#define X default` / `#endif` keeps a value an including file set first.
+// Directives are recognised on the comment-blanked text, so a `#ifndef` inside a comment is not copied.
 std::string sourceDefines(const std::string &src) {
-    std::istringstream is(src), bis(blankComments(src));
-    std::string line, bline, out;
+    std::string out;
     bool cont = false;
     auto starts = [](const std::string &t, const char *d) {
         if (t.empty() || t[0] != '#')
@@ -241,14 +252,38 @@ std::string sourceDefines(const std::string &src) {
         return p != std::string::npos && t.compare(p, strlen(d), d) == 0 &&
                (p + strlen(d) == t.size() || !isalnum((unsigned char)t[p + strlen(d)]));
     };
-    while (std::getline(is, line) && std::getline(bis, bline)) {
+    auto keep = [&](const std::string &line, const std::string &bline) {
         std::string t = trim(bline);
         if (cont || starts(t, "define") || starts(t, "if") || starts(t, "ifdef") || starts(t, "ifndef") ||
             starts(t, "elif") || starts(t, "else") || starts(t, "endif")) {
             out += line + "\n";
             cont = !bline.empty() && bline.back() == '\\';
         }
+    };
+    if (sourceMemoEnabled()) {
+        // The same lines without a copy of each of them: the kernel analysis asks once or twice per kernel for
+        // the defines of a whole-program text (400 000 lines; 85 s of a 465-kernel front end). A line that is
+        // not a continuation and whose blanked form does not begin with `#` is never kept (starts() is false
+        // for every directive), so only the others are looked at. The blanked text has the source's line
+        // breaks (blankComments keeps every newline).
+        const std::string blank = blankComments(src);
+        const size_t n = std::min(src.size(), blank.size());
+        for (size_t ls = 0; ls < n;) {
+            size_t le = src.find('\n', ls);
+            le = le == std::string::npos || le > n ? n : le;
+            size_t f = ls;
+            while (f < le && (blank[f] == ' ' || blank[f] == '\t' || blank[f] == '\r'))
+                f++;
+            if (cont || (f < le && blank[f] == '#'))
+                keep(src.substr(ls, le - ls), blank.substr(ls, le - ls));
+            ls = le + 1;
+        }
+        return out;
     }
+    std::istringstream is(src), bis(blankComments(src));
+    std::string line, bline;
+    while (std::getline(is, line) && std::getline(bis, bline))
+        keep(line, bline);
     return out;
 }
 
@@ -272,6 +307,8 @@ struct Port { const char *name; int rank; int dim[4]; int eb; int out; std::dequ
               std::deque<int> live_line; };
 static FILE *g_out;
 static int g_p0, g_p1, g_rows, g_cols, g_seed, g_pp;
+static unsigned g_mode, g_valid = 0x7fffffffu; // the launch header this run writes ({.header = true} blocks)
+static std::map<void *, long> g_hdr; // blocks loaded with {.header = true}: where their launch header starts
 static int g_line; // source line of the block call being checked (#line maps it to the user's file)
 static std::map<void *, int> g_lead; // bytes in front of each block (its alignment lead, ASan-poisoned)
 // A block: converts to the pointer the kernel assigns it to; part(i) = rows [i R / n, (i + 1) R / n) of a
@@ -290,12 +327,24 @@ enum class pad_value { none, zero };
 // stream in ONE core's memory that its neighbours read; share::broadcast multicasts one stream per
 // mesh row to every core of the row (each takes its own copy); .stage stages it through a MemTile
 // (memtile_ring: a FIFO ring of .ring buffers); .keep = true loads it on the first launch only.
+// .via = io::plio: the input comes through the PDI's PL data movers (routing io = "plio", plan H11), io::gmio
+// through the shim DMA; not given: the build's default (AIEHLC_PLAN_PL_ARG).
 enum class share { none, neighbor, broadcast };
 enum class stage { none, memtile, memtile_ring };
+enum class io { none, gmio, plio };
 struct load_opts { int reuse = 0; pad_value pad = pad_value::none; int depth = 0; bool resident = false;
                    int tile[2] = {0, 0}; aie::share share = aie::share::none; aie::stage stage = aie::stage::none;
-                   int ring = 0; bool keep = false; int parts = 0; int align = 0; };
+                   int ring = 0; bool keep = false; int parts = 0; int align = 0; bool header = false;
+                   int modes = 0; aie::io via = aie::io::none; };
 using store_opts = load_opts;
+// The launch header ({.header = true}): the first AIE_LAUNCH_HEADER_BYTES of the block, written by the host
+// for every launch (aiehlc_plan.h: aiehlc_launch_header_*). mode selects one of the kernel's {.modes = n}
+// functions, valid how much of a fixed-size launch carries data, arg[] the rest.
+#define AIE_LAUNCH_HEADER_BYTES 64
+// The block's first AIE_LAUNCH_HEADER_REGION bytes are the header's (its first 64 used): one shim burst, so a block
+// of whole bursts stays one (aie_block_io.h).
+#define AIE_LAUNCH_HEADER_REGION 1024
+struct launch_hdr { unsigned mode, valid, arg[14]; };
 } // namespace aie
 namespace aiehlc_trace {
 #define AIEHLC_E(port, ...) do { fprintf(g_out, "E %d %d %s %d %d ", g_p0, g_p1, (port).name, (port).n, g_line); \
@@ -307,16 +356,30 @@ static AnyPtr block(Port &p, std::initializer_list<int> off, std::initializer_li
     int o[4] = {0, 0, 0, 0}, s[4] = {0, 0, 0, 0}, ro = 0, rs = 0;
     for (int v : off) { if (ro < 4) o[ro] = v; ro++; }
     for (int v : shape) { if (rs < 4) s[rs] = v; rs++; }
-    fprintf(g_out, "%c %d %d %s %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", st ? 'S' : 'L',
+    fprintf(g_out, "%c %d %d %s %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", st ? 'S' : 'L',
             g_p0, g_p1, p.name, p.n, ro, rs, o[0], o[1], o[2], o[3], s[0], s[1], s[2], s[3], opt.reuse, pad,
             opt.depth, opt.resident ? 1 : 0, opt.tile[0], opt.tile[1], (int)opt.share, (int)opt.stage, opt.ring,
-            opt.keep ? 1 : 0, opt.parts, opt.align, line);
+            opt.keep ? 1 : 0, opt.parts, opt.align, opt.header ? 1 : 0, opt.modes, (int)opt.via, line);
+    if (st && opt.via != aie::io::none)
+        AIEHLC_E(p, "aie::store_buffer takes no .via (the PL data movers feed inputs, DDR -> AIE)");
     if (st && !p.out) AIEHLC_E(p, "aie::store_buffer on an input port");
     if (!st && p.out) AIEHLC_E(p, "aie::load_buffer on an output port");
-    if (st && (opt.share != aie::share::none || opt.stage != aie::stage::none || opt.ring || opt.keep))
-        AIEHLC_E(p, "aie::store_buffer takes no dataflow options (.share / .stage / .ring / .keep)");
+    // {.stage = aie::stage::memtile, .keep = true} on an output: the dataflow plan keeps the core's blocks in its
+    // column's MemTile (one core MM2S -> MemTile S2MM circuit per core, no shim traffic); the host reads them
+    // back with aiehlc_plan_readback after the launch. No other dataflow option on an output.
+    const bool keptOut = st && opt.stage == aie::stage::memtile && opt.keep && opt.share == aie::share::none &&
+                         !opt.ring;
+    if (st && !keptOut && (opt.share != aie::share::none || opt.stage != aie::stage::none || opt.ring || opt.keep))
+        AIEHLC_E(p, "aie::store_buffer takes no dataflow options (.share / .stage / .ring / .keep) except "
+                    "{.stage = aie::stage::memtile, .keep = true} (the output kept in the MemTiles)");
     if (!st && opt.ring < 0)
         AIEHLC_E(p, "{.ring = %d}: a MemTile ring has >= 1 buffers (omit it to let the compiler pick)", opt.ring);
+    if (st && (opt.header || opt.modes))
+        AIEHLC_E(p, "aie::store_buffer takes no launch header (.header / .modes are options of an input)");
+    if (!st && opt.modes && !opt.header)
+        AIEHLC_E(p, "{.modes = %d} needs {.header = true}: the mode comes in the launch header", opt.modes);
+    if (!st && (opt.modes < 0 || opt.modes > 256))
+        AIEHLC_E(p, "{.modes = %d}: 1 .. 256 modes", opt.modes);
     if (st && (opt.reuse || pad || opt.resident || opt.tile[0] || opt.tile[1]))
         AIEHLC_E(p, "aie::store_buffer takes only {.depth}; .reuse / .pad / .resident / .tile are load options");
     if (ro != p.rank || rs != p.rank)
@@ -350,6 +413,16 @@ static AnyPtr block(Port &p, std::initializer_list<int> off, std::initializer_li
     unsigned char *m = (unsigned char *)raw + lead;
     g_lead[m] = lead;
     for (long i = 0; i < bytes; i++) m[i] = (unsigned char)(i * 31 + g_seed * 97 + p.n * 7);
+    if (opt.header && !st) { // the launch header this run stands for: mode / valid of the run, args the data
+        if (bytes < AIE_LAUNCH_HEADER_BYTES)
+            AIEHLC_E(p, "{.header = true} on a %ld B block: the launch header takes its first %d B", bytes,
+                     AIE_LAUNCH_HEADER_BYTES);
+        else {
+            g_hdr[m] = 0;
+            unsigned *h = (unsigned *)m;
+            h[0] = g_mode, h[1] = g_valid;
+        }
+    }
     p.live.push_back(m);
     p.live_line.push_back(line);
     p.n++;
@@ -360,6 +433,7 @@ static AnyPtr block(Port &p, std::initializer_list<int> off, std::initializer_li
 static void unblock(void *m) {
     const int lead = g_lead.count(m) ? g_lead[m] : 32;
     g_lead.erase(m);
+    g_hdr.erase(m);
     void *raw = (unsigned char *)m - lead;
     ASAN_UNPOISON_MEMORY_REGION(raw, lead);
     free(raw);
@@ -398,13 +472,80 @@ inline aiehlc_trace::AnyPtr store_buffer(Port &p, std::initializer_list<int> o, 
 inline void release(Port &p, srcloc at = srcloc::current()) { aiehlc_trace::release(p, 0, (int)at.line()); }
 inline void commit(Port &p, srcloc at = srcloc::current()) { aiehlc_trace::release(p, 1, (int)at.line()); }
 inline int program_id(int a) { return a == 0 ? aiehlc_trace::g_p0 : aiehlc_trace::g_p1; }
+// The launch header of a block loaded with {.header = true} (its first AIE_LAUNCH_HEADER_BYTES).
+inline const launch_hdr &launch_header(const void *block, srcloc at = srcloc::current()) {
+    auto it = aiehlc_trace::g_hdr.find(const_cast<void *>(block));
+    if (it == aiehlc_trace::g_hdr.end()) {
+        static const launch_hdr none{};
+        fprintf(aiehlc_trace::g_out, "E %d %d launch_header 0 %d aie::launch_header on a pointer that is not a "
+                "block loaded with {.header = true} (pass the pointer load_buffer returned)\n",
+                aiehlc_trace::g_p0, aiehlc_trace::g_p1, (int)at.line());
+        return none;
+    }
+    return *(const launch_hdr *)((const unsigned char *)block + it->second);
+}
 inline int num_programs(int a) { return a == 0 ? aiehlc_trace::g_rows : aiehlc_trace::g_cols; }
+// Core-to-core cascade (aie_cascade.h). axis 0: from mesh row pm to pm - 1 (north to south), the head is
+// row num_programs(0) - 1; axis 1: from column pn to pn + 1 (west to east), the head is column 0. Traced as
+// "C p0 p1 __cascade 0 write axis bytes line"; the data is not carried (each core runs alone here), a read
+// fills zeros -- block offsets may not depend on data anyway.
+inline int chain_id(int axis) { return axis == 0 ? aiehlc_trace::g_rows - 1 - aiehlc_trace::g_p0 : aiehlc_trace::g_p1; }
+inline int chain_len(int axis) { return num_programs(axis); }
+// one cascade transfer of `bytes` (the "C" event + its checks); `what` names the call in diagnostics
+inline void cascade_ev_(long bytes, int write, int axis, int line, const char *what) {
+    fprintf(aiehlc_trace::g_out, "C %d %d __cascade 0 %d %d %ld %d\n", aiehlc_trace::g_p0, aiehlc_trace::g_p1, write,
+            axis, bytes, line);
+    auto err = [&](const char *m) {
+        fprintf(aiehlc_trace::g_out, "E %d %d __cascade 0 %d aie::%s: %s\n", aiehlc_trace::g_p0, aiehlc_trace::g_p1,
+                line, what, m);
+    };
+    if (axis != 0 && axis != 1) err("axis must be 0 (mesh rows, north to south) or 1 (mesh columns, west to east)");
+    if (bytes <= 0 || bytes % 64) err("the size must be a positive multiple of 64 bytes (512-bit cascade words)");
+}
+inline void cascade_io_(const void *p, long bytes, int write, int axis, int line) {
+    cascade_ev_(bytes, write, axis, line, write ? "cascade_write" : "cascade_read");
+    auto err = [&](const char *m) {
+        fprintf(aiehlc_trace::g_out, "E %d %d __cascade 0 %d aie::cascade_%s: %s\n", aiehlc_trace::g_p0,
+                aiehlc_trace::g_p1, line, write ? "write" : "read", m);
+    };
+    if ((uintptr_t)p % 64) err("the buffer is not 64-byte aligned (alignas(64), or a block loaded with {.align = 64})");
+    volatile unsigned char sink = 0; // ASan: the whole range must be valid memory
+    for (long i = 0; i < bytes; i++) {
+        if (write) sink ^= ((const unsigned char *)p)[i];
+        else ((unsigned char *)p)[i] = 0;
+    }
+    (void)sink;
+}
+template <typename T> inline void cascade_write(const T *p, int n, int axis = 0, srcloc at = srcloc::current()) {
+    cascade_io_(p, (long)n * (long)sizeof(T), 1, axis, (int)at.line());
+}
+template <typename T> inline void cascade_read(T *p, int n, int axis = 0, srcloc at = srcloc::current()) {
+    cascade_io_(p, (long)n * (long)sizeof(T), 0, axis, (int)at.line());
+}
 } // namespace aie
 static inline unsigned get_coreid() { return ((unsigned)aiehlc_trace::g_p1 << 16) | (unsigned)aiehlc_trace::g_p0; }
 // Vector kernels: the AIE API subset, emulated per element (ASan sees every
 // byte a vector load touches); misaligned vector accesses become diagnostics.
 #define AIEHLC_EMU_REPORT(msg) fprintf(aiehlc_trace::g_out, "E %d %d vector 0 0 %s\n", aiehlc_trace::g_p0, aiehlc_trace::g_p1, msg)
 #include AIEHLC_EMU_HEADER
+namespace aie {
+// Accumulator-level cascade (aie_cascade.h): aie::cascade_write_acc(acc[, axis]) sends an aie::accum (or an
+// aie::mmul's accumulator) to the next core, aie::cascade_read_acc<Tag, N>([axis]) receives one -- inside the MAC
+// loop, no memory buffer. Traced like cascade_write / cascade_read (one "C" event per call, its size in bytes);
+// a read returns zeros here.
+template <class Tag, unsigned N> inline void cascade_write_acc(const accum<Tag, N> &a, int axis = 0, bool en = true,
+                                                               srcloc at = srcloc::current()) {
+    (void)a;
+    if (en) // en = false: the call is a no-op (put_mcd's enable), e.g. on the tail of the chain
+        cascade_ev_((long)N * (std::is_same<Tag, accfloat>::value ? 4 : accum<Tag, N>::bits / 8), 1, axis, (int)at.line(), "cascade_write_acc");
+}
+template <class Tag, unsigned N> inline accum<Tag, N> cascade_read_acc(int axis = 0, bool en = true,
+                                                                       srcloc at = srcloc::current()) {
+    if (en) // en = false: no-op, the result is undefined (get_scd's enable), e.g. on the head of the chain
+        cascade_ev_((long)N * (std::is_same<Tag, accfloat>::value ? 4 : accum<Tag, N>::bits / 8), 0, axis, (int)at.line(), "cascade_read_acc");
+    return zeros<Tag, N>();
+}
+} // namespace aie
 static inline void klog(const char *, int) {}
 )HARNESS";
 
@@ -413,17 +554,7 @@ static inline void klog(const char *, int) {}
 // needs it too or the body does not compile. A prologue that uses AIE-only code
 // (intrinsics, chess pragmas) guards it with #if defined(__chess__) and gives
 // x86 stubs in the #else branch: only the load/store_buffer pattern is traced.
-static std::string sourcePrologue(const std::string &src) {
-    std::istringstream is(src);
-    std::string line, out;
-    bool in = false;
-    while (std::getline(is, line)) {
-        if (line.find("AIEHLC_KERNEL_PROLOGUE_BEGIN") != std::string::npos) { in = true; continue; }
-        if (line.find("AIEHLC_KERNEL_PROLOGUE_END") != std::string::npos) { in = false; continue; }
-        if (in) out += line + "\n";
-    }
-    return out;
-}
+static std::string sourcePrologue(const std::string &src) { return kernelPrologueText(src); }
 
 std::string buildHarness(const std::string &src, const TraceKernel &k, const std::string &prelude,
                          const std::string &srcName) {
@@ -443,7 +574,8 @@ std::string buildHarness(const std::string &src, const TraceKernel &k, const std
           // Killed by the trace time limit (timeout -> SIGTERM): flush what was traced so
           // the error can name the last block operation reached.
           "    signal(SIGTERM, [](int) { fflush(aiehlc_trace::g_out); _exit(124); });\n"
-          "    g_rows = atoi(argv[2]); g_cols = atoi(argv[3]); g_seed = atoi(argv[4]); g_pp = atoi(argv[5]);\n";
+          "    g_rows = atoi(argv[2]); g_cols = atoi(argv[3]); g_seed = atoi(argv[4]); g_pp = atoi(argv[5]);\n"
+          "    if (argc > 7) g_mode = (unsigned)strtoul(argv[6], 0, 0), g_valid = (unsigned)strtoul(argv[7], 0, 0);\n";
     for (auto &p : k.ports) {
         os << "    Port P_" << p.var << "{\"" << p.var << "\", " << p.shape.size() << ", {";
         for (int d = 0; d < 4; d++)
@@ -513,6 +645,8 @@ struct Event {
     int reuse = 0, pad = 0; // load_opts of an L event
     BlockOpts opts;         // .depth / .resident / .tile of an L or S event
     int line = 0;           // source line of the call (L/S), of the failing call (E), 0 if unknown
+    int casc_write = 0, casc_axis = 0; // C: aie::cascade_write (1) / cascade_read (0) along axis 0 / 1
+    long casc_bytes = 0;               // C: bytes moved
 };
 
 std::vector<Event> parseTrace(const std::string &text) {
@@ -527,6 +661,8 @@ std::vector<Event> parseTrace(const std::string &text) {
             ls >> ev.line;
             std::getline(ls, ev.msg);
             ev.msg = trim(ev.msg);
+        } else if (ev.kind == 'C') {
+            ls >> ev.casc_write >> ev.casc_axis >> ev.casc_bytes >> ev.line;
         } else if (ev.kind != 'R') {
             ls >> ev.ro >> ev.rs;
             for (int &v : ev.off)
@@ -534,10 +670,12 @@ std::vector<Event> parseTrace(const std::string &text) {
             for (int &v : ev.shape)
                 ls >> v;
             ls >> ev.reuse >> ev.pad;
-            int resident = 0, keep = 0;
+            int resident = 0, keep = 0, header = 0;
             ls >> ev.opts.depth >> resident >> ev.opts.tile[0] >> ev.opts.tile[1] >> ev.opts.share >> ev.opts.stage >>
-                ev.opts.ring >> keep >> ev.opts.parts >> ev.opts.align >> ev.line;
+                ev.opts.ring >> keep >> ev.opts.parts >> ev.opts.align >> header >> ev.opts.modes >> ev.opts.via >>
+                ev.line;
             ev.opts.resident = resident != 0;
+            ev.opts.header = header != 0;
             ev.opts.keep = keep != 0;
         }
         out.push_back(ev);
@@ -545,13 +683,135 @@ std::vector<Event> parseTrace(const std::string &text) {
     return out;
 }
 
-// Compile + run the harness twice; fills events (run 1) and records errors.
 // The kernel source's directory: the harness includes the source's AIEHLC_KERNEL_PROLOGUE, whose
 // #includes ("gemm_plan_tile.h") resolve there, as they do for the core compile (worklocal copy).
 static std::string s_traceIncludeDir;
 
-bool runHarness(const std::string &harness, const std::string &srcName, int rows, int cols, int pp,
-                std::vector<Event> &events, KernelTraceResult &r) {
+// The harness compile command for the temp directory `dir` (-MD: the dependency list the trace cache
+// verifies), and the compiler it starts.
+static std::string harnessCxx() {
+    const char *cxx = std::getenv("CXX");
+    return cxx && *cxx ? cxx : "g++";
+}
+// The runtime headers the harness compiles against (the AIE API x86 emulation, aie_block_io*.h,
+// aiehlc_lut8.h, ...): AIEHLC_TRACE_RUNTIME_DIR when it holds the emulation header -- aiehlc.sh sets
+// it to src/mlir/runtime of the tree the build runs in, the headers the kernel and host compiles of
+// that build use -- else the tree this binary was built from (AIEHLC_SOURCE_DIR). Without it a build
+// in one tree with a binary built in another traced against that other tree's headers, edits in
+// progress included.
+static std::string traceRuntimeDir() {
+    const char *e = std::getenv("AIEHLC_TRACE_RUNTIME_DIR");
+    if (e && *e && access((std::string(e) + "/aie_api_x86emu.h").c_str(), R_OK) == 0)
+        return e;
+    return std::string(AIEHLC_SOURCE_DIR) + "/src/mlir/runtime";
+}
+// `firstInc`: a directory in front of the include path (the precompiled prefix of the pre-run), or empty.
+static std::string harnessCompileFlags(const std::string &firstInc = std::string()) {
+    const std::string rt = traceRuntimeDir();
+    return harnessCxx() + " -std=c++20 -O2 -g -w -fsanitize=address -fno-omit-frame-pointer " +
+           "-DAIEHLC_EMU_HEADER='\"" + rt + "/aie_api_x86emu.h\"' " +
+           (firstInc.empty() ? std::string() : "-I'" + firstInc + "' ") +
+           (s_traceIncludeDir.empty() ? std::string() : "-I'" + s_traceIncludeDir + "' ") +
+           // runtime headers a kernel prologue may include (aiehlc_lut8.h), after the source's own directory
+           "-I'" + rt + "' ";
+}
+static std::string harnessCompileCmd(const std::string &dir, const std::string &firstInc = std::string()) {
+    return harnessCompileFlags(firstInc) + "-MD -MF " + dir + "/h.d -o " + dir + "/h " + dir + "/harness.cc > " + dir +
+           "/cc.log 2>&1";
+}
+
+// AIEHLC_TRACE_PCH=1 (off by default): the pre-run compiles the text all its harnesses begin with -- the trace
+// run time, the program's #define list and prologue: megabytes for a program of hundreds of kernels, 7.4 MB of
+// 7.4 MB for 465 -- once into a precompiled header, and each harness as `#include` of it plus its own kernel.
+// The same translation unit for the compiler, so the same traces; the trace key and the dependency list a
+// cache entry records are those of the plain compile (the prefix's own list is joined in, the temporary
+// files are left out). A harness that does not start with the prefix, a prefix that does not compile and a
+// harness that does not compile with it are compiled the plain way.
+struct HarnessPch {
+    std::string dir, prefix;       // the directory of aiehlc_trace_prefix.h(.gch); the text it holds
+    std::vector<std::string> deps; // the files the prefix includes
+    bool ok = false;
+};
+static const char *const kPchHeader = "aiehlc_trace_prefix.h";
+static bool tracePchEnabled() {
+    const char *e = std::getenv("AIEHLC_TRACE_PCH");
+    return e && *e && std::string(e) != "0";
+}
+// The prefix a harness shares with the other harnesses of its program: everything in front of its kernel.
+static size_t harnessPrefixLen(const std::string &harness) {
+    const size_t p = harness.rfind("\nstatic void aiehlc_kernel(");
+    return p == std::string::npos ? 0 : p + 1;
+}
+static void buildHarnessPch(const std::string &prefix, HarnessPch &pch) {
+    const char *tmpEnv = std::getenv("TMPDIR");
+    std::string tmplStr = std::string(tmpEnv && *tmpEnv ? tmpEnv : "/tmp") + "/aiehlc_tracepch_XXXXXX";
+    std::vector<char> tmpl(tmplStr.begin(), tmplStr.end());
+    tmpl.push_back('\0');
+    if (prefix.empty() || !mkdtemp(tmpl.data()))
+        return;
+    pch.dir = tmpl.data();
+    pch.prefix = prefix;
+    const std::string h = pch.dir + "/" + kPchHeader;
+    {
+        std::ofstream f(h);
+        f << prefix;
+    }
+    const std::string cc = harnessCompileFlags() + "-x c++-header -MD -MF " + pch.dir + "/prefix.d -o " + h + ".gch " +
+                           h + " > " + pch.dir + "/cc.log 2>&1";
+    if (std::system(cc.c_str()) != 0)
+        return;
+    pch.deps = tracecache::parseDepFile(readAll(pch.dir + "/prefix.d"), pch.dir + "/");
+    pch.ok = !pch.deps.empty();
+}
+// The dependency file of a harness compiled with the prefix, as the plain compile writes it: the harness's own
+// list without the prefix files, joined with the prefix's list.
+static void writePchDeps(const std::string &depFile, const std::string &dir, const HarnessPch &pch) {
+    std::vector<std::string> all = pch.deps;
+    for (const std::string &f : tracecache::parseDepFile(readAll(depFile), pch.dir + "/"))
+        all.push_back(f);
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+    std::ofstream o(depFile);
+    o << dir << "/h:";
+    for (const std::string &f : all) {
+        o << " \\\n ";
+        for (char c : f) {
+            if (c == ' ')
+                o << '\\';
+            o << c;
+        }
+    }
+    o << "\n";
+}
+static std::string harnessKey(const std::string &harness, int rows, int cols, int pp) {
+    return tracecache::makeKey(harness, harnessCompileCmd("<tmp>"), harnessCxx(), rows, cols, pp);
+}
+
+// The valid length of a launch header that means "all of it" (the two seeds' runs use it).
+static const unsigned kTraceValidAll = 0x7fffffffu;
+// The modes of the trace's launch header ({.header = true} on a load, {.modes = n}); -1 without a header.
+static int headerModes(const std::vector<Event> &run) {
+    int modes = -1;
+    for (const Event &e : run)
+        if (e.kind == 'L' && e.opts.header)
+            modes = std::max(modes, std::max(e.opts.modes, 0));
+    return modes;
+}
+// The (mode, valid length) pairs of the extra runs of a kernel with a launch header, in run order.
+static std::vector<std::pair<unsigned, unsigned>> headerRuns(int modes) {
+    std::vector<std::pair<unsigned, unsigned>> out;
+    for (int m = 0; modes >= 0 && m < std::max(modes, 1); m++)
+        for (unsigned valid : {0u, 1u, 7u, kTraceValidAll})
+            out.push_back({(unsigned)m, valid});
+    return out;
+}
+
+// Compile + run the harness: the trace files of seed 1 and seed 2, then of the launch-header runs, in
+// `traces`; errors in r. A fully successful trace without a launch header is stored in the trace cache
+// under `key`.
+static bool execHarness(const std::string &harness, const std::string &srcName, int rows, int cols, int pp,
+                        const std::string &key, std::vector<std::string> &traces, KernelTraceResult &r,
+                        const HarnessPch *pch = nullptr) {
     const char *tmpEnv = std::getenv("TMPDIR");
     std::string tmplStr = std::string(tmpEnv && *tmpEnv ? tmpEnv : "/tmp") + "/aiehlc_trace_XXXXXX";
     std::vector<char> tmpl(tmplStr.begin(), tmplStr.end());
@@ -561,17 +821,23 @@ bool runHarness(const std::string &harness, const std::string &srcName, int rows
         return false;
     }
     std::string dir = tmpl.data();
-    {
+    bool compiled = false;
+    if (pch && pch->ok && harness.size() > pch->prefix.size() &&
+        harness.compare(0, pch->prefix.size(), pch->prefix) == 0) {
+        {
+            std::ofstream f(dir + "/harness.cc");
+            f << "#include \"" << kPchHeader << "\"\n" << harness.substr(pch->prefix.size());
+        }
+        compiled = std::system(harnessCompileCmd(dir, pch->dir).c_str()) == 0;
+        if (compiled)
+            writePchDeps(dir + "/h.d", dir, *pch);
+    }
+    if (!compiled) {
         std::ofstream f(dir + "/harness.cc");
         f << harness;
     }
-    const char *cxx = std::getenv("CXX");
-    std::string cc = std::string(cxx && *cxx ? cxx : "g++") +
-                     " -std=c++20 -O2 -g -w -fsanitize=address -fno-omit-frame-pointer " + "-DAIEHLC_EMU_HEADER='\"" +
-                     emuHeaderPath() + "\"' " +
-                     (s_traceIncludeDir.empty() ? std::string() : "-I'" + s_traceIncludeDir + "' ") + "-o " + dir +
-                     "/h " + dir + "/harness.cc > " + dir + "/cc.log 2>&1";
-    if (std::system(cc.c_str()) != 0) {
+    const std::string cc = harnessCompileCmd(dir);
+    if (!compiled && std::system(cc.c_str()) != 0) {
         std::string log = readAll(dir + "/cc.log");
         r.errors.push_back("kernel analysis: the kernel body does not compile for tracing (x86, " + srcName + "):\n" +
                            log.substr(0, 1500));
@@ -583,17 +849,19 @@ bool runHarness(const std::string &harness, const std::string &srcName, int rows
     long limit = 120;
     if (const char *t = std::getenv("AIEHLC_TRACE_TIMEOUT"); t && *t)
         limit = std::strtol(t, nullptr, 10);
-    std::vector<std::vector<Event>> runs;
-    for (int seed : {1, 2}) {
+    // One run of the harness: seed of the data, and the launch header ({.header = true} blocks) it writes.
+    // The trace file's text in `text`.
+    auto runOnce = [&](int seed, unsigned mode, unsigned valid, std::string &text) {
         std::string trace = dir + "/trace" + std::to_string(seed) + ".txt";
         std::string run = (limit > 0 ? "timeout -k 5 " + std::to_string(limit) + " " : std::string()) +
                           "env ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 " + dir + "/h " + trace + " " +
                           std::to_string(rows) + " " + std::to_string(cols) + " " + std::to_string(seed) + " " +
-                          std::to_string(pp) + " > " + dir + "/run.log 2>&1";
+                          std::to_string(pp) + " " + std::to_string(mode) + " " + std::to_string(valid) + " > " + dir +
+                          "/run.log 2>&1";
         int rc = std::system(run.c_str());
         int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
         if (limit > 0 && (code == 124 || code == 137)) { // timeout: TERM -> 124, KILL after -k -> 137
-            std::vector<Event> got = parseTrace(readAll(trace));
+            const std::vector<Event> got = parseTrace(readAll(trace));
             std::string last;
             for (auto it = got.rbegin(); it != got.rend(); ++it)
                 if (it->line > 0) {
@@ -607,47 +875,182 @@ bool runHarness(const std::string &harness, const std::string &srcName, int rows
                                ") -- most likely an endless loop in the kernel body, e.g. a loop whose condition "
                                "tests the wrong variable. Set AIEHLC_TRACE_TIMEOUT=<seconds> if the kernel is "
                                "just slow on x86");
-            if (!std::getenv("AIEHLC_TRACE_KEEP"))
-                std::system(("rm -rf " + dir).c_str());
             return false;
         }
         std::string asan = asanDiagnostic(readAll(dir + "/run.log"), srcName);
         if (!asan.empty() || rc != 0) {
             r.errors.push_back(
                 asan.empty() ? "kernel analysis: the traced kernel crashed (exit " + std::to_string(rc) + ")" : asan);
-            if (!std::getenv("AIEHLC_TRACE_KEEP"))
-                std::system(("rm -rf " + dir).c_str());
             return false;
         }
-        runs.push_back(parseTrace(readAll(trace)));
+        text = readAll(trace);
+        return true;
+    };
+    auto cleanup = [&] {
+        if (!std::getenv("AIEHLC_TRACE_KEEP"))
+            std::system(("rm -rf " + dir).c_str());
+    };
+    traces.assign(2, std::string());
+    for (int seed : {1, 2})
+        if (!runOnce(seed, 0, kTraceValidAll, traces[seed - 1])) {
+            cleanup();
+            return false;
+        }
+    // A launch header ({.header = true}): further runs, one per mode ({.modes = n}) and valid length, in the
+    // order of headerRuns(). Their traces follow the two seeds' in `traces`.
+    const int modes = headerModes(parseTrace(traces[0]));
+    for (const auto &mv : headerRuns(modes)) {
+        std::string text;
+        if (!runOnce(3 + (int)traces.size() - 2, mv.first, mv.second, text)) {
+            cleanup();
+            return false;
+        }
+        traces.push_back(text);
     }
-    if (std::getenv("AIEHLC_TRACE_KEEP"))
+    if (std::getenv("AIEHLC_TRACE_KEEP")) {
         r.notes.push_back("kernel analysis harness kept in " + dir);
-    else
-        std::system(("rm -rf " + dir).c_str());
-    events = runs[0];
-    // Same schedule for any data (R1).
-    size_t n = std::min(runs[0].size(), runs[1].size());
-    for (size_t i = 0; i <= n; i++) {
-        if (i == n) {
-            if (runs[0].size() != runs[1].size())
-                r.errors.push_back("the load/store schedule depends on the data: the kernel issues " +
-                                   std::to_string(runs[0].size()) + " vs " + std::to_string(runs[1].size()) +
-                                   " block operations for two different inputs");
-            break;
-        }
-        const Event &a = runs[0][i], &b = runs[1][i];
-        bool same = a.kind == b.kind && a.port == b.port && a.p0 == b.p0 && a.p1 == b.p1 &&
-                    std::equal(a.off, a.off + 4, b.off) && std::equal(a.shape, a.shape + 4, b.shape);
-        if (!same) {
-            r.errors.push_back((a.line > 0 ? srcName + ":" + std::to_string(a.line) + ": " : std::string()) +
-                               "the load/store schedule depends on the data: " + a.port + " block " +
-                               std::to_string(a.n) + " on core (" + std::to_string(a.p0) + "," + std::to_string(a.p1) +
-                               ") differs between two inputs (DMA order is fixed at " + "compile time)");
-            break;
-        }
+    } else {
+        // The cache holds the two seeds' traces only: a kernel with a launch header is traced every time.
+        if (modes < 0)
+            tracecache::put(key, {traces[0], traces[1]}, dir + "/h.d", dir);
+        cleanup();
     }
     return true;
+}
+
+// The block schedule of `b0` must be the one of `a0` (the DMA order is fixed at compile time); `why` names
+// what differs between the two runs.
+static bool sameSchedule(const std::vector<Event> &a0, const std::vector<Event> &b0, const std::string &why,
+                         const std::string &srcName, KernelTraceResult &r) {
+    std::vector<const Event *> a, b; // block operations only (an E event is reported on its own)
+    for (const Event &e : a0)
+        if (e.kind != 'E')
+            a.push_back(&e);
+    for (const Event &e : b0)
+        if (e.kind != 'E')
+            b.push_back(&e);
+    size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; i++) {
+        const Event &x = *a[i], &y = *b[i];
+        bool same = x.kind == y.kind && x.port == y.port && x.p0 == y.p0 && x.p1 == y.p1 &&
+                    std::equal(x.off, x.off + 4, y.off) && std::equal(x.shape, x.shape + 4, y.shape);
+        if (!same) {
+            r.errors.push_back((x.line > 0 ? srcName + ":" + std::to_string(x.line) + ": " : std::string()) +
+                               "the load/store schedule depends on " + why + ": " + x.port + " block " +
+                               std::to_string(x.n) + " on core (" + std::to_string(x.p0) + "," + std::to_string(x.p1) +
+                               ") differs (DMA order is fixed at compile time)");
+            return false;
+        }
+    }
+    if (a.size() != b.size())
+        r.errors.push_back("the load/store schedule depends on " + why + ": the kernel issues " +
+                           std::to_string(a.size()) + " vs " + std::to_string(b.size()) + " block operations");
+    return a.size() == b.size();
+}
+
+// Trace through the cache (trace_cache.h), then compare the runs; fills events (run 1) and
+// records errors. AIEHLC_TRACE_KEEP always compiles and runs (the harness directory is the point).
+bool runHarness(const std::string &harness, const std::string &srcName, int rows, int cols, int pp,
+                std::vector<Event> &events, KernelTraceResult &r) {
+    PhaseTimer ptKey("ka.harnessKey");
+    const std::string key = harnessKey(harness, rows, cols, pp);
+    ptKey.stop();
+    std::vector<std::string> traces;
+    tracecache::Traces hit;
+    if (!std::getenv("AIEHLC_TRACE_KEEP") && tracecache::get(key, hit))
+        traces = {hit.t1, hit.t2};
+    else if (!execHarness(harness, srcName, rows, cols, pp, key, traces, r))
+        return false;
+    std::vector<std::vector<Event>> runs = {parseTrace(traces[0]), parseTrace(traces[1])};
+    events = runs[0];
+    // Same schedule for any data (R1).
+    sameSchedule(runs[0], runs[1], "the data (two different inputs)", srcName, r);
+    // A launch header ({.header = true}): the same schedule in every mode ({.modes = n}) and for any valid
+    // length -- one DMA program serves every launch, the kernel only chooses what it computes.
+    const int modes = headerModes(runs[0]);
+    const auto more = headerRuns(modes);
+    int stopMode = -1; // the mode whose remaining valid lengths are not compared after a difference
+    for (size_t i = 0; i < more.size() && 2 + i < traces.size(); i++) {
+        if ((int)more[i].first == stopMode)
+            continue;
+        const std::vector<Event> got = parseTrace(traces[2 + i]);
+        for (const Event &e : got)
+            if (e.kind == 'E' && std::none_of(runs[0].begin(), runs[0].end(),
+                                              [&](const Event &x) { return x.kind == 'E' && x.msg == e.msg; }))
+                events.push_back(e); // an error only this mode / length reaches
+        if (!sameSchedule(runs[0], got,
+                          "the launch header (mode " + std::to_string(more[i].first) + ", valid " +
+                              std::to_string(more[i].second) + " vs mode 0, valid " + std::to_string(kTraceValidAll) +
+                              ")",
+                          srcName, r))
+            stopMode = (int)more[i].first;
+    }
+    if (modes >= 0)
+        r.notes.push_back("launch header: the block schedule traced the same in " + std::to_string(std::max(modes, 1)) +
+                          " mode(s) x 4 valid lengths (" + std::to_string(more.size()) + " extra runs)");
+    return true;
+}
+
+// Run the traces of `kernels` AIEHLC_TRACE_JOBS at a time and leave the results in the trace cache,
+// so the analysis loop that follows (serial: it rewrites the source kernel by kernel) finds them. A
+// harness whose text differs by then, or a trace that fails here, is simply traced again in the loop,
+// which then reports its errors as before.
+void prewarmTraces(const std::string &src, const std::vector<TraceKernel> &kernels, int rows, int cols,
+                   const std::string &srcName, int pp) {
+    const int jobs = tracecache::jobs();
+    if (jobs < 2 || kernels.size() < 2 || std::getenv("AIEHLC_TRACE_KEEP"))
+        return;
+    struct Job {
+        std::string harness, key;
+    };
+    std::vector<Job> todo;
+    const bool scoped = kernelScopesEnabled();
+    const std::string prelude = scoped ? std::string() : sourceDefines(src);
+    PhaseTimer ptKeys("ka.prewarmKeys");
+    for (auto &k : kernels) {
+        Job j;
+        const std::string view = scoped ? kernelScopeView(src, k.kwBegin) : std::string();
+        j.harness = scoped ? buildHarness(view, k, sourceDefines(view), srcName) : buildHarness(src, k, prelude, srcName);
+        j.key = harnessKey(j.harness, rows, cols, pp);
+        tracecache::Traces t;
+        if (!tracecache::get(j.key, t))
+            todo.push_back(j);
+    }
+    ptKeys.stop();
+    HarnessPch pch;
+    if (tracePchEnabled() && todo.size() >= 2) {
+        PhaseTimer ptPch("ka.prewarmPch");
+        const size_t n = harnessPrefixLen(todo[0].harness);
+        size_t share = 0;
+        for (auto &j : todo)
+            share += n > 0 && j.harness.size() > n && j.harness.compare(0, n, todo[0].harness, 0, n) == 0;
+        if (share >= 2)
+            buildHarnessPch(todo[0].harness.substr(0, n), pch);
+        fprintf(stderr,
+                "[KernelAnalysis] note: trace pre-run: %zu of %zu harnesses share a prefix of %zu bytes, "
+                "precompiled: %s (AIEHLC_TRACE_PCH)\n",
+                share, todo.size(), n, pch.ok ? "yes" : "no");
+    }
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (size_t i; (i = next.fetch_add(1)) < todo.size();) {
+            KernelTraceResult scratch;
+            std::vector<std::string> traces;
+            execHarness(todo[i].harness, srcName, rows, cols, pp, todo[i].key, traces, scratch, &pch);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int t = 0; t < jobs && t < (int)todo.size(); t++)
+        pool.emplace_back(worker);
+    for (auto &t : pool)
+        t.join();
+    if (!pch.dir.empty() && !std::getenv("AIEHLC_TRACE_KEEP"))
+        std::system(("rm -rf '" + pch.dir + "'").c_str());
+    tracecache::Stats &st = tracecache::stats();
+    fprintf(stderr, "[KernelAnalysis] note: trace pre-run: %zu kernel(s), %zu traced %d at a time, %d from the trace "
+                    "cache (AIEHLC_TRACE_JOBS, AIEHLC_TRACE_CACHE)\n",
+            kernels.size(), todo.size(), jobs, st.diskHits);
+    st = tracecache::Stats();
 }
 
 std::string vecStr(const int *v, int n) {
@@ -744,7 +1147,7 @@ std::string shapeText(const int *v, int n) {
 
 // Line of `var`'s declaration in the kernel's parameter list, or 0.
 int portDeclLine(const std::string &src, const TraceKernel &k, const std::string &var) {
-    const std::string blank = sourceBlankComments(src);
+    const std::string blank = sourceBlankCommentsPrefix(src, k.paramClose); // (only the parameter list is read)
     const std::string params = blank.substr(k.paramOpen + 1, k.paramClose - k.paramOpen - 1);
     size_t at = 0;
     for (auto &prm : splitTop(params)) {
@@ -919,8 +1322,12 @@ bool viewLinearSplit(std::vector<int> &shape, PortFit &f, int rows, int cols, st
         return false;
     // one mesh row: the split is by p1 alone (c = p1); the same view puts it, and the loop, on dim 1
     const int s1 = f.base_p1[0], s0 = rows > 1 ? f.base_p0[0] : cols * f.base_p1[0];
-    if (s1 <= 0 || s0 != cols * s1 || shape[0] != rows * s0)
+    // the column-major index c = p1 * rows + p0: a mesh column owns rows x (rows per core) consecutive rows -- the
+    // memory viewed [cols, rows x per-core rows x row] puts dim 0 on p1 and the cores of a column along dim 1
+    const bool colMajor = rows > 1 && f.base_p0[0] > 0 && s1 == rows * f.base_p0[0] && shape[0] == cols * s1;
+    if (!colMajor && (s1 <= 0 || s0 != cols * s1 || shape[0] != rows * s0))
         return false;
+    const int per = colMajor ? f.base_p0[0] : s1; // rows per core
     long rowElems = 1; // elements of one dim-0 row: the block must take every later dim whole
     for (int d = 1; d < rank; d++) {
         if (f.base_p0[d] || f.base_p1[d] || f.step_i[d] || f.step_j[d] || f.shape[d] != shape[d])
@@ -929,9 +1336,9 @@ bool viewLinearSplit(std::vector<int> &shape, PortFit &f, int rows, int cols, st
     }
     // the core's loops walk dim 0 inside its own slice of s1 rows
     const long reach = (long)(f.rounds_i - 1) * f.step_i[0] + (long)(f.rounds_j - 1) * f.step_j[0] + f.shape[0];
-    if (f.step_i[0] < 0 || f.step_j[0] < 0 || reach > s1)
+    if (f.step_i[0] < 0 || f.step_j[0] < 0 || reach > per)
         return false;
-    const long wide = (long)s0 * rowElems;
+    const long wide = (long)(colMajor ? s1 : s0) * rowElems;
     if (wide > 0x7fffffff)
         return false;
     f.q_base0 = f.base_p0;
@@ -946,17 +1353,140 @@ bool viewLinearSplit(std::vector<int> &shape, PortFit &f, int rows, int cols, st
     const int blk = (int)(f.shape[0] * rowElems);
     f.rank = 2;
     f.shape = {1, blk};
-    f.base_p0 = {1, 0};
-    f.base_p1 = {0, (int)(s1 * rowElems)};
     f.step_i = {0, (int)(f.q_step_i[0] * rowElems)};
     f.step_j = {0, (int)(f.q_step_j[0] * rowElems)};
+    if (colMajor) {
+        f.base_p0 = {0, (int)(per * rowElems)};
+        f.base_p1 = {1, 0};
+        shape = {cols, (int)wide};
+        note = "dim 0 is split over the core index p1 * " + std::to_string(rows) + " + p0 (" + std::to_string(per) +
+               " rows per core): routed as the same memory viewed " + vecStr(shape) +
+               " (a row per mesh column), block " + vecStr(f.shape);
+        return true;
+    }
+    f.base_p0 = {1, 0};
+    f.base_p1 = {0, (int)(s1 * rowElems)};
     shape = {rows, (int)wide};
     note = "dim 0 is split over the core index p0 * " + std::to_string(cols) + " + p1 (" + std::to_string(s1) +
            " rows per core): routed as the same memory viewed " + vecStr(shape) + ", block " + vecStr(f.shape);
     return true;
 }
 
+// Ordered factorizations of n into `depth` factors >= 2 (outermost first), appended to out.
+static void nestFactor(int n, int depth, std::vector<int> &cur, std::vector<std::vector<int>> &out) {
+    if (depth == 1) {
+        if (n >= 2) {
+            cur.push_back(n);
+            out.push_back(cur);
+            cur.pop_back();
+        }
+        return;
+    }
+    for (int t = 2; t <= n; t++)
+        if (n % t == 0) {
+            cur.push_back(t);
+            nestFactor(n / t, depth - 1, cur, out);
+            cur.pop_back();
+        }
+}
+
+// Does the candidate nest reproduce every block offset of every core (each core's origin is its block 0)?
+static bool nestMatches(const std::vector<std::vector<std::vector<int>>> &cores, const NestWalk &w) {
+    const int depth = (int)w.trips.size(), rank = (int)w.steps[0].size();
+    const int n = (int)cores[0].size();
+    std::vector<long> stride(depth, 1); // stride[l] = product of the trips inside level l
+    for (int l = depth - 2; l >= 0; l--)
+        stride[l] = stride[l + 1] * w.trips[l + 1];
+    for (const auto &blocks : cores) {
+        if ((int)blocks.size() != n)
+            return false;
+        for (int r = 0; r < n; r++)
+            for (int d = 0; d < rank; d++) {
+                long want = blocks[0][d];
+                for (int l = 0; l < depth; l++)
+                    want += ((r / stride[l]) % w.trips[l]) * (long)w.steps[l][d];
+                if (blocks[r][d] != want)
+                    return false;
+            }
+    }
+    return true;
+}
+
+bool findNestWalk(const std::vector<std::vector<std::vector<int>>> &cores, int maxDepth, NestWalk &w) {
+    if (cores.empty() || cores[0].size() < 2 || cores[0][0].empty())
+        return false;
+    const int n = (int)cores[0].size(), rank = (int)cores[0][0].size();
+    for (int depth = 2; depth <= maxDepth; depth++) {
+        std::vector<std::vector<int>> facts;
+        std::vector<int> cur;
+        nestFactor(n, depth, cur, facts);
+        for (const auto &t : facts) {
+            NestWalk cand;
+            cand.trips = t;
+            cand.steps.assign(depth, std::vector<int>(rank, 0));
+            long stride = 1;
+            for (int l = depth - 1; l >= 0; l--) {
+                // block `stride` has digit l = 1 and the inner digits 0: its offset minus block 0 is step l
+                for (int d = 0; d < rank; d++)
+                    cand.steps[l][d] = cores[0][stride][d] - cores[0][0][d];
+                stride *= t[l];
+            }
+            if (nestMatches(cores, cand)) {
+                w = cand;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 namespace {
+// AIEHLC_NEST3_FIT probe: the two-level fit failed. Look for a deeper nest per source line (site) of the port.
+// One note line per site that has one; err names the deepest walk, which is refused on purpose (not lowered yet).
+bool nestWalkNote(const TracePort &port, const std::map<std::pair<int, int>, std::vector<const Event *>> &seq,
+                  std::string &err) {
+    static const char *names[] = {"two", "three", "four", "five"};
+    std::set<int> lines;
+    for (auto &kv : seq)
+        for (auto *e : kv.second)
+            lines.insert(e->line);
+    std::vector<int> groups = {-1}; // -1: every event of the port
+    if (lines.size() > 1)
+        groups.assign(lines.begin(), lines.end());
+    bool found = false;
+    size_t bestDepth = 0;
+    for (int g : groups) {
+        std::vector<std::vector<std::vector<int>>> cores;
+        for (auto &kv : seq) {
+            std::vector<std::vector<int>> blocks;
+            for (auto *e : kv.second)
+                if (g < 0 || e->line == g)
+                    blocks.emplace_back(e->off, e->off + e->rs);
+            cores.push_back(blocks);
+        }
+        NestWalk w;
+        if (!findNestWalk(cores, 5, w))
+            continue;
+        std::string trips, steps;
+        for (size_t l = 0; l < w.trips.size(); l++) {
+            trips += (l ? " x " : "") + std::to_string(w.trips[l]);
+            steps += (l ? ", " : "") + vecStr(w.steps[l]);
+        }
+        const int depth = (int)w.trips.size();
+        std::fprintf(stderr,
+                     "[KernelAnalysis] note: %s%s: %s-level walk %s = %zu blocks per core, steps %s (AIEHLC_NEST3_FIT)\n",
+                     port.var.c_str(), g < 0 ? "" : (" (line " + std::to_string(g) + ")").c_str(),
+                     names[std::min(depth, 5) - 2], trips.c_str(), cores[0].size(), steps.c_str());
+        if ((size_t)depth > bestDepth) {
+            bestDepth = (size_t)depth;
+            err = port.var + ": " + names[std::min(depth, 5) - 2] + "-level walk " + trips +
+                  " not lowered yet (AIEHLC_NEST3_FIT: the fit finds it; the lowering is the next step)";
+        }
+        found = true;
+    }
+    return found;
+}
+
 bool fitPort(const TracePort &port, const std::vector<Event> &events, int rows, int cols, PortFit &f,
              std::vector<int> &origin, std::string &err, bool allowRemap = false) {
     std::map<std::pair<int, int>, std::vector<const Event *>> seq;
@@ -968,12 +1498,33 @@ bool fitPort(const TracePort &port, const std::vector<Event> &events, int rows, 
               (port.output ? "stored (aie::store_buffer)" : "loaded (aie::load_buffer)");
         return false;
     }
+    // A port of some whole mesh rows only: a kept output stored by one row (the tail row of a cascade chain), or a
+    // MemTile port ({.stage = memtile, .keep = true}, load or store) of a band of consecutive rows (a kernel whose
+    // mesh rows have roles, e.g. range rows and Doppler rows). Fit those rows' cores as if the first were row 0
+    // (base_p0 = the step from it to the next); the dataflow plan routes only them (owner_row / owner_rows).
+    int ownerRow = -1, ownerRows = 0;
     if ((int)seq.size() != rows * cols) {
-        err = port.var + ": only " + std::to_string(seq.size()) + " of " + std::to_string(rows * cols) +
-              " cores use this port (every core runs the same DMA program)";
-        return false;
+        std::set<int> rowsUsed;
+        for (auto &kv : seq)
+            rowsUsed.insert(kv.first.first);
+        bool kept = true;
+        for (auto &kv : seq)
+            for (auto *e : kv.second)
+                kept &= e->opts.stage == 1 && e->opts.keep;
+        const bool band = !rowsUsed.empty() && *rowsUsed.rbegin() - *rowsUsed.begin() + 1 == (int)rowsUsed.size() &&
+                          (int)seq.size() == (int)rowsUsed.size() * cols;
+        if (kept && rows > 1 && band && (rowsUsed.size() == 1 ? port.output : true)) {
+            ownerRow = *rowsUsed.begin(), ownerRows = (int)rowsUsed.size();
+        } else {
+            err = port.var + ": only " + std::to_string(seq.size()) + " of " + std::to_string(rows * cols) +
+                  " cores use this port (every core runs the same DMA program; a port of whole consecutive mesh rows "
+                  "is supported for {.stage = aie::stage::memtile, .keep = true} blocks)";
+            return false;
+        }
     }
-    const auto &s0 = seq[{0, 0}];
+    f.owner_row = ownerRow;
+    f.owner_rows = ownerRows;
+    const auto &s0 = seq[{ownerRow < 0 ? 0 : ownerRow, 0}];
     const int n = (int)s0.size(), rank = s0[0]->rs;
     f.rank = rank;
     f.shape.assign(s0[0]->shape, s0[0]->shape + rank);
@@ -1015,6 +1566,9 @@ bool fitPort(const TracePort &port, const std::vector<Event> &events, int rows, 
         break;
     }
     if (f.step_i.empty()) {
+        const char *nest3 = std::getenv("AIEHLC_NEST3_FIT");
+        if (nest3 && nest3[0] == '1' && nestWalkNote(port, seq, err))
+            return false; // the deeper walk exists; err names it
         err = port.var + ": the block offsets of a core are not an affine sequence (base + i*step_i + j*step_j); " +
               "core (0,0) visits " + vecStr(s0[0]->off, rank) + ", " +
               (n > 1 ? vecStr(s0[1]->off, rank) : std::string("")) + " ...";
@@ -1023,11 +1577,25 @@ bool fitPort(const TracePort &port, const std::vector<Event> &events, int rows, 
     origin.assign(s0[0]->off, s0[0]->off + rank);
     f.base_p0.assign(rank, 0);
     f.base_p1.assign(rank, 0);
+    const int r0 = ownerRow < 0 ? 0 : ownerRow;
     for (int d = 0; d < rank; d++) {
-        if (rows > 1)
-            f.base_p0[d] = seq[{1, 0}][0]->off[d] - origin[d];
+        if (rows > 1 && (ownerRow < 0 || ownerRows > 1))
+            f.base_p0[d] = seq[{r0 + 1, 0}][0]->off[d] - origin[d];
         if (cols > 1)
-            f.base_p1[d] = seq[{0, 1}][0]->off[d] - origin[d];
+            f.base_p1[d] = seq[{r0, 1}][0]->off[d] - origin[d];
+    }
+    if (ownerRow >= 0) { // affine in (program_id(0) - first row, program_id(1))
+        for (auto &kv : seq)
+            for (int d = 0; d < rank; d++)
+                if (kv.second[0]->off[d] !=
+                    origin[d] + (kv.first.first - r0) * f.base_p0[d] + kv.first.second * f.base_p1[d]) {
+                    err = port.var + ": the first block of core (" + std::to_string(kv.first.first) + "," +
+                          std::to_string(kv.first.second) + ") is " + vecStr(kv.second[0]->off, rank) +
+                          ", not affine in program_id like the other cores of mesh rows " + std::to_string(ownerRow) +
+                          ".." + std::to_string(ownerRow + ownerRows - 1);
+                    return false;
+                }
+        return true;
     }
     bool affine = true;
     for (auto &kv : seq)
@@ -1048,7 +1616,9 @@ bool fitPort(const TracePort &port, const std::vector<Event> &events, int rows, 
 }
 
 // Every output element written exactly once over all cores.
-void checkCoverage(const TracePort &port, const std::vector<Event> &events, std::vector<std::string> &errors) {
+// `repeat`: every block is stored that many times (rounds with step 0: the kernel rewrites the same blocks).
+void checkCoverage(const TracePort &port, const std::vector<Event> &events, std::vector<std::string> &errors,
+                   int repeat = 1) {
     long total = 1;
     for (int d : port.shape)
         total *= d;
@@ -1080,7 +1650,7 @@ void checkCoverage(const TracePort &port, const std::vector<Event> &events, std:
     for (long i = 0; i < total; i++) {
         if (cnt[i] == 0 && gaps++ == 0)
             firstGap = i;
-        if (cnt[i] > 1 && overlaps++ == 0)
+        if (cnt[i] > repeat && overlaps++ == 0)
             firstOver = i;
     }
     auto coord = [&](long i) {
@@ -1222,7 +1792,9 @@ std::string crossCheck(const StaticBoundsResult &sb, int line) {
 // running. Every access it could not evaluate is a note with the reason.
 void addStaticBounds(const std::string &src, const TraceKernel &k, int rows, int cols, const std::string &prelude,
                      const std::string &srcName, KernelTraceResult &r) {
+    PhaseTimer ptSb("ka.staticBounds");
     StaticBoundsResult sb = staticBlockBounds(src, k, rows, cols, prelude, srcName);
+    ptSb.stop();
     if (sb.analysed + sb.skipped)
         r.notes.push_back("static bounds analysis: " + std::to_string(sb.analysed) + " block access(es) checked" +
                           (sb.skipped ? ", " + std::to_string(sb.skipped) + " not evaluable" : ""));
@@ -1313,8 +1885,12 @@ void checkBlockOpts(const TracePort &p, const PortFit &f, const std::vector<Even
             "complete); this port's blocks are " +
             vecStr(f.shape) + " of " + vecStr(p.shape) +
             " -- the DMA would not apply the option. Load whole rows, or drop it (e.g. pre-tile on the host)");
-    if (o.depth < 0 || o.depth > 2)
-        err("{.depth = " + std::to_string(o.depth) + "}: a core buffer is single (1) or ping-pong (2)");
+    // a plan-fed input ({.stage}) holds its copy in `depth` slots of the plan (deriveCopySlots): up to 4,
+    // so the DMA can bring the next blocks while the kernel holds several (the window lowering stays 2)
+    if (o.depth < 0 || o.depth > (!p.output && o.stage ? 4 : 2))
+        err("{.depth = " + std::to_string(o.depth) + "}: a core buffer is single (1) or ping-pong (2)" +
+            std::string(!p.output && o.stage ? "; a plan-fed input ({.stage}) takes up to 4 slots"
+                                             : "; deeper (3, 4) only on a plan-fed input ({.stage})"));
     if (p.output && o.depth == 1)
         err("{.depth = 1} on aie::store_buffer: an output window is always ping-pong on the core (the next block "
             "is written while the last one drains); drop the option or use {.depth = 2}");
@@ -1338,6 +1914,33 @@ void checkBlockOpts(const TracePort &p, const PortFit &f, const std::vector<Even
                 "so a tile row (" + std::to_string(tc * p.elem_bytes) + " B) and the tensor row (" +
                 std::to_string(rowBytes) + " B) must be multiples of 4 bytes");
     }
+    if (o.header) {
+        // The header must reach every core in every launch before the kernel reads it: one block per core per
+        // launch, the same block on every core (a broadcast / per-core copy of one tensor).
+        auto zero = [](const std::vector<int> &v) { return std::all_of(v.begin(), v.end(), [](int x) { return !x; }); };
+        long bytes = p.elem_bytes;
+        for (int d : f.shape)
+            bytes *= d;
+        if (p.output)
+            err("{.header = true} is an input option: the host writes the launch header");
+        else if (blocks != 1 || !zero(f.base_p0) || !zero(f.base_p1))
+            err("{.header = true}: the launch header must be ONE block that every core loads once per launch (the "
+                "same block on every core); this port's cores load " +
+                std::to_string(blocks) + " block(s), at " + vecStr(f.base_p0) + "*p0 + " + vecStr(f.base_p1) + "*p1");
+        else if (bytes < 64 || bytes % 4)
+            err("{.header = true}: the block is " + std::to_string(bytes) +
+                " B; the launch header is its first 64 bytes (32-bit words)");
+        else { // the FIRST 64 bytes: the data after it keeps its place when a core buffer is laid out from its end
+            ox.header_at = 0;
+            // a launch transfer that ends in a partial shim burst pays it every launch (Qwen's 64-byte header at
+            // first: +0.25 % per GEMV launch); AIE_LAUNCH_HEADER_REGION keeps whole-burst data whole-burst
+            if (bytes % 1024)
+                r.notes.push_back(who + "{.header = true}: the block is " + std::to_string(bytes) +
+                                  " B, not a whole number of 1 KB shim bursts -- every launch ends in a partial "
+                                  "burst. Reserve AIE_LAUNCH_HEADER_REGION bytes for the header if the data is whole "
+                                  "bursts");
+        }
+    }
     if (ok)
         r.opts[p.var] = ox;
 }
@@ -1356,6 +1959,11 @@ std::string optsText(const std::map<std::string, BlockOpts> &opts, const std::st
     if (o.tile[0])
         s += std::string(s.empty() ? "" : ", ") + ".tile = {" + std::to_string(o.tile[0]) + ", " +
              std::to_string(o.tile[1]) + "}";
+    if (o.header)
+        s += std::string(s.empty() ? "" : ", ") + ".header = true (at byte " + std::to_string(o.header_at) + ")" +
+             (o.modes ? ", .modes = " + std::to_string(o.modes) : std::string());
+    if (o.via)
+        s += std::string(s.empty() ? "" : ", ") + ".via = aie::io::" + (o.via == 2 ? "plio" : "gmio");
     return ", options {" + s + "}";
 }
 
@@ -1369,6 +1977,74 @@ std::string fitText(const TracePort &p, const PortFit &f) {
 
 } // namespace
 
+// aie::cascade_read / cascade_write (aie_cascade.h): every core's writes along an axis must be read, in
+// full, by the next core of that axis's chain (axis 0: mesh row pm -> pm - 1; axis 1: column pn -> pn + 1),
+// and a core reads from at most one axis and writes to at most one (the accumulator cascade has one input
+// and one output port). Fills r.cascade with each such core's directions.
+static void checkCascade(const std::vector<Event> &events, int rows, int cols, KernelTraceResult &r) {
+    std::map<std::pair<int, int>, std::map<int, long>> wr, rd; // core -> axis -> bytes
+    std::map<std::pair<int, int>, int> line;                   // core -> first cascade call's line
+    for (const Event &e : events) {
+        if (e.kind != 'C')
+            continue;
+        auto &m = e.casc_write ? wr : rd;
+        m[{e.p0, e.p1}][e.casc_axis] += e.casc_bytes;
+        line.emplace(std::make_pair(e.p0, e.p1), e.line);
+    }
+    if (wr.empty() && rd.empty())
+        return;
+    auto at = [&](std::pair<int, int> c) {
+        return "core (" + std::to_string(c.first) + "," + std::to_string(c.second) + ")" +
+               (line.count(c) ? " (line " + std::to_string(line[c]) + ")" : "");
+    };
+    std::map<std::pair<int, int>, CascadeCore> cores;
+    for (auto &[c, ax] : wr) {
+        if (ax.size() > 1)
+            r.errors.push_back("aie::cascade_write: " + at(c) +
+                               " writes along both axes; a core has one cascade output");
+        for (auto &[a, bytes] : ax) {
+            const std::pair<int, int> next =
+                a == 0 ? std::make_pair(c.first - 1, c.second) : std::make_pair(c.first, c.second + 1);
+            if (next.first < 0 || next.second >= cols) {
+                r.errors.push_back("aie::cascade_write: " + at(c) + " is the tail of its axis-" + std::to_string(a) +
+                                   " chain (chain_id(" + std::to_string(a) +
+                                   ") == chain_len - 1) and has no next core");
+                continue;
+            }
+            const long got = rd.count(next) && rd[next].count(a) ? rd[next][a] : 0;
+            if (got != bytes)
+                r.errors.push_back("aie::cascade_write: " + at(c) + " writes " + std::to_string(bytes) +
+                                   " B per launch along axis " + std::to_string(a) + ", but its next core " + at(next) +
+                                   " reads " + std::to_string(got) + " B (every word sent must be read)");
+            CascadeCore &cc = cores[c];
+            cc.out_axis = a, cc.out_bytes = bytes;
+        }
+    }
+    for (auto &[c, ax] : rd) {
+        if (ax.size() > 1)
+            r.errors.push_back("aie::cascade_read: " + at(c) + " reads along both axes; a core has one cascade input");
+        for (auto &[a, bytes] : ax) {
+            const std::pair<int, int> prev =
+                a == 0 ? std::make_pair(c.first + 1, c.second) : std::make_pair(c.first, c.second - 1);
+            if (prev.first >= rows || prev.second < 0) {
+                r.errors.push_back("aie::cascade_read: " + at(c) + " is the head of its axis-" + std::to_string(a) +
+                                   " chain (chain_id(" + std::to_string(a) + ") == 0) and has no previous core");
+                continue;
+            }
+            if (!(wr.count(prev) && wr[prev].count(a)))
+                r.errors.push_back("aie::cascade_read: " + at(c) + " reads " + std::to_string(bytes) +
+                                   " B along axis " + std::to_string(a) + ", but " + at(prev) +
+                                   " writes nothing to it");
+            CascadeCore &cc = cores[c];
+            cc.in_axis = a, cc.in_bytes = bytes;
+        }
+    }
+    for (auto &[c, cc] : cores) {
+        cc.p0 = c.first, cc.p1 = c.second;
+        r.cascade.push_back(cc);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -1376,7 +2052,12 @@ KernelTraceResult traceKernel(const std::string &src, const TraceKernel &k, int 
                               const std::string &prelude, const std::string &srcName, int pp_depth) {
     KernelTraceResult r;
     std::vector<Event> events;
-    const bool ran = runHarness(buildHarness(src, k, prelude, srcName), srcName, rows, cols, pp_depth, events, r);
+    PhaseTimer ptBh("ka.buildHarness");
+    const std::string harness = buildHarness(src, k, prelude, srcName);
+    ptBh.stop();
+    PhaseTimer ptRh("ka.runHarness");
+    const bool ran = runHarness(harness, srcName, rows, cols, pp_depth, events, r);
+    ptRh.stop();
     addStaticBounds(src, k, rows, cols, prelude, srcName, r);
     if (!ran) {
         r.ok = false;
@@ -1384,6 +2065,7 @@ KernelTraceResult traceKernel(const std::string &src, const TraceKernel &k, int 
     }
     declaredShapeHints(src, srcName, k, events, r); // the likely cause first, then the per-core symptoms
     collectHarnessErrors(events, src, srcName, r);
+    checkCascade(events, rows, cols, r);
     // {.share = aie::share::neighbor} on some port: the kernel computes on the shared-operand logical
     // grid, so every port may be affine in it instead of in program_id (PortFit::remap_cols).
     const bool shared = std::any_of(events.begin(), events.end(), [](const Event &e) { return e.opts.share == 1; });
@@ -1392,6 +2074,27 @@ KernelTraceResult traceKernel(const std::string &src, const TraceKernel &k, int 
         std::vector<int> origin;
         std::string err;
         if (!fitPort(p, events, rows, cols, f, origin, err, shared)) {
+            // A declared-unused input (`(void)port;` in the body, never loaded): the dummy port of a
+            // multi-kernel build (every kernel gets the largest port count, GAP-aiehlc-multi-kernel-
+            // __ai-2d6356; t8_drain's third port). Routed as one whole-tensor block per core.
+            const std::string body = src.substr(k.bodyOpen, k.bodyClose - k.bodyOpen);
+            const std::regex unused("\\(\\s*void\\s*\\)\\s*" + p.var + "\\s*;");
+            bool used = false;
+            for (auto &e : events)
+                used |= e.port == p.var;
+            if (!p.output && !used && !p.shape.empty() && std::regex_search(body, unused)) {
+                f = PortFit();
+                f.rank = (int)p.shape.size();
+                f.shape = p.shape;
+                f.base_p0.assign(f.rank, 0);
+                f.base_p1.assign(f.rank, 0);
+                f.step_i.assign(f.rank, 0);
+                f.step_j.assign(f.rank, 0);
+                r.notes.push_back(k.name + ": " + p.var + " (" + p.role + ") is declared unused (`(void)" + p.var +
+                                  ";`) and never loaded: a dummy port, routed as one whole-tensor block");
+                r.fits[p.var] = f;
+                continue;
+            }
             r.errors.push_back(err);
             continue;
         }
@@ -1400,9 +2103,18 @@ KernelTraceResult traceKernel(const std::string &src, const TraceKernel &k, int 
                                ", not at the tensor origin (the DMA tiles a tensor from its origin)");
         r.fits[p.var] = f;
         checkBlockOpts(p, f, events, r);
-        if (p.output)
-            checkCoverage(p, events, r.errors);
+        if (p.output) {
+            const bool still =
+                f.rounds_i > 1 && std::all_of(f.step_i.begin(), f.step_i.end(), [](int v) { return !v; });
+            checkCoverage(p, events, r.errors, still ? f.rounds_i : 1);
+        }
     }
+    int headers = 0;
+    for (const auto &[var, o] : r.opts)
+        headers += o.header;
+    if (headers > 1)
+        r.errors.push_back("{.header = true} on " + std::to_string(headers) +
+                           " ports: a kernel has one launch header (put the launch's arguments in it)");
     r.ok = r.errors.empty();
     return r;
 }
@@ -1412,7 +2124,12 @@ KernelTraceResult traceLogical(const std::string &src, const TraceKernel &k, int
                                std::map<std::string, PortUse> &use) {
     KernelTraceResult r;
     std::vector<Event> events;
-    const bool ran = runHarness(buildHarness(src, k, prelude, srcName), srcName, rows, cols, pp_depth, events, r);
+    PhaseTimer ptBh("ka.buildHarness");
+    const std::string harness = buildHarness(src, k, prelude, srcName);
+    ptBh.stop();
+    PhaseTimer ptRh("ka.runHarness");
+    const bool ran = runHarness(harness, srcName, rows, cols, pp_depth, events, r);
+    ptRh.stop();
     addStaticBounds(src, k, rows, cols, prelude, srcName, r);
     if (!ran) {
         r.ok = false;
@@ -1469,6 +2186,129 @@ std::vector<TraceKernel> findPlainKernels(const std::string &src, const std::str
 }
 
 std::string traceDefines(const std::string &src) { return sourceDefines(src); }
+void tracePrewarm(const std::string &src, const std::string &srcDir, const std::vector<TraceKernel> &kernels, int rows,
+                  int cols, const std::string &srcName) {
+    s_traceIncludeDir = srcDir;
+    prewarmTraces(src, kernels, rows, cols, srcName, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Window-port kernels + their SpatialPolicies (MemTile-chain analysis)
+namespace {
+
+// `<field> = aie::<Enum>::<Value>` inside a policy initializer -> Value.
+std::string policyField(const std::string &body, const std::string &field, const std::string &enumName) {
+    size_t p = 0;
+    while ((p = body.find(field, p)) != std::string::npos) {
+        size_t e = p + field.size();
+        if (p > 0 && body[p - 1] == '.' && (e >= body.size() || !isIdentChar(body[e]))) {
+            size_t eq = body.find_first_not_of(" \t\r\n", e);
+            if (eq != std::string::npos && body[eq] == '=') {
+                std::string key = "aie::" + enumName + "::";
+                size_t v = body.find_first_not_of(" \t\r\n", eq + 1);
+                if (v != std::string::npos && body.compare(v, key.size(), key) == 0) {
+                    size_t ve = v + key.size();
+                    while (ve < body.size() && isIdentChar(body[ve]))
+                        ve++;
+                    return body.substr(v + key.size(), ve - v - key.size());
+                }
+            }
+        }
+        p = e;
+    }
+    return "";
+}
+
+} // namespace
+
+std::vector<WindowKernel> findWindowKernels(const std::string &src) {
+    std::string blank = sourceBlankComments(src);
+    // constexpr aie::SpatialPolicy NAME = {...};
+    std::map<std::string, std::string> policies;
+    for (size_t p = 0; (p = sourceFindToken(blank, "SpatialPolicy", p)) != std::string::npos;) {
+        size_t n = blank.find_first_not_of(" \t\r\n", p + 13);
+        size_t ne = n;
+        while (ne != std::string::npos && ne < blank.size() && isIdentChar(blank[ne]))
+            ne++;
+        size_t br = blank.find('{', p);
+        size_t semi = blank.find(';', p);
+        p += 13;
+        if (n == std::string::npos || ne == n || br == std::string::npos || (semi != std::string::npos && semi < br))
+            continue;
+        size_t cl = sourceMatchClose(blank, br, '{', '}');
+        if (cl == std::string::npos)
+            continue;
+        policies[blank.substr(n, ne - n)] = blank.substr(br, cl - br + 1);
+    }
+    std::vector<WindowKernel> out;
+    for (size_t p = 0; (p = sourceFindToken(blank, "__global__", p)) != std::string::npos;) {
+        size_t po = blank.find('(', p);
+        size_t kwEnd = p + 10;
+        p = kwEnd;
+        if (po == std::string::npos)
+            break;
+        size_t ne = po;
+        while (ne > kwEnd && std::isspace((unsigned char)blank[ne - 1]))
+            ne--;
+        size_t nb = ne;
+        while (nb > kwEnd && isIdentChar(blank[nb - 1]))
+            nb--;
+        size_t pc = sourceMatchClose(blank, po, '(', ')');
+        if (pc == std::string::npos || nb == ne)
+            continue;
+        WindowKernel k;
+        k.name = blank.substr(nb, ne - nb);
+        k.line = 1 + (int)std::count(src.begin(), src.begin() + (long)(kwEnd - 10), '\n');
+        int inputs = 0;
+        bool all = true;
+        for (auto &prm : splitTop(blank.substr(po + 1, pc - po - 1))) {
+            size_t a = prm.find("aie::port<");
+            size_t gt = prm.rfind('>');
+            if (a == std::string::npos || gt == std::string::npos || gt < a) {
+                all = false;
+                break;
+            }
+            std::vector<std::string> targs = splitTop(prm.substr(a + 10, gt - a - 10));
+            if (targs.size() != 2 || targs[0].find("window") == std::string::npos || !policies.count(trim(targs[1]))) {
+                all = false;
+                break;
+            }
+            WindowPort wp;
+            wp.policy = trim(targs[1]);
+            wp.output = targs[0].find("output") != std::string::npos;
+            wp.elem_bytes = elemBytesOf(targs[0]);
+            size_t v = prm.find_first_not_of(" \t\r\n*&", gt + 1);
+            size_t ve = v;
+            while (ve != std::string::npos && ve < prm.size() && isIdentChar(prm[ve]))
+                ve++;
+            if (v == std::string::npos || ve == v) {
+                all = false;
+                break;
+            }
+            wp.var = prm.substr(v, ve - v);
+            const std::string &body = policies[wp.policy];
+            std::string layout = policyField(body, "layout", "Layout");
+            if (layout.empty())
+                layout = policyField(body, "distribution", "Layout");
+            wp.layout = layout.empty() ? "Row" : layout;
+            if (wp.output) {
+                wp.operand = "out";
+                wp.pattern = "Gather";
+            } else {
+                std::string act = policyField(body, "act", "Pattern"), wgt = policyField(body, "wgt", "Pattern");
+                wp.operand = !act.empty() ? "act" : !wgt.empty() ? "wgt" : inputs == 0 ? "act" : "wgt";
+                wp.pattern = !act.empty() ? act : !wgt.empty() ? wgt : policyField(body, "pattern", "Pattern");
+                if (wp.pattern.empty())
+                    wp.pattern = "Broadcast";
+                inputs++;
+            }
+            k.ports.push_back(wp);
+        }
+        if (all && !k.ports.empty())
+            out.push_back(k);
+    }
+    return out;
+}
 
 namespace {
 
@@ -1556,6 +2396,16 @@ bool rewriteKernelRouted(std::string &src, const TraceKernel &k, const RoutingPl
         for (size_t p = 0; (p = body.find(from, p)) != std::string::npos; p += to.size())
             body.replace(p, from.size(), to);
     };
+    // the cascade (aie_cascade.h): chain position / length are constants of the mesh, the calls the kernel-side
+    // functions (the kernel TU's `namespace aie` belongs to the AIE API)
+    repl("aie::chain_id(0)", "(" + std::to_string(plan.rows - 1) + " - aie::program_id(0))");
+    repl("aie::chain_id(1)", "aie::program_id(1)");
+    repl("aie::chain_len(0)", std::to_string(plan.rows));
+    repl("aie::chain_len(1)", std::to_string(plan.cols));
+    repl("aie::cascade_write(", "aiehlc_cascade_write(");
+    repl("aie::cascade_read(", "aiehlc_cascade_read(");
+    repl("aie::cascade_write_acc(", "aiehlc_cascade_write_acc(");
+    repl("aie::cascade_read_acc<", "aiehlc_cascade_read_acc<");
     repl("aie::num_programs(0)", std::to_string(plan.rows));
     repl("aie::num_programs(1)", std::to_string(plan.cols));
     std::string params = src.substr(k.paramOpen, k.paramClose - k.paramOpen + 1);
@@ -1653,6 +2503,15 @@ void inferRoles(std::vector<TracePort> &ports, const std::map<std::string, PortF
 
 } // namespace
 
+std::map<std::string, std::map<int, std::pair<int, int>>> &ownerRowPlans() {
+    static std::map<std::string, std::map<int, std::pair<int, int>>> plans;
+    return plans;
+}
+std::map<std::string, std::vector<CascadeCore>> &cascadePlans() {
+    static std::map<std::string, std::vector<CascadeCore>> plans;
+    return plans;
+}
+
 KernelOnlyResult inferKernelOnly(std::string &src, const std::string &srcDir, const std::string &srcName) {
     s_traceIncludeDir = srcDir;
     KernelOnlyResult res;
@@ -1676,20 +2535,73 @@ KernelOnlyResult inferKernelOnly(std::string &src, const std::string &srcDir, co
     if (kernels.empty())
         return res;
     res.found = true;
+    // Each kernel is traced and planned on the mesh its own launch names (`k<<<mesh>>>`): a program may launch
+    // its kernels on meshes of different shapes (a 2x4 member in a chain of 4x4 members). A kernel whose own
+    // launch mesh is not resolved takes the program's first mesh declaration, as every kernel did before.
     std::string meshWhy;
-    auto mesh = sourceLaunchMesh(src, srcDir, &meshWhy);
-    if (mesh.first <= 0 || mesh.second <= 0) {
-        res.ok = false;
-        res.error = "kernel analysis needs the launch mesh: " + meshWhy;
-        return res;
+    const std::pair<int, int> progMesh = sourceLaunchMesh(src, srcDir, &meshWhy);
+    std::map<std::string, std::pair<int, int>> kernelMesh;
+    for (auto &k : kernels) {
+        std::string why;
+        std::pair<int, int> m = sourceKernelLaunchMesh(src, srcDir, k.name, &why);
+        if (m.first <= 0 || m.second <= 0)
+            m = progMesh;
+        if (m.first <= 0 || m.second <= 0) {
+            res.ok = false;
+            res.error = "kernel analysis needs the launch mesh: " + (meshWhy.empty() ? why : meshWhy);
+            return res;
+        }
+        kernelMesh[k.name] = m;
+    }
+    // Plain kernels that share a port name: every kernel TU sees the block statics of all kernels, so
+    // theirs are keyed by kernel (block_io_names.h). A program whose port names are distinct is unchanged.
+    {
+        std::map<std::string, std::vector<std::string>> byPort;
+        for (auto &k : kernels)
+            for (auto &p : k.ports)
+                byPort[p.var].push_back(k.name);
+        for (auto &e : byPort)
+            if (e.second.size() > 1)
+                for (auto &n : e.second)
+                    qualifyKernel(n);
     }
     // Back to front so earlier offsets stay valid.
     std::sort(kernels.begin(), kernels.end(),
               [](const TraceKernel &a, const TraceKernel &b) { return a.kwBegin > b.kwBegin; });
+    {
+        // the parallel pre-run, per mesh shape (one group when every kernel is launched on the same mesh)
+        std::map<std::pair<int, int>, std::vector<TraceKernel>> byMesh;
+        for (auto &k : kernels)
+            byMesh[kernelMesh[k.name]].push_back(k);
+        PhaseTimer ptPre("ka.prewarm");
+        if (byMesh.size() == 1)
+            prewarmTraces(src, kernels, byMesh.begin()->first.first, byMesh.begin()->first.second, srcName, 2);
+        else
+            for (auto &g : byMesh)
+                prewarmTraces(src, g.second, g.first.first, g.first.second, srcName, 2);
+    }
     std::ostringstream rep;
     for (auto &k : kernels) {
+        const std::pair<int, int> mesh = kernelMesh[k.name];
         rep << "[KernelAnalysis] " << k.name << ": traced on the " << mesh.first << "x" << mesh.second << " mesh\n";
-        KernelTraceResult tr = traceKernel(src, k, mesh.first, mesh.second, sourceDefines(src), srcName);
+        // AIEHLC_KERNEL_SCOPE=1 (kernel_scope.h): the kernel is traced with its own member's #defines and
+        // prologue plus the unscoped text. A kernel that does not compile that way (it uses another
+        // member's definitions) is traced with the whole source, as without scopes.
+        PhaseTimer ptView("ka.view+defines");
+        const std::string view = kernelScopeView(src, k.kwBegin);
+        const std::string viewDefines = sourceDefines(view);
+        ptView.stop();
+        PhaseTimer ptTrace("ka.traceKernel");
+        KernelTraceResult tr = traceKernel(view, k, mesh.first, mesh.second, viewDefines, srcName);
+        ptTrace.stop();
+        PhaseTimer ptRest("ka.loopRest");
+        if (!tr.ok && view != src &&
+            std::any_of(tr.errors.begin(), tr.errors.end(),
+                        [](const std::string &e) { return e.find("does not compile for tracing") != std::string::npos; })) {
+            fprintf(stderr, "[KernelAnalysis] note: %s does not compile with its own scope only (AIEHLC_KERNEL_SCOPE): "
+                            "traced with the whole source\n", k.name.c_str());
+            tr = traceKernel(src, k, mesh.first, mesh.second, sourceDefines(src), srcName);
+        }
         inferRoles(k.ports, tr.fits);
         for (auto &p : k.ports) { // a dim split over the linear core index: route the equivalent 2-D view
             std::string note;
@@ -1711,6 +2623,32 @@ KernelOnlyResult inferKernelOnly(std::string &src, const std::string &srcDir, co
                 tr.notes.push_back(p.var + ": its blocks differ per core: fed by the dataflow plan, one stream per "
                                            "core through a MemTile ring (write {.stage = ...} to choose otherwise)");
             }
+        }
+        // An output whose blocks leave gaps between them (a round step larger than the block): the output DMA
+        // is derived for a core's blocks lying back to back, so such a kernel built, then wrote garbage and
+        // hung on the board (kernel_program/deint_plan.cc: the even pixels of a row to its left half, the odd
+        // ones 256 bytes further right). Refused here, with the way out.
+        for (auto &p : k.ports) {
+            if (!p.output || !tr.fits.count(p.var))
+                continue;
+            const PortFit &f = tr.fits[p.var];
+            if (f.remap_cols)
+                continue;
+            auto gapDim = [&](const std::vector<int> &st, int rounds) {
+                for (size_t d = 0; rounds > 1 && d < st.size() && d < f.shape.size(); d++)
+                    if (st[d] > f.shape[d])
+                        return (int)d;
+                return -1;
+            };
+            const int gi = gapDim(f.step_i, f.rounds_i), gj = gapDim(f.step_j, f.rounds_j);
+            if (gi < 0 && gj < 0)
+                continue;
+            const int d = gi >= 0 ? gi : gj, step = gi >= 0 ? f.step_i[d] : f.step_j[d];
+            tr.errors.push_back(k.name + ": output " + p.var + ": its blocks are " + std::to_string(f.shape[d]) +
+                                " wide in dim " + std::to_string(d) + " but " + std::to_string(step) +
+                                " apart from round to round: the blocks a core stores must lie back to back "
+                                "(the output DMA is derived for one contiguous region per core). Store adjacent "
+                                "blocks, or one larger block arranged inside the kernel");
         }
         for (auto &n : tr.notes)
             res.notes.push_back(n);
@@ -1754,6 +2692,32 @@ KernelOnlyResult inferKernelOnly(std::string &src, const std::string &srcDir, co
         res.tu_decls[k.name] = routedTUDecls(k.name, plan, tr.fits);
         for (auto &p : k.ports)
             res.blocks[k.name][p.var] = {p.shape, tr.fits[p.var], tr.opts.count(p.var) ? tr.opts[p.var] : BlockOpts()};
+        if (!tr.cascade.empty()) {
+            res.cascade[k.name] = tr.cascade;
+            cascadePlans()[k.name] = tr.cascade;
+        }
+        for (size_t pi = 0; pi < k.ports.size(); pi++) {
+            const int orow = tr.fits.count(k.ports[pi].var) ? tr.fits[k.ports[pi].var].owner_row : -1;
+            if (orow >= 0) {
+                const int nr = std::max(1, tr.fits[k.ports[pi].var].owner_rows);
+                ownerRowPlans()[k.name][(int)pi] = {orow, nr};
+                rep << "[KernelAnalysis] " << k.name << ": " << k.ports[pi].var << " is used by mesh row"
+                    << (nr > 1 ? "s " + std::to_string(orow) + ".." + std::to_string(orow + nr - 1)
+                               : " " + std::to_string(orow))
+                    << " only\n";
+            }
+        }
+        if (!tr.cascade.empty()) {
+            for (const CascadeCore &c : tr.cascade)
+                rep << "[KernelAnalysis] " << k.name << ": cascade core (" << c.p0 << "," << c.p1 << ")"
+                    << (c.in_axis >= 0 ? " in " + std::string(c.in_axis == 0 ? "NORTH " : "WEST ") +
+                                             std::to_string(c.in_bytes) + " B"
+                                       : std::string())
+                    << (c.out_axis >= 0 ? " out " + std::string(c.out_axis == 0 ? "SOUTH " : "EAST ") +
+                                              std::to_string(c.out_bytes) + " B"
+                                        : std::string())
+                    << " per launch\n";
+        }
         for (auto &rp : plan.ports) {
             bool slab = false; // halo slabs are sized by the halo path
             for (auto &d : rp.dims)
@@ -1764,6 +2728,11 @@ KernelOnlyResult inferKernelOnly(std::string &src, const std::string &srcDir, co
         res.est_ms[k.name] = res.derived.count(k.name) ? res.derived[k.name].est_ms : routingEstMs(plan, hints);
         rep << "  => routed: " << plan.ports.size() << " ports on the " << mesh.first << "x" << mesh.second
             << " mesh, DMA carriers taken from the traced blocks\n";
+    }
+    if (kernels.size() > 1) {
+        const tracecache::Stats &st = tracecache::stats();
+        fprintf(stderr, "[KernelAnalysis] note: analysis loop: %d trace(s) from the pre-run / memory, %d from the "
+                        "trace cache, %d traced in the loop\n", st.memHits, st.diskHits, st.misses);
     }
     res.report = rep.str();
     return res;
@@ -1969,8 +2938,10 @@ KernelOnlyResult verifySpaceKernels(std::string &src, const std::string &srcDir,
     std::sort(kernels.begin(), kernels.end(),
               [](const TraceKernel &a, const TraceKernel &b) { return a.kwBegin > b.kwBegin; });
     std::ostringstream rep;
-    for (auto &k : kernels)
-        verifySpaceKernel(src, srcDir, srcName, k, mesh, res, rep);
+    for (auto &k : kernels) { // each kernel on the mesh its own launch names, else the program's first mesh
+        const std::pair<int, int> own = sourceKernelLaunchMesh(src, srcDir, k.name);
+        verifySpaceKernel(src, srcDir, srcName, k, own.first > 0 && own.second > 0 ? own : mesh, res, rep);
+    }
     res.report = rep.str();
     return res;
 }

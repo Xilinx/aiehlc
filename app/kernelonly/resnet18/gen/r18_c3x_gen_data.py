@@ -209,7 +209,7 @@ def images(dp, d, W3, cb, co, nr, w):
     a0 = dp["add_p8"] if d["INST3_ADD"] else None
     wpad = d["INST3_PITCH"] // 8
     xs, refs, ass = [], [], []
-    for i in range(d["INST3_N"]):
+    for i in range(rg.data_images(d["INST3_N"])):
         idx = (np.arange(nr) + d["INST3_ROT_STEP"] * i) % nr
         xi = x0.copy()
         xi[:, 1:nr + 1, 1:w + 1, :] = x0[:, 1 + idx, 1:w + 1, :]
@@ -221,7 +221,7 @@ def images(dp, d, W3, cb, co, nr, w):
         vi, _ = rg.formula(xi, W3, dp, cb, co, nr, w, ai)
         xs.append(tall(xi, nr))
         refs.append(tall(base.to_p8(vi, ref0, nr, w, wpad, co), nr))
-    assert d["INST3_N"] < 2 or not np.array_equal(xs[0], xs[1]), "the test images are all the same"
+    assert len(xs) < 2 or not np.array_equal(xs[0], xs[1]), "the test images are all the same"
     return xs, refs, ass
 
 

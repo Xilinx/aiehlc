@@ -89,10 +89,13 @@ elseif(DEFINED ENV{LLVM_INSTALL_DIR} AND NOT "$ENV{LLVM_INSTALL_DIR}" STREQUAL "
   set(_llvm_explicit TRUE)
   set(_llvm_dir "$ENV{LLVM_INSTALL_DIR}")
 endif()
-if(_llvm_explicit AND EXISTS "${_llvm_dir}/bin/llvm-config")
+# A stale LLVM_INSTALL_DIR (missing, another machine's path, or older than the minimum)
+# must not block the build: warn, then search / auto-build as if it were unset.
+if(_llvm_explicit)
   aiehlc_llvm_usable("${_llvm_dir}" _ok)
   if(NOT _ok)
-    message(WARNING "LLVM_INSTALL_DIR=${_llvm_dir} is older than LLVM ${AIEHLC_LLVM_MIN_MAJOR}; searching for another")
+    message(WARNING "LLVM_INSTALL_DIR=${_llvm_dir} has no llvm-config + Clang/MLIR "
+                    "${AIEHLC_LLVM_MIN_MAJOR}+ cmake packages; ignoring it and searching for another")
     set(_llvm_explicit FALSE)
   endif()
 endif()
@@ -111,14 +114,7 @@ if(NOT _llvm_explicit)
   endforeach()
 endif()
 
-if(_llvm_explicit)
-  aiehlc_llvm_usable("${_llvm_dir}" _ok)
-  if(NOT _ok)
-    message(FATAL_ERROR "LLVM_INSTALL_DIR=${_llvm_dir} has no llvm-config + Clang/MLIR 24+ cmake "
-                        "packages. Fix the path, or unset it to let cmake build LLVM "
-                        "(script/llvm/build.sh) into ${AIEHLC_LLVM_SRC_DIR}/build.")
-  endif()
-elseif("${_llvm_dir}" STREQUAL "")
+if(NOT _llvm_explicit AND "${_llvm_dir}" STREQUAL "")
   if(NOT AIEHLC_AUTO_BUILD_LLVM)
     message(FATAL_ERROR "No LLVM/Clang/MLIR 24+ found. Run: bash script/llvm/build.sh, "
                         "or pass -DLLVM_INSTALL_DIR=<llvm build>.")
@@ -267,12 +263,19 @@ set(SOURCE_FILES ./src/llvm/aiehlc.cc
     ./src/llvm/convautotile/kernel_front.cpp
     ./src/llvm/convautotile/trace_routing.cpp
     ./src/llvm/convautotile/kernel_template.cpp
+    ./src/llvm/convautotile/kernel_fuse.cpp
+    ./src/llvm/convautotile/kernel_autotune.cpp
     ./src/llvm/convautotile/gemm_autotile.cpp
     ./src/llvm/convautotile/text_cond.cpp)
 set(mlirfrontend src/mlir/mlirfront/)
 
 add_executable(aiehlc ${SOURCE_FILES})
 target_include_directories(aiehlc PRIVATE ./src/llvm)
+# trace_routing.cpp uses ResourceMgr (linked through mlirtestlib)
+target_include_directories(aiehlc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/mlirfront/tilinglinalg/pass/routingimplement/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/mlirfront/tilinglinalg/pass/routingimplement/include/hw
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/runtime)
 target_compile_definitions(aiehlc PRIVATE AIEHLC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Conv2d auto-tiling model CLI (backend of script/convtune, the AutoTVM tuner).
@@ -282,9 +285,24 @@ add_executable(aiehlc-convtile ./src/llvm/convautotile/convtile_cli.cpp
     ./src/llvm/convautotile/kernel_static.cpp
     ./src/llvm/convautotile/kernel_front.cpp ./src/llvm/convautotile/trace_routing.cpp
     ./src/llvm/convautotile/kernel_template.cpp
-    ./src/llvm/convautotile/text_cond.cpp)
+    ./src/llvm/convautotile/kernel_fuse.cpp
+    ./src/llvm/convautotile/kernel_autotune.cpp
+    ./src/llvm/convautotile/fe_text.cpp
+    ./src/llvm/convautotile/text_cond.cpp
+    # ResourceMgr (stream-switch rules + router) for the trace's MemTile routing check
+    ./src/mlir/mlirfront/tilinglinalg/pass/routingimplement/hw/ResourceManager.cpp
+    ./src/mlir/mlirfront/tilinglinalg/pass/routingimplement/hw/hwresource.cpp
+    ./src/mlir/runtime/aie_runtime_resource.c)
 
 target_compile_definitions(aiehlc-convtile PRIVATE AIEHLC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(aiehlc-convtile PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/mlirfront/tilinglinalg/pass/routingimplement/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/mlirfront/tilinglinalg/pass/routingimplement/include/hw
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mlir/runtime)
+# kernel_trace.cpp / kernel_front.cpp use std::thread: glibc < 2.34 keeps
+# pthread_create in libpthread, so link it explicitly.
+find_package(Threads REQUIRED)
+target_link_libraries(aiehlc-convtile PRIVATE Threads::Threads)
 
 # Strip only for non-debug builds. In Debug / RelWithDebInfo we keep the symbol
 # table + DWARF so gdb (e.g. `source script/aiehlc.sh -gdb ...`) can resolve
@@ -308,6 +326,7 @@ target_link_libraries(aiehlc PRIVATE
     clangBasic
     clangASTMatchers
 	mlirtestlib
+	aiehlctape
 	${ANTLR4_LIBRARY_PATHS_LIST}
     MLIREmitCDialect  
     MLIRTargetCpp 

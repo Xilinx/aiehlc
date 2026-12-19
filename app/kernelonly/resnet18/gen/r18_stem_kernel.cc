@@ -152,6 +152,65 @@ __attribute__((noinline)) static void r18s_grp2(const int8_t *const *rows, int j
     R18S_T(5)
 }
 
+/* The four M blocks of one conv row in ONE call (columns 0 .. 15 and 13 .. 28) x two planes: 8 accumulators, every
+   B tile feeds 4 MACs and the call's fill / drain is paid once per row (two r18s_grp2 calls: ~190 cycles for 112
+   MACs each). Columns 13 .. 15 are computed twice (equal values; the second block is stored last). */
+__attribute__((noinline)) static void r18s_grp4(const int8_t *const *rows, const int8_t *wk, const int32_t *bp0,
+                                                const int32_t *bp1, int32_t *c0, int32_t *c1) {
+    aie::accum<acc32, 64> b0, b1;
+    {
+        aie::accum<acc32, 32> h;
+        h.from_vector(aie::load_v<32>(bp0), 0);
+        b0.insert(0, h);
+        b0.insert(1, h);
+        h.from_vector(aie::load_v<32>(bp1), 0);
+        b1.insert(0, h);
+        b1.insert(1, h);
+    }
+    R18S_MM cA0(b0), cA1(b1), cB0(b0), cB1(b1), cC0(b0), cC1(b1), cD0(b0), cD1(b1);
+    for (int kh = 0; kh < 7; kh++)
+        chess_prepare_for_pipelining {
+            const int8_t *seg = rows[kh];
+            const aie::vector<int8_t, 64> v0 = aie::load_v<64>(seg), v1 = aie::load_v<64>(seg + 64);
+            const aie::vector<int8_t, 64> v2 = aie::load_v<64>(seg + 128);
+            const aie::vector<int8_t, 64> u0 = aie::load_unaligned_v<64>(seg + 104, 8),
+                                          u1 = aie::load_unaligned_v<64>(seg + 168, 8);
+            const aie::vector<int8_t, 64> u2 = aie::load_unaligned_v<64>(seg + 232, 8);
+            const int8_t *bk = wk + kh * 4 * 128;
+            for (int kp = 0; kp < 4; kp++)
+                chess_unroll_loop() {
+                    const aie::vector<int8_t, 64> w0 = aie::load_v<64>(bk + kp * 128),
+                                                  w1 = aie::load_v<64>(bk + kp * 128 + 64);
+                    const aie::vector<int8_t, 64> a = aie::shuffle_down_fill(v0, v1, kp * 8);
+                    const aie::vector<int8_t, 64> b = aie::shuffle_down_fill(v1, v2, kp * 8);
+                    const aie::vector<int8_t, 64> c = aie::shuffle_down_fill(u0, u1, kp * 8);
+                    const aie::vector<int8_t, 64> d = aie::shuffle_down_fill(u1, u2, kp * 8);
+                    cA0.mac(a, w0);
+                    cA1.mac(a, w1);
+                    cB0.mac(b, w0);
+                    cB1.mac(b, w1);
+                    cC0.mac(c, w0);
+                    cC1.mac(c, w1);
+                    cD0.mac(d, w0);
+                    cD1.mac(d, w1);
+                }
+        }
+#define R18S_ST4(ACC, C, J)                                                                                            \
+    {                                                                                                                  \
+        const aie::accum<acc32, 64> r = (ACC).to_accum();                                                              \
+        aie::store_unaligned_v((C) + 8 * (J), r.extract<32>(0).to_vector<int32_t>(0), 8);                              \
+        aie::store_unaligned_v((C) + 8 * (J) + 32, r.extract<32>(1).to_vector<int32_t>(0), 8);                         \
+    }
+    R18S_ST4(cA0, c0, 0)
+    R18S_ST4(cA1, c1, 0)
+    R18S_ST4(cB0, c0, 8)
+    R18S_ST4(cB1, c1, 8)
+    R18S_ST4(cC0, c0, 13)
+    R18S_ST4(cC1, c1, 13)
+    R18S_ST4(cD0, c0, 21)
+    R18S_ST4(cD1, c1, 21)
+}
+
 /* The pool's pad as an int32 sum: below every real sum (|sum| < 2^26), so it never wins a max that has a real
    operand, and every pooled px has one (its centre). */
 #define R18S_NEG (-(1 << 30))
@@ -163,27 +222,31 @@ __attribute__((noinline)) static void r18s_grp2(const int8_t *const *rows, int j
    of conv columns 2j, 2j + 1, 2j + 2 on 16-lane halves (two conv columns each), one requantize of 32 lanes, stored
    into the output block row d (112 B; the last step overlaps). pad0: the core's column 0 is the pool's pad.
    v: 256 int32 scratch, 64-B aligned. */
-static inline void r18s_pool(const int32_t *a, const int32_t *b, const int32_t *c, int32_t *v, int8_t *d, int pad0,
-                             const aiednn::micro::q31_regs &qk) {
-    for (int k = 0; k < 15; k++)
-        aie::store_v(v + 16 * k, aie::max(aie::max(aie::load_v<16>(a + 16 * k), aie::load_v<16>(b + 16 * k)),
-                                          aie::load_v<16>(c + 16 * k)));
+__attribute__((noinline)) static void r18s_pool(const int32_t *__restrict a, const int32_t *__restrict b,
+                                                const int32_t *__restrict c, int32_t *__restrict v,
+                                                int8_t *__restrict d, int pad0, const aiednn::micro::q31_regs &qk) {
+    for (int k = 0; k < 8; k++)
+        chess_prepare_for_pipelining chess_loop_range(8, 8) {
+            aie::store_v(v + 32 * k, aie::max(aie::max(aie::load_v<32>(a + 32 * k), aie::load_v<32>(b + 32 * k)),
+                                              aie::load_v<32>(c + 32 * k)));
+        }
     if (pad0)
         aie::store_v(v, aie::broadcast<int32_t, 8>(R18S_NEG));
-    for (int k = 0; k < 4; k++) {
-        /* first pooled column of the step: 0, 4, 8, 10. Computed, not a 4-byte constant table: such a table is its own
-           4-byte data segment, the next segment then starts 4 bytes into a 16-byte line, and the control-packet ELF
-           load of a chain wrote that segment's fourth word over the table (skill r18chainlayout) */
-        const int c0 = k < 3 ? 4 * k : 10;
-        const int32_t *s = v + 16 * c0; /* conv column 2 c0 */
-        const aie::vector<int32_t, 32> x0 = aie::load_v<32>(s), x1 = aie::load_v<32>(s + 32);
-        const aie::vector<int32_t, 32> y0 = aie::load_v<32>(s + 16), y1 = aie::load_v<32>(s + 48);
-        const aie::vector<int32_t, 16> lo = aie::max(aie::max(aie::filter_even(x0, 8), aie::filter_odd(x0, 8)), aie::filter_even(y0, 8));
-        const aie::vector<int32_t, 16> hi = aie::max(aie::max(aie::filter_even(x1, 8), aie::filter_odd(x1, 8)), aie::filter_even(y1, 8));
-        aie::accum<acc32, 32> m;
-        m.from_vector(aie::concat(lo, hi), 0);
-        aie::store_unaligned_v(d + 8 * c0, aiednn::micro::requant_q31_s8_32(m, qk), 8);
-    }
+    /* per step of four pooled columns c0 .. c0 + 3: the 3-max of every conv column j = 2 c0 .. 2 c0 + 7 over j, j + 1,
+       j + 2 (three loads one column apart, no shuffles), then the even columns (one filter) */
+    for (int k = 0; k < 4; k++)
+        chess_unroll_loop() {
+            /* first pooled column of the step: 0, 4, 8, 10 (computed, not a table: skill r18chainlayout) */
+            const int c0 = k < 3 ? 4 * k : 10;
+            const int32_t *s = v + 16 * c0; /* conv column 2 c0 */
+            const aie::vector<int32_t, 32> m0 =
+                aie::max(aie::max(aie::load_v<32>(s), aie::load_unaligned_v<32>(s + 8, 8)), aie::load_v<32>(s + 16));
+            const aie::vector<int32_t, 32> m1 = aie::max(
+                aie::max(aie::load_v<32>(s + 32), aie::load_unaligned_v<32>(s + 40, 8)), aie::load_v<32>(s + 48));
+            aie::accum<acc32, 32> m;
+            m.from_vector(aie::filter_even(aie::concat(m0, m1), 8), 0);
+            aie::store_unaligned_v(d + 8 * c0, aiednn::micro::requant_q31_s8_32(m, qk), 8);
+        }
 }
 #endif
 // AIEHLC_KERNEL_PROLOGUE_END
@@ -251,8 +314,8 @@ __global__ void r18_stem_layer(aie::port<input_window_int8 *, aie::shape<R18S_XR
             int32_t (*const t)[256] = cr0;
             cr0 = cr1, cr1 = cr2, cr2 = t;
         }
-        r18s_grp2(rows, 0, wk, bpat[0], bpat[1], cr2[0], cr2[1]);  /* columns 0 .. 15 */
-        r18s_grp2(rows, 13, wk, bpat[0], bpat[1], cr2[0], cr2[1]); /* columns 13 .. 28 (13 .. 15 again, equal) */
+        r18s_grp4(rows, wk, bpat[0], bpat[1], cr2[0],
+                  cr2[1]); /* columns 0 .. 15 and 13 .. 28 (13 .. 15 twice, equal) */
         { /* input rows 2y + 8, 2y + 9 take the slots of rows 2y, 2y + 1 (the last pair is the staged margin) */
             const int8_t *win = aie::load_buffer(x, {2 * y + 8, 4 * 56 * pm}, {2, R18S_WINB}, R18S_OPTS_X);
             R18S_T(2)

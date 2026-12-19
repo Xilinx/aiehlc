@@ -76,12 +76,22 @@ std::vector<std::string> kernelTUDecls(const KernelDesugar &k);
 // object-like integer macros (and those of the headers it includes from its own directory), integer expression
 // evaluation over them, and the launch mesh of `device.partition({..}, R, C)`.
 std::string sourceBlankComments(const std::string &s);
+// AIEHLC_SOURCE_MEMO=1 (off by default): the memos and single-pass forms of the per-kernel whole-text helpers.
+bool sourceMemoEnabled();
+// A string whose first min(end, s.size()) characters are those of sourceBlankComments(s) (it may be longer).
+// AIEHLC_SOURCE_MEMO=1: answered from the blanked text of the last source when the two share the prefix.
+std::string sourceBlankCommentsPrefix(const std::string &s, size_t end);
 size_t sourceMatchClose(const std::string &s, size_t open, char o, char c);
 size_t sourceFindToken(const std::string &s, const std::string &word, size_t from);
 std::map<std::string, std::string> sourceMacros(const std::string &src, const std::string &srcDir);
 bool sourceEvalInt(const std::string &expr, const std::map<std::string, std::string> &macros, long &v);
 // 0x0 when unresolved; `why` (optional) then says what was missing.
 std::pair<int, int> sourceLaunchMesh(const std::string &src, const std::string &srcDir, std::string *why = nullptr);
+// The mesh the kernel `kernel` is launched on (`kernel<<<mesh>>>(...)`, the mesh variable's own declaration): a
+// program may launch its kernels on meshes of different shapes. 0x0 when the kernel has no launch in the
+// source or its mesh is not resolved (`why` says which); the caller then falls back to sourceLaunchMesh.
+std::pair<int, int> sourceKernelLaunchMesh(const std::string &src, const std::string &srcDir, const std::string &kernel,
+                                           std::string *why = nullptr);
 
 // A hand-written `constexpr aie::GemmSpace <name> = {...};` of `src` as the
 // PortSpace it describes (role left empty), with aiehlc's defaults for omitted

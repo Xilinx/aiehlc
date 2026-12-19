@@ -233,8 +233,9 @@ void readStream(Reader &r, DataflowPlan &p) {
     st.arg = (int)r.i64("arg", -1, true);
     st.role = r.str("role", ""); // a label; the layout is row_groups / strips (a / b: their legacy defaults)
     st.share = r.str("share", "neighbor");
-    if (st.share != "neighbor" && st.share != "broadcast" && st.share != "none")
-        r.err() << "share must be \"neighbor\", \"broadcast\" or \"none\"";
+    if (st.share != "neighbor" && st.share != "broadcast" && st.share != "none" && st.share != "ride" &&
+        st.share != "out")
+        r.err() << "share must be \"neighbor\", \"broadcast\", \"none\", \"ride\" or \"out\"";
     st.channel = (int)r.i64("channel", 0);
     st.rowStep = r.i64("row_step", 0);
     st.colStep = r.i64("col_step", 0);
@@ -283,7 +284,8 @@ void tagReplacedFlows(ModuleOp module, const DataflowPlan &plan) {
     Builder b(module.getContext());
     int tagged = 0;
     module.walk([&](Operation *op) {
-        if (op->getName().getStringRef() != "dmaphop.push")
+        // a push (an input) or a pull (a kept output, share = "out")
+        if (op->getName().getStringRef() != "dmaphop.push" && op->getName().getStringRef() != "dmaphop.pull")
             return;
         int arg = traceArg(op->getOperand(0));
         if (arg < 0 || !plan.replaces(arg))
@@ -416,6 +418,7 @@ bool collectDataflowPlan(ModuleOp module, DataflowPlan &plan, int memtileRows) {
         where->emitError() << "[dataflow plan] " << why;
         return false;
     }
+    attachStreamLayouts(module, plan);
     llvm::outs() << "[DataflowPlan] plan: " << plan.routes.size() << " routes, " << plan.streams.size() << " streams"
                  << (plan.persistent ? ", persistent kernel" : "") << (plan.bdOnce ? ", BD write-once" : "")
                  << " (DMA program derived in dfschedule once the resources are assigned)\n";

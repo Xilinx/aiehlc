@@ -52,8 +52,25 @@ struct EnableExtToAieShimPortpattern: public ConversionPattern {
         auto parentFunc = op->getParentOfType<func::FuncOp>();
         Value deviceInst = parentFunc.getArgument(0);
 
-        StringRef callee = "XAie_EnableShimDmaToAieStrmPort";
         Value arg0 = rewriter.create<mlir::emitc::ConstantOp>(op->getLoc(), rewriter.getI32Type(),rewriter.getI32IntegerAttr(portidx));
+        if (auto plw = op->getAttrOfType<IntegerAttr>("routinghw.pl_width")) {
+            // PLIO (dataflow plan, AIEHLC_PLAN_PL_COLS): the PL input port of a data mover, not the shim DMA -- the PL
+            // interface at its width (128 bits: channels portidx and portidx + 1), then the port into the switch.
+            Value width = rewriter.create<mlir::emitc::ConstantOp>(
+                op->getLoc(), emitc::OpaqueType::get(rewriter.getContext(), "XAie_PlIfWidth"),
+                emitc::OpaqueAttr::get(rewriter.getContext(),
+                                       plw.getInt() == 128 ? "PLIF_WIDTH_128" : "PLIF_WIDTH_64"));
+            rewriter.create<mlir::emitc::CallOpaqueOp>(op->getLoc(), TypeRange{rewriter.getI32Type()},
+                                                       "XAie_PlToAieIntfEnable",
+                                                       ValueRange{deviceInst, tileLocOp.getResult(0), arg0, width});
+            if (portidx == 2 || portidx == 3 || portidx == 6 || portidx == 7) // the ports shared with the shim DMA
+                rewriter.create<mlir::emitc::CallOpaqueOp>(op->getLoc(), TypeRange{rewriter.getI32Type()},
+                                                           "XAie_EnablePlToAieStrmPort",
+                                                           ValueRange{deviceInst, tileLocOp.getResult(0), arg0});
+            rewriter.eraseOp(op);
+            return success();
+        }
+        StringRef callee = "XAie_EnableShimDmaToAieStrmPort";
         auto callOp = rewriter.create<mlir::emitc::CallOp>(op->getLoc(), callee, TypeRange{rewriter.getI32Type()},
                                                            ValueRange{deviceInst, tileLocOp.getResult(0), arg0});
 

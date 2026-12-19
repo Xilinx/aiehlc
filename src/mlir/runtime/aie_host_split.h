@@ -72,6 +72,10 @@ static inline unsigned long long ahs_now(void) {
 #if defined(__aarch64__) && !defined(__AIESIM__) && !defined(__chess__)
 #if defined(__linux__)
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+#elif defined(AIEHLC_LP_TRACE)
+    /* debug timeline: ordered reads (without the isb the counter read may be taken early, so a short call can
+       end before it began) */
+    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v)::"memory");
 #else
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
 #endif

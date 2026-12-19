@@ -20,23 +20,53 @@ run_cmd() {
 }
 
 usage() {
-    echo "Usage: $0 --runtime-source-file <path> --aie-version <version> [--kernel-count <count>] [--kernel <source> [<directory>]] [--aielib-only] [--prettydebug] [-gdb] [--profiling] [--skip-bss|--skip-port-bss] [-serialize] [-fast] [--rebuild-alib] [--define NAME[=VALUE]]..."
+    echo "Usage: $0 --runtime-source-file <path> --aie-version <version> [--kernel-count <count>] [--kernel <source> [<directory>]] [--aielib-only] [--prettydebug] [-gdb] [--profiling] [--skip-bss|--skip-port-bss] [--single-elf] [-serialize] [-fast] [--rebuild-alib] [--warm-launch] [--persistent] [--fast-shim-bd] [--kco-table] [--define NAME[=VALUE]]..."
     echo "  --platform    baremetal (default) | sim | linux | baremetal_debug"
     echo "                'baremetal_debug' builds a baremetal ELF and writes sim_config.sh so the debug"
     echo "                UI can run either a hardware test or a simulator run from one build."
     echo "  --define NAME[=VALUE]  a build-time macro for every stage: front end, x86 kernel trace, dataflow plan,"
     echo "                kernel and host compile (repeatable; also AIEHLC_DEFINES=\"-DNAME=VALUE ...\"). EXTRA_DEFS"
     echo "                reaches the host compile only and is refused for a macro the source uses."
+    echo "  -O0|-O1|-O2   compiler optimization level (default -O0; also AIEHLC_OPT_LEVEL=n). From -O1 the compiler"
+    echo "                picks how each launch reaches the shim BDs: MMIO, or control packets on the control column"
+    echo "                when the plan allows it and its cost model says they are cheaper (doc/design/launch_header.md)."
     echo "  --profiling   build the host with the PMU profiling layer (-DAIEHLC_PROFILING=1)"
     echo "  --skip-bss    skip .bss zero-init on kernel load except segments <=64 B (-DAIEHLC_SKIP_BSS_DEFAULT=1; unsafe if the kernel reads a bigger zeroed array)"
     echo "  --skip-port-bss  skip zero-init only for DMA port-buffer .bss (buf_in_*/buf_out_*), keep it for the rest (-DAIEHLC_SKIP_BSS_DEFAULT=2)"
+    echo "  --single-elf  aiehlc --single-elf: the kernels of one mesh (equal arity) become ONE core ELF kernel_<a>__<b>.cc"
+    echo "                whose main() runs the kernel selected by the mode word __aiehlc_mode (host: __Runtime_set_core_mode)"
     echo "  -serialize    take an exclusive lock on thirdparty/alib for the whole run, so parallel aiehlc.sh runs"
     echo "                on this tree wait for each other (also AIEHLC_SERIALIZE=1). Default: no lock -- two runs"
     echo "                at once on one tree can wipe each other's alib; use separate worktrees or -serialize."
     echo "  --rebuild-alib  rebuild thirdparty/alib (aie-rt) even when its key says it is current (also"
     echo "                AIEHLC_ALIB_REBUILD=1). Default: skipped when alib/.aiehlc_libcache_key matches."
     echo "  -fast         faster rebuilds, same output: share compiled kernel .o across build dirs (AIEHLC_FAST=1;"
-    echo "                cache AIEHLC_KOBJ_CACHE, default ~/.cache/aiehlc/kobj, capped at AIEHLC_KOBJ_CACHE_MAX_MB=4096)"
+    echo "                cache AIEHLC_KOBJ_CACHE, default ~/.cache/aiehlc/kobj, pruned towards AIEHLC_KOBJ_CACHE_MAX_MB=8192,"
+    echo "                never an entry used in the last AIEHLC_KOBJ_CACHE_KEEP_HOURS=24)"
+    echo "  --kernel-dispatch local|lsf|hosts|lsf+hosts   where the kernels of a multi-kernel program compile (also"
+    echo "                AIEHLC_KERNEL_DISPATCH; default local: HOSTCOMPILE_KERNEL_JOBS at once on this machine, one"
+    echo "                thread each; default 8, or AIEHLC_BUILD_THREADS). lsf: worker jobs on an LSF cluster (bsub);"
+    echo "                hosts: workers on other machines over ssh. Both need AIEHLC_KDISPATCH_SHARED=<directory this"
+    echo "                machine and the workers see under one path>. Settings: AIEHLC_KDISPATCH_LSF_JOBS (50),"
+    echo "                _LSF_QUEUE, _LSF_RUNLIMIT (60 min), _LSF_MEM (6000 MB), _LSF_ARGS (more bsub arguments, e.g."
+    echo "                the OS the AIE tools need); AIEHLC_KDISPATCH_HOSTS=\"host:jobs[:tmpdir] ...\";"
+    echo "                AIEHLC_KDISPATCH_RETRIES (1, then the kernel compiles here), AIEHLC_KDISPATCH_TIMEOUT (1800 s)."
+    echo "                The objects land in the kernel object cache (AIEHLC_KOBJ_CACHE) as after a local build."
+    echo "                Details: the header of script/kdispatch.sh, script/README.md."
+    echo "  front end of a many-kernel program (environment; all off by default, the output is the same with them):"
+    echo "                AIEHLC_TRACE_JOBS=<n> kernel traces at once (8); AIEHLC_SOURCE_MEMO=1 memos of the kernel"
+    echo "                analysis; AIEHLC_FE_DATA_STUBS=1 the front end parses stubs of the large data headers;"
+    echo "                AIEHLC_TRACE_PCH=1 the traces compile the text they share once (precompiled header);"
+    echo "                AIEHLC_PHASE_TIMES=1 seconds per front-end phase on stderr; AIEHLC_KERNEL_EXPORT=1 also"
+    echo "                writes aout/<kernel>.cc in the tiling path. Details: script/README.md."
+    echo "  --persistent  load + launch the kernel once; later launches only re-arm shim BDs"
+    echo "                (script/persist_transform.py; needs #pragma KERNELCONFIGOFFLOAD)"
+    echo "  --warm-launch cheap relaunch of the same kernel ELF: --skip-bss + hardware DM zeroisation,"
+    echo "                program memory kept warm, whole-register core/DMA reset (baremetal HW only)"
+    echo "  --fast-shim-bd faster host shim-BD programming: outputs programmed after the inputs, shim BD"
+    echo "                templates built before the launch, VEK280 shim BDs written from a cached template"
+    echo "  --kco-table   KERNELCONFIGOFFLOAD output dispatch as a table + loop (smaller .text on big meshes)"
+    echo "  --gen-only    stop after code generation (host.cc / kernel*.cc / routing*.cc under aout/)"
     return 1
 }
 
@@ -387,21 +417,36 @@ USE_LOCAL_AIERT_BSP=0
 PRETTY_DEBUG=0
 SIM_TILES=""
 GDB_MODE=0
+GEN_ONLY=0   # --gen-only: stop after code generation (host.cc / kernel*.cc / routing*.cc under aout/)
 # Reset every run: this script is sourced, so a flag from a previous invocation
 # in the same shell would otherwise persist.
 PROFILING=0
 SKIP_BSS=0
+SINGLE_ELF=0
+WARM_LAUNCH=0
+FAST_SHIM_BD=0
+KCO_TABLE=0
+PERSISTENT=0
 FAST=""
 # Build-time macros for EVERY stage (front end, x86 kernel trace, dataflow plan, kernel compile, host
 # compile): AIEHLC_DEFINES="-DNAME=VALUE ..." from the caller plus each --define NAME[=VALUE]. aiehlc
 # writes them as #define lines at the top of the source text (injectUserDefines), so everything built
 # from it -- kernel.cc, host.cc, the KOBJ cache key -- follows. Not exported: this script is sourced.
 USER_DEFINES="${AIEHLC_DEFINES:-}"
+OPT_LEVEL="${AIEHLC_OPT_LEVEL:-0}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        -O0|-O1|-O2|-O3)
+            OPT_LEVEL="${1#-O}"
+            shift
+            ;;
         -help)
             usage
             return 0
+            ;;
+        --gen-only)
+            GEN_ONLY=1
+            shift
             ;;
         --runtime-source-file)
             runtime_source_file="$2"
@@ -467,9 +512,34 @@ while [[ $# -gt 0 ]]; do
             SKIP_BSS=1
             shift
             ;;
+        --single-elf)
+            SINGLE_ELF=1
+            shift
+            ;;
+        --persistent)
+            PERSISTENT=1
+            shift
+            ;;
+        --warm-launch)
+            SKIP_BSS=1
+            WARM_LAUNCH=1
+            shift
+            ;;
+        --fast-shim-bd)
+            FAST_SHIM_BD=1
+            shift
+            ;;
+        --kco-table)
+            KCO_TABLE=1
+            shift
+            ;;
         -fast|--fast)
             FAST=1
             shift
+            ;;
+        --kernel-dispatch)
+            export AIEHLC_KERNEL_DISPATCH="$2"
+            shift 2
             ;;
         --define)
             USER_DEFINES="${USER_DEFINES} -D$2"
@@ -528,10 +598,40 @@ if [ -n "${EXTRA_DEFS:-}" ] && [ -n "$runtime_source_file" ]; then
     done
 fi
 
-if [[ -z "${LLVM_AIE_PATH:-}" ]]; then
-    export LLVM_AIE_PATH="${AIEHLC_DIR}/thirdparty/llvm-aie-22.0.0.20261020/llvm-aie"
-    [ -x "${AIEHLC_DIR}/thirdparty/llvm-aie/bin/clang++" ] && export LLVM_AIE_PATH="${AIEHLC_DIR}/thirdparty/llvm-aie"
-fi
+# llvm-aie search order: release/prebuild/llvm-aie (the patched build shipped with the release,
+# see release/prebuild/llvm-aie.version), then thirdparty/llvm-aie, then the versioned thirdparty install.
+# A path the caller set wins, except the thirdparty defaults (setup.sh exports one of them), which yield to
+# the prebuild.
+# Paths are compared canonicalized: setup.sh exports "<repo>/script/..//thirdparty/llvm-aie", which is
+# never string-equal to what is built here.
+_aiehlc_llvm_aie_root="$(realpath -m "${AIEHLC_DIR}")"
+_aiehlc_llvm_aie_tp="${_aiehlc_llvm_aie_root}/thirdparty/llvm-aie"
+_aiehlc_llvm_aie_tpv="${_aiehlc_llvm_aie_root}/thirdparty/llvm-aie-22.0.0.20261020/llvm-aie"
+_aiehlc_llvm_aie_pb="${_aiehlc_llvm_aie_root}/release/prebuild/llvm-aie"
+_aiehlc_llvm_aie_cur=""
+[ -n "${LLVM_AIE_PATH:-}" ] && _aiehlc_llvm_aie_cur="$(realpath -m "${LLVM_AIE_PATH}")"
+case "$_aiehlc_llvm_aie_cur" in
+    ""|"$_aiehlc_llvm_aie_tp"|"$_aiehlc_llvm_aie_tpv")
+        if [ -x "$_aiehlc_llvm_aie_pb/bin/clang++" ]; then
+            export LLVM_AIE_PATH="$_aiehlc_llvm_aie_pb"
+        elif [ -x "$_aiehlc_llvm_aie_tp/bin/clang++" ]; then
+            export LLVM_AIE_PATH="$_aiehlc_llvm_aie_tp"
+        elif [ -z "${LLVM_AIE_PATH:-}" ]; then
+            export LLVM_AIE_PATH="$_aiehlc_llvm_aie_tpv"
+        fi
+        ;;
+    *)
+        if [ ! -x "$_aiehlc_llvm_aie_cur/bin/clang++" ] && [ -x "$_aiehlc_llvm_aie_pb/bin/clang++" ]; then
+            # A stale value (e.g. exported by another checkout's setup.sh) with no compiler behind it.
+            echo "aiehlc.sh: WARNING: LLVM_AIE_PATH=${LLVM_AIE_PATH} has no bin/clang++; using ${_aiehlc_llvm_aie_pb}"
+            export LLVM_AIE_PATH="$_aiehlc_llvm_aie_pb"
+        elif [ "$_aiehlc_llvm_aie_cur" != "$_aiehlc_llvm_aie_pb" ] && [ -x "$_aiehlc_llvm_aie_pb/bin/clang++" ]; then
+            echo "aiehlc.sh: NOTE: LLVM_AIE_PATH=${LLVM_AIE_PATH} is set in the environment, so it is used instead of"
+            echo "  ${_aiehlc_llvm_aie_pb}. Run 'unset LLVM_AIE_PATH' to use the release prebuild."
+        fi
+        ;;
+esac
+unset _aiehlc_llvm_aie_root _aiehlc_llvm_aie_cur _aiehlc_llvm_aie_tp _aiehlc_llvm_aie_tpv _aiehlc_llvm_aie_pb
 
 #set up env
 run_cmd "source $SCRIPT_DIR/setup.sh --path-set-only"
@@ -742,8 +842,25 @@ fi
 # Build the aiehlc argument list once, then run it either directly through the
 # custom loader or under gdb (-gdb). This keeps the two invocation paths in sync.
 AIEHLC_ARGS=()
+# AIEHLC_FE_DATA_STUBS=1: the front end parses stubs of the large data headers of the source directory
+# (script/fe_data_stubs.py: big array initializers dropped, declarations kept) instead of the headers
+# themselves. It only rewrites source text, so the generated files are the same; the kernel and host
+# compiles and the worklocal copies use the real headers. Off by default.
+AIEHLC_FE_STUB_DIR=""
+if [ -n "${AIEHLC_FE_DATA_STUBS:-}" ] && [ "${AIEHLC_FE_DATA_STUBS}" != "0" ]; then
+    AIEHLC_FE_STUB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aiehlc_festubs.XXXXXX")"
+    if python3 "${AIEHLC_DIR}/script/fe_data_stubs.py" "${SOURCE_DIR}" "${AIEHLC_FE_STUB_DIR}" \
+            "${AIEHLC_FE_DATA_STUBS_MIN_BYTES:-262144}"; then
+        AIEHLC_ARGS+=(--extra-arg="-I${AIEHLC_FE_STUB_DIR}") # first: in front of -I${SOURCE_DIR}
+    else
+        echo "aiehlc.sh: front-end data stubs not made, the front end parses the headers themselves"
+    fi
+fi
 if [[ "$use_llvm_aie" == "true" ]]; then
     AIEHLC_ARGS+=(--use-llvm-aie)
+fi
+if [ "$SINGLE_ELF" -eq 1 ]; then
+    AIEHLC_ARGS+=(--single-elf)
 fi
 AIEHLC_ARGS+=(
     --extra-arg="-DAIE_GEN=${aie_version}"
@@ -752,6 +869,7 @@ AIEHLC_ARGS+=(
     --extra-arg="-I${ARCH_APU_AINC}" --extra-arg="-I${SECONDARY_ARCH_APU_AINC}"
     --extra-arg="-I$XILINX_VITIS_AIETOOLS/include" --extra-arg="-I${CLANG_INCLUDE_PATH}" --extra-arg="-I${AIEHLC_DIR}/include/llvm"
     --extra-arg="-I${SOURCE_DIR}" --extra-arg="-I${AIEHLC_DIR}/src/mlir/runtime"
+    --extra-arg="-I${AIEHLC_DIR}/src/aiednn/micro" --extra-arg="-I${AIEHLC_DIR}/src/aiednn/engine/micro"
     --extra-arg="-I${AIEHLC_DIR}/include"
     # Keep LAST: fallbacks for BSP headers that only exist on the armclang
     # branch of the standalone BSP. aiehlc parses with Clang, so __clang__ is
@@ -760,6 +878,13 @@ AIEHLC_ARGS+=(
     # header (Gen5 / cortexa78) the earlier -I dirs still win.
     --extra-arg="-I${AIEHLC_DIR}/include/bspcompat"
 )
+# Split-layout BSP: per-CPU timestamp name xtime_l.h expects (bspcompat_defs.sh).
+source "${AIEHLC_DIR}/script/bspcompat_defs.sh"
+if [[ "$aie_version" == "1" || "$aie_version" == "2" ]]; then
+    for _def in $(bspcompat_defs "${ARCH_APU_AINC}"); do
+        AIEHLC_ARGS+=(--extra-arg="${_def}")
+    done
+fi
 if [ -n "$AIEHLC_SIM_DEFINE" ]; then
     AIEHLC_ARGS+=("$AIEHLC_SIM_DEFINE")
 fi
@@ -769,6 +894,22 @@ fi
 if [[ "$aie_version" == "2" ]]; then
     AIEHLC_ARGS+=(--extra-arg="-DXPAR_CPU_CORTEXA72_0_TIMESTAMP_CLK_FREQ=99999908")
 fi
+
+rm -f "$(pwd)/aout/worklocal"/routing_*.cc
+
+PIPE_ENV=()
+if [ "${FAST_SHIM_BD}" -eq 1 ]; then
+    PIPE_ENV=(AIEHLC_OUTPUTS_LAST=1 AIEHLC_BDT_PREPARE=1)
+fi
+if [ "${KCO_TABLE}" -eq 1 ]; then
+    PIPE_ENV+=(AIEHLC_KCO_TABLE=1)
+fi
+
+# The kernel analysis trace compiles the kernel body on x86 against runtime headers (x86 emulation of
+# the AIE API, block io, lut8). Give it THIS tree's, the ones the kernel and host compiles below use;
+# the aiehlc binary otherwise falls back to the tree it was built in (another checkout, with whatever
+# is being edited there). A value set by the caller wins. Not exported: aiehlc.sh is sourced.
+AIEHLC_TRACE_RT="${AIEHLC_TRACE_RUNTIME_DIR:-$(cd "${AIEHLC_DIR}/src/mlir/runtime" 2>/dev/null && pwd)}"
 
 if [ "$GDB_MODE" -eq 1 ]; then
     # Debug aiehlc under gdb. aiehlc is passed directly as the *exec file* so gdb
@@ -783,7 +924,7 @@ if [ "$GDB_MODE" -eq 1 ]; then
     echo "Launching aiehlc under gdb (-gdb)..."
     echo "  Tip: 'run' to start, 'bt' on crash, 'break <fn>' before run. aiehlc args are pre-set."
     dbg_echo "+ gdb --args ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
-    AIEHLC_DEFINES="${USER_DEFINES}" gdb --args "${AIEHLC}" \
+    AIEHLC_TRACE_RUNTIME_DIR="${AIEHLC_TRACE_RT}" AIEHLC_DEFINES="${USER_DEFINES}" AIEHLC_OPT_LEVEL="${OPT_LEVEL}" env "${PIPE_ENV[@]}" gdb --args "${AIEHLC}" \
         "${AIEHLC_ARGS[@]}" \
         ${runtime_source_file} --
     AIEHLC_RC=$?
@@ -791,11 +932,17 @@ else
     dbg_echo "+ $LD_SO --library-path ${LIB_PATH}:${LIB_BASE_PATH} ${AIEHLC} ${AIEHLC_ARGS[*]} ${runtime_source_file} --"
     _aiehlc_launch=("${AIEHLC}")
     [ -n "${LD_SO:-}" ] && _aiehlc_launch=("$LD_SO" --library-path "${LIB_PATH}:${LIB_BASE_PATH}" "${AIEHLC}")
-    AIEHLC_DEFINES="${USER_DEFINES}" "${_aiehlc_launch[@]}" \
+    # The kernel trace compiles the prologue with g++ and only -I <source dir> and the runtime dir; it
+    # does not see src/aiednn/micro (requant.h) and src/aiednn/engine/micro (the conv template micro-kernels).
+    # CPLUS_INCLUDE_PATH on the aiehlc process reaches them.
+    CPLUS_INCLUDE_PATH="${AIEHLC_DIR}/src/aiednn/micro:${AIEHLC_DIR}/src/aiednn/engine/micro${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}" \
+    AIEHLC_TRACE_RUNTIME_DIR="${AIEHLC_TRACE_RT}" \
+    AIEHLC_DEFINES="${USER_DEFINES}" AIEHLC_OPT_LEVEL="${OPT_LEVEL}" env "${PIPE_ENV[@]}" "${_aiehlc_launch[@]}" \
         "${AIEHLC_ARGS[@]}" \
         ${runtime_source_file} -- 2> >(tee "$AIEHLC_ERRLOG" >&2)
     AIEHLC_RC=$?
 fi
+[ -n "${AIEHLC_FE_STUB_DIR}" ] && rm -rf "${AIEHLC_FE_STUB_DIR}"
 if [ $AIEHLC_RC -ne 0 ]; then
     echo ""
     echo "==========================================================="
@@ -812,11 +959,35 @@ if [ $AIEHLC_RC -ne 0 ]; then
 fi
 rm -f "$AIEHLC_ERRLOG"
 
+# Kept IR: the program-scope IR beside the per-op levels aiehlc wrote to aout/ir/ (aout/ir/<op>/<level>.mlir), so
+# that aout/ir holds the last IR of every level the generated sources were printed from (script/ci/ir_guard.sh).
+# A hard link where possible: program_dfschedule.mlir of a large program is about 1 GB. AIEHLC_KEEP_IR=0: off.
+if [ "${AIEHLC_KEEP_IR:-1}" != 0 ]; then
+    for _kept in program_routing program_dfschedule program_memtile_regions; do
+        if [ -f "$(pwd)/aout/worklocal/${_kept}.mlir" ]; then
+            mkdir -p "$(pwd)/aout/ir"
+            ln -f "$(pwd)/aout/worklocal/${_kept}.mlir" "$(pwd)/aout/ir/${_kept}.mlir" 2>/dev/null ||
+                cp -p "$(pwd)/aout/worklocal/${_kept}.mlir" "$(pwd)/aout/ir/${_kept}.mlir"
+        fi
+    done
+fi
+
+# AIEHLC_FRONTEND_ONLY=1: stop after the front end (aiehlc), before the kernel / host compiles. For timing the
+# front end and for comparing its generated sources (aout/worklocal) between two compilers.
+if [ -n "${AIEHLC_FRONTEND_ONLY:-}" ]; then
+    echo "frontend only (AIEHLC_FRONTEND_ONLY): rc=$AIEHLC_RC, generated sources under aout/"
+    return $AIEHLC_RC
+fi
+
 # -gdb is for debugging aiehlc / inspecting the generated IR only. Once the gdb
 # session ends, skip the rest of the flow (tiling delegation, kernel + host
 # compilation, prettydebug). The IR is already emitted under aout/.
 if [ "$GDB_MODE" -eq 1 ]; then
     echo "gdb session finished (-gdb): skipping kernel/host build. Generated IR is under aout/."
+    return 0
+fi
+if [ "$GEN_ONLY" -eq 1 ]; then
+    echo "[aiehlc] --gen-only: code generated under $(pwd)/aout/ (kernel / host builds skipped)."
     return 0
 fi
 
@@ -856,7 +1027,7 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
     # Non-fatal: header generation must never break the build (set -e is active).
     if [ -f "${WORKLOCAL_DIR}/routingresourcemap.json" ]; then
         echo "Generating routing resource map header..."
-        if python3 "${AIEHLC_DIR}/src/tool/debug/resource_json_to_header.py" \
+        if python3 "${AIEHLC_DIR}/script/resource_json_to_header.py" \
                 "${WORKLOCAL_DIR}/routingresourcemap.json" \
                 --out "${WORKLOCAL_DIR}/aie_resource_map.h"; then
             echo "    ${WORKLOCAL_DIR}/aie_resource_map.h"
@@ -865,10 +1036,19 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
         fi
     fi
 
+    if [ "${PERSISTENT}" -eq 1 ]; then
+        python3 "${AIEHLC_DIR}/script/persist_transform.py" "${WORKLOCAL_DIR}" || return 1
+    fi
     # Run hostcompile.sh with WORKLOCAL_DIR pointing at aout/worklocal.
     hc_extra_defs="${EXTRA_DEFS:-}"
     if [ "${SKIP_BSS}" -ne 0 ]; then
         hc_extra_defs="${hc_extra_defs} -DAIEHLC_SKIP_BSS_DEFAULT=${SKIP_BSS}"
+    fi
+    if [ "${WARM_LAUNCH}" -eq 1 ]; then
+        hc_extra_defs="${hc_extra_defs} -DAIEHLC_WARM_TEXT -DAIEHLC_HW_ZERO_BSS -DAIEHLC_PLAIN_WRITE_RESET"
+    fi
+    if [ "${FAST_SHIM_BD}" -eq 1 ]; then
+        hc_extra_defs="${hc_extra_defs} -DAIEHLC_BD_TEMPLATE"
     fi
     aiehlc_ts host_link_begin
     # KERNEL_DIR: hostcompile.sh cd's into WORKLOCAL_DIR before it sources kc.sh,
@@ -929,6 +1109,16 @@ if [ -f "${HOST_BUILD_DIR}/worklocal/host.cc" ]; then
         if ! python3 "${AIEHLC_DIR}/script/test/flowcheck.py" "${WORKLOCAL_DIR}"; then
             echo "    WARNING: flowcheck FAILED -- routing.cc does not deliver the dataflows above as the"
             echo "    dmaphop IR intends; expect a hang or wrong data on the board."
+        fi
+    fi
+
+    # Dataflow-plan inputs (script/test/plancheck.py): the plan's shims read the DDR image
+    # aiehlc_plan_arrange writes; a host that passes the row-major tensor feeds every core
+    # well-formed blocks of the wrong data, which no kernel-side check sees. Non-fatal.
+    if ls "${WORKLOCAL_DIR}"/aiehlc_plan*.h >/dev/null 2>&1; then
+        if ! python3 "${AIEHLC_DIR}/script/test/plancheck.py" "${WORKLOCAL_DIR}"; then
+            echo "    WARNING: plancheck -- a dataflow-plan input needs aiehlc_plan_arrange on the host;"
+            echo "    without it the cores compute on the wrong blocks."
         fi
     fi
 
@@ -1082,7 +1272,7 @@ dbg_echo "BAREMETAL_AIENGINE_LIB: ${BAREMETAL_AIENGINE_LIB}"
 
 # Full src/mlir/runtime set to link into the single-kernel (raw-XAie) host.
 # Previously only aie_runtime_common.c was linked; the tiling flow
-# (script/hostcompile.sh) links all four. Kept in ONE array so the baremetal
+# (script/hostcompile.sh) links the same set. Kept in ONE array so the baremetal
 # and linux link branches below cannot drift. The raw aout/host.cc references
 # no __Runtime_* symbols, so -Wl,--gc-sections (added on the links) dead-strips
 # the unused runtime, including __Runtime_routing_init's unconditional call to
@@ -1098,6 +1288,8 @@ RUNTIME_SRCS=(
     "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_common.c"
     "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_control_plan.c"
     "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_resource.c"
+    "${AIEHLC_DIR}/src/mlir/runtime/aie_ctrlpkt_encode.c"
+    "${AIEHLC_DIR}/src/mlir/runtime/aie_runtime_xaie_seq.c"
 )
 RT_ROUTING_STUB="$(pwd)/aout/rt_routing_stub.c"
 cat > "${RT_ROUTING_STUB}" <<'EOF'

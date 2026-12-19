@@ -169,6 +169,30 @@ def KernelBlockAttr : routingattr<"KernelBlock"> {
   }];
 }
 
+// The memory layout of ONE kernel-only port's tensor (#pragma aie_layout, doc/design/dmaphop_dataflow_plan.md
+// "Tensor layout"): the kernel keeps its logical blocks over its aie::shape, and logical element e (row-major
+// index over that shape) sits at element address offset + sum_d i_d * strides[d], where (i_0 .. i_k) is e in
+// the mixed radix of `extents` (outermost first). A YOLO P8 buffer [plane][H+2][pitch][8] read or written by
+// interior pixels only is one such view. base_p0 / base_p1: the kernel's per-core block origin per tensor dim
+// (block origin of core (p0, p1) = base_p0 * p0 + base_p1 * p1), which the output gather places through the view.
+// Every field printed, arrays as DenseI64ArrayAttr, so the dump parses back (skill mlirattrarrayroundtrip).
+def TensorLayoutAttr : routingattr<"TensorLayout"> {
+  let mnemonic = "tensor_layout";
+  let summary = "element address of a kernel-only port's logical tensor (strided view over the caller's buffer)";
+  let cppNamespace = "routing";
+  let parameters = (ins
+    "int64_t":$offset,
+    "::mlir::DenseI64ArrayAttr":$extents,
+    "::mlir::DenseI64ArrayAttr":$strides,
+    "::mlir::DenseI64ArrayAttr":$base_p0,
+    "::mlir::DenseI64ArrayAttr":$base_p1
+  );
+  let assemblyFormat = [{
+    `<` `offset` `=` $offset `,` `extents` `=` $extents `,` `strides` `=` $strides `,`
+    `base_p0` `=` $base_p0 `,` `base_p1` `=` $base_p1 `>`
+  }];
+}
+
 // Kernel-level on-core round schedule that is not a property of any single
 // tensor. Carried on the routing func (`routing.kernel_tiling`), which lives
 // through every stage. Replaces the flat `routing.{tile_m,tile_rows,m_rounds,
