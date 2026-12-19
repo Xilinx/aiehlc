@@ -1,0 +1,45 @@
+{
+ "schema": 1,
+ "name": "at_g",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "attention",
+   "when": [],
+   "rule": "generic",
+   "note": "a program member only at 4 heads (the 4 x 4 mesh)"
+  }
+ ],
+ "files": {
+  "kernel": "at_g_kernel.cc",
+  "test": "at_g_test.cc",
+  "gen": "at_gen_data.py"
+ },
+ "gen": {
+  "form": "outdir_layer",
+  "env": {
+   "AT_GEOM": "1"
+  },
+  "remap": {
+   "at_data.h": "inst_data.h",
+   "at_params.h": "inst_params.h"
+  },
+  "test_only": "ATG_\\w+",
+  "count_define": "ATG_N"
+ },
+ "member": {
+  "test": "at_g_test_m.cc",
+  "data_names": [
+   null,
+   "chain_out"
+  ],
+  "append_golden": true,
+  "per_image": true,
+  "api_prefix": "at",
+  "extra_names": [
+   "chain_out"
+  ]
+ },
+ "doc": "Attention of any geometry in place on the P8 buffers (any head count, key / head dimension and token count; mesh heads x 4). Geometry is the ATL_* literals of at_gen_data.py with AT_GEOM=1. A program member only at 4 heads."
+}

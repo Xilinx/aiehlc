@@ -1,0 +1,66 @@
+{
+  "format": "aiehlc-pipeline/1",
+  "name": "multicampose",
+  "about": [
+    "The 15-camera pose pipeline on GENERATED kernels: what `net_pipeline.py source --chain --app` adds to the",
+    "chains of member slices to make them the application. 15 frames -> det_prep -> pose network -> det_post",
+    "(top-4 boxes per camera) -> kp_crop (60 ROIs) -> HRNet -> kp_post (17 keypoints per ROI) -> pose_check",
+    "(one hash per tick, the engine pipeline's). The op bodies are plain C (pose_gen_ops.h); every op takes the",
+    "image range [first, first + n) of the tick, so a step can be given to several cores in ranges.",
+    "buffers: no `slots`, so net_pipeline.py computes the rings of full overlap (boxes 10, nbox 9, kps 2: det_post",
+    "writes boxes / nbox, kp_post reads them behind the six HRNet slices). With rings of 3, as in the engine",
+    "pipeline, only three ticks are between det_post and kp_post: 84.9 ms per tick where every stage needs 45 ms",
+    "(board log n1_a1g3; computed rings: 57.1 ms, n1_a1g3r). memory: the DDR regions of a board are not here",
+    "(`--memory vek385_ddr.json`).",
+    "Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved. SPDX-License-Identifier: Apache-2.0"
+  ],
+  "ticks": 96,
+  "nets": {
+    "pose": "../gen/yolo26n_pose.net.json",
+    "hrnet": "../gen/hrnet_w32_128.net.json"
+  },
+  "tensors": {
+    "img": "pose:input",
+    "box": ["pose:c147", "pose:c158", "pose:c169"],
+    "cls": ["pose:c152", "pose:c163", "pose:c174"],
+    "rois": "hrnet:input",
+    "heat": "hrnet:c484"
+  },
+  "tensor_slots": 2,
+  "files": ["pose_gen_ops.h", "pose_ops.h", "pipe_common.h"],
+  "inputs": ["pipe_gen.h"],
+  "header": [
+    "#define PIPE_TICKS NET_TICKS",
+    "#include \"pose_gen_ops.h\" /* the op bodies; pipe_gen.h = the pipeline's inputs (make_pipeline.py) */"
+  ],
+  "params": [
+    {"decl": "const uint8_t *frames", "arg": "pipe_frames"},
+    {"decl": "int *bad", "arg": "&pose_bad[t]"}
+  ],
+  "buffers": [
+    {"decl": "box_t boxes[PIPE_NCAM][PIPE_NROI]"},
+    {"decl": "int nbox[PIPE_NCAM]"},
+    {"decl": "float kps[PIPE_NCAM * PIPE_NROI][17][3]"}
+  ],
+  "ops": [
+    "int det_prep(const uint8_t *frames, void *img, int t, int first, int n)",
+    "int det_post(const void *box8, const void *cls8, const void *box16, const void *cls16, const void *box32, const void *cls32, box_t (*boxes)[PIPE_NROI], int *nbox, int t, int first, int n)",
+    "int kp_crop(const uint8_t *frames, const box_t (*boxes)[PIPE_NROI], const int *nbox, void *rois, int t, int first, int n)",
+    "int kp_post(const void *heat, const box_t (*boxes)[PIPE_NROI], const int *nbox, float (*kps)[17][3], int t, int first, int n)",
+    "int pose_check(const float (*kps)[17][3], const box_t (*boxes)[PIPE_NROI], int t)"
+  ],
+  "tick": [
+    {"op": "det_prep", "cpu": 1, "args": ["frames", "img", "t", 0, 8]},
+    {"op": "det_prep", "cpu": 2, "args": ["frames", "img", "t", 8, 7]},
+    {"net": "pose", "cpu": 0},
+    {"op": "det_post", "cpu": 3, "args": ["box.0", "cls.0", "box.1", "cls.1", "box.2", "cls.2", "boxes", "nbox", "t", 0, 15]},
+    {"op": "kp_crop", "cpu": 4, "args": ["frames", "boxes", "nbox", "rois", "t", 0, 60]},
+    {"net": "hrnet", "cpu": 0},
+    {"op": "kp_post", "cpu": 5, "args": ["heat", "boxes", "nbox", "kps", "t", 0, 60]},
+    {"op": "pose_check", "cpu": 0, "args": ["kps", "boxes", "t"], "result": "bad"}
+  ],
+  "after": [
+    "aie_pipeline_print(net_tick);",
+    "return pose_finish(pose_bad, aie_pipeline_done_ms(net_tick), PIPE_TICKS);"
+  ]
+}

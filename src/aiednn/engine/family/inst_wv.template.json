@@ -1,0 +1,38 @@
+{
+ "schema": 1,
+ "name": "inst_wv",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0"
+   ],
+   "note": "not picked by a planner rule: the layers that carry a table entry of the network description (SINGLE_FAMILY)"
+  }
+ ],
+ "files": {
+  "kernel": "inst_wv_kernel.cc",
+  "test": "inst_wv_test.cc",
+  "gen": "inst_wv_gen_data.py",
+  "defs_script": "inst_wv_defs.py"
+ },
+ "gen": {
+  "remap": {
+   "inst_wv_data.h": "inst_data.h",
+   "inst_wv_params.h": "inst_params.h"
+  },
+  "test_only": "INSTW_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "count_define": "INSTW_N"
+ },
+ "member": {
+  "test": "inst_wv_test_m.cc",
+  "data_names": [
+   "inst_wv_x",
+   "inst_wv_ref"
+  ],
+  "w3": true
+ },
+ "doc": "One-launch wide 1x1: every output plane of the layer in one launch; inst_wv_defs.py prints the define set per layer. Taken by the --single build of the layers with a SINGLE_FAMILY entry."
+}

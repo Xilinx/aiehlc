@@ -1,0 +1,153 @@
+{
+ "schema": 1,
+ "name": "aiednn_conv1x1w",
+ "kind": "kernel",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0"
+   ],
+   "note": "as a template member in place of the family inst_w, row form (net_gen3 --template-members)"
+  }
+ ],
+ "files": {
+  "kernel": "conv1x1_wide_kernel.cc",
+  "python": [
+   "../conv1x1.py"
+  ],
+  "headers": [
+   "../micro/conv1x1.h",
+   "../micro/conv_epilogue.h"
+  ]
+ },
+ "function": "aiednn_conv1x1w",
+ "params": [
+  {
+   "name": "L",
+   "type": "typename",
+   "doc": "the layer record (generated <name>_layer.h): the epilogue policy, its constants and the parameter records"
+  },
+  {
+   "name": "CB",
+   "type": "int",
+   "doc": "input planes (channels / 8)"
+  },
+  {
+   "name": "CO",
+   "type": "int",
+   "doc": "output planes (channels / 8; a multiple of MESH)"
+  },
+  {
+   "name": "NR",
+   "type": "int",
+   "doc": "rows"
+  },
+  {
+   "name": "W",
+   "type": "int",
+   "doc": "px per row"
+  },
+  {
+   "name": "PITCH",
+   "type": "int",
+   "doc": "the P8 row pitch in bytes (a multiple of 64)"
+  },
+  {
+   "name": "ROWB",
+   "type": "int",
+   "doc": "output rows per stored block (divides NR / MESH)"
+  },
+  {
+   "name": "XP",
+   "type": "int",
+   "doc": "input planes per x chunk (divides CB)"
+  },
+  {
+   "name": "XD",
+   "type": "int",
+   "default": "3",
+   "doc": "slots of the x port in the core (1 .. 4)"
+  },
+  {
+   "name": "WD",
+   "type": "int",
+   "default": "4",
+   "doc": "slots of the w port in the core (1 .. 4)"
+  },
+  {
+   "name": "WONCE",
+   "type": "int",
+   "default": "0",
+   "doc": "1: the column's weight blocks once in the stream, replayed for every row; 0: one copy per row"
+  },
+  {
+   "name": "WKEEP",
+   "type": "int",
+   "default": "1",
+   "doc": "1: the column's weight stream is held in its MemTile across launches (at most 480 KB); 0: read from DDR every image through a MemTile ring of depth RING_W"
+  },
+  {
+   "name": "RING_X",
+   "type": "int",
+   "default": "1",
+   "doc": "MemTile ring depth of the input stream"
+  },
+  {
+   "name": "RING_W",
+   "type": "int",
+   "default": "1",
+   "doc": "MemTile ring depth of the weight stream (WKEEP 0)"
+  },
+  {
+   "name": "TREM",
+   "type": "int",
+   "default": "0",
+   "doc": "tiles left after the passes of three ((W + 7) / 8 % 3: 0, 1 or 2)"
+  },
+  {
+   "name": "MESH",
+   "type": "int",
+   "default": "4",
+   "doc": "mesh rows = columns (4)"
+  },
+  {
+   "name": "XW",
+   "type": "int",
+   "default": "CB * PITCH",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "WCF",
+   "type": "int",
+   "default": "(NR / MESH) * (CO / MESH) * CB * 64",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "ZW",
+   "type": "int",
+   "default": "CO * W * 8",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "PLANE",
+   "type": "int",
+   "default": "(NR + 2) * PITCH",
+   "doc": "bytes between two planes of the caller's P8 buffers"
+  },
+  {
+   "name": "XB",
+   "type": "int",
+   "default": "PITCH",
+   "doc": "bytes of one plane row in an x block: PITCH (whole pitch rows) or 8 W (the interior bytes only)"
+  },
+  {
+   "name": "XREL",
+   "type": "int",
+   "default": "0",
+   "doc": "1: the row's input is released before the activation pass of its output row"
+  }
+ ],
+ "doc": "int8 wide 1x1 stride-1 convolution in the row form (the walk of the family inst_w): weights and input as chunks. src/aiednn/engine/conv1x1.py derives the arguments from a layer descriptor."
+}

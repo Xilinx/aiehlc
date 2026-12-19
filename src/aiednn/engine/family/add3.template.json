@@ -1,0 +1,36 @@
+{
+ "schema": 1,
+ "name": "add3",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1_add",
+   "when": [
+    "cin == 256",
+    "cout == 256"
+   ],
+   "note": "yolo26m layers 53 / 101 only (the recorded plan): one launch, the addend rides the stream"
+  }
+ ],
+ "files": {
+  "kernel": "add3_kernel.cc",
+  "test": "add3_test.cc",
+  "gen": "add_gen_data.py"
+ },
+ "gen": {
+  "form": "npz_out",
+  "test_only": "ADD_(N|PASSES)",
+  "direct": true,
+  "count_define": "ADD_N"
+ },
+ "member": {
+  "test": "add3_test_m.cc",
+  "data_names": [
+   "add_in",
+   "add_out"
+  ],
+  "w3": true
+ },
+ "doc": "1x1 256 -> 256 with the fused add in one launch, the addend rides the stream (yolo26m layer 53). A direct family: kernel and test keep their names."
+}

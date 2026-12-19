@@ -1,0 +1,125 @@
+{
+ "schema": 1,
+ "name": "aiednn_conv1x1",
+ "kind": "kernel",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0"
+   ],
+   "note": "as a template member in place of the family inst_cv (net_gen3 --template-members)"
+  }
+ ],
+ "files": {
+  "kernel": "conv1x1_kernel.cc",
+  "python": [
+   "../conv1x1.py",
+   "../chain_member.py"
+  ],
+  "headers": [
+   "../micro/conv1x1.h",
+   "../micro/conv_epilogue.h"
+  ]
+ },
+ "function": "aiednn_conv1x1",
+ "params": [
+  {
+   "name": "L",
+   "type": "typename",
+   "doc": "the layer record (generated <name>_layer.h): the epilogue policy, its constants and the parameter records"
+  },
+  {
+   "name": "CB",
+   "type": "int",
+   "doc": "input planes (channels / 8)"
+  },
+  {
+   "name": "CO",
+   "type": "int",
+   "doc": "output planes (channels / 8, padded up so that the core windows tile it)"
+  },
+  {
+   "name": "NR",
+   "type": "int",
+   "doc": "rows"
+  },
+  {
+   "name": "W",
+   "type": "int",
+   "doc": "px per row"
+  },
+  {
+   "name": "PITCH",
+   "type": "int",
+   "doc": "the P8 row pitch in bytes"
+  },
+  {
+   "name": "ROWB",
+   "type": "int",
+   "doc": "output rows per stored block (divides NR / MESH)"
+  },
+  {
+   "name": "NQ",
+   "type": "int",
+   "default": "1",
+   "doc": "channel parts per row: the x block is CB / NQ planes of one row"
+  },
+  {
+   "name": "XRING",
+   "type": "int",
+   "default": "0",
+   "doc": "the input stream: 0 = broadcast to the mesh row straight from the shim; N >= 1 = through a MemTile ring of depth N"
+  },
+  {
+   "name": "WSHARE",
+   "type": "int",
+   "default": "1",
+   "doc": "the weight stream: 1 = one stream per mesh column, held in its MemTile across launches; 0 = one stream per core through a MemTile ring of depth RING_W"
+  },
+  {
+   "name": "RING_W",
+   "type": "int",
+   "default": "1",
+   "doc": "MemTile ring depth of the weight stream (WSHARE 0)"
+  },
+  {
+   "name": "MESH",
+   "type": "int",
+   "default": "4",
+   "doc": "mesh rows = columns (4)"
+  },
+  {
+   "name": "WP",
+   "type": "int",
+   "default": "CO / MESH",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "XW",
+   "type": "int",
+   "default": "CB * W * 8",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "WBLK",
+   "type": "int",
+   "default": "CB * WP * 64",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "ZW",
+   "type": "int",
+   "default": "CO * W * 8",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "PLANE",
+   "type": "int",
+   "default": "(NR + 2) * PITCH",
+   "doc": "bytes between two planes of the caller's P8 buffers"
+  }
+ ],
+ "doc": "int8 1x1 stride-1 convolution of one layer in one launch per image group, on the caller's own P8 buffers, in place (the walk of the family inst_cv). The geometry is the template arguments, the arithmetic after the int32 accumulator is the epilogue policy of the layer record L. src/aiednn/engine/conv1x1.py derives the arguments from a layer descriptor; chain_member.py writes a program member from it."
+}

@@ -1,0 +1,43 @@
+{
+ "schema": 1,
+ "name": "inst_s2",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3s2",
+   "when": [
+    "cin == 64",
+    "cout == 128",
+    "nr == 320",
+    "w == 320"
+   ],
+   "rule": "measured"
+  }
+ ],
+ "files": {
+  "kernel": "inst_s2_kernel.cc",
+  "test": "inst_s2_test.cc",
+  "gen": "inst_s2_gen_data.py"
+ },
+ "gen": {
+  "test_only": "INST_S2_(N|COL0|ROW0|ROW1|PASSES|GAP|ROT_STEP)",
+  "count_define": "INST_S2_N"
+ },
+ "member": {
+  "test": "inst_s2_test_m.cc",
+  "data_names": [
+   null,
+   "chain_out"
+  ],
+  "append_golden": true,
+  "s2": true,
+  "template": true,
+  "api_prefix": "s2s",
+  "extra_names": [
+   "chain_out",
+   "chain_in"
+  ]
+ },
+ "doc": "3x3 stride-2 convolution up to 128 input channels, written for 64 -> 128 channels at 320 x 320 px (yolo26m layer 1); geometry in inst_params.h, the define set is the run knobs only."
+}

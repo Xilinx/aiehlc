@@ -1,0 +1,30 @@
+{
+ "schema": 1,
+ "name": "inst_wp",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0"
+   ],
+   "note": "yolo26m layer 23 only (net_gen2.family_of): 8 output passes of one build"
+  }
+ ],
+ "files": {
+  "kernel": "inst_wp_kernel.cc",
+  "test": "inst_wp_test.cc",
+  "gen": "inst_wp_gen_data.py"
+ },
+ "gen": {
+  "remap": {
+   "inst_wp_data.h": "inst_data.h",
+   "inst_wp_params.h": "inst_params.h"
+  },
+  "test_only": "INSTW_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "count_define": "INSTW_N"
+ },
+ "member": null,
+ "doc": "Wide 1x1 as P output passes of one build (plan rearm between passes). Used by yolo26m layer 23 only; an application family of app/kernelonly/yolo/gen."
+}

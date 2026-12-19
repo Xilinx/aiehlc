@@ -1,0 +1,33 @@
+{
+ "schema": 1,
+ "name": "p8up67",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "upsample",
+   "when": [
+    "cin == 512",
+    "nr == w",
+    "w == 40"
+   ],
+   "rule": "measured"
+  }
+ ],
+ "files": {
+  "kernel": "p8up67_s1_kernel.cc",
+  "test": "p8up67_s1_test.cc"
+ },
+ "gen": {
+  "test_only": "P8U67_(COL0|N|PASSES)",
+  "count_define": "P8U67_N"
+ },
+ "member": {
+  "test": "p8up67_s1_test_m.cc",
+  "data_names": [
+   null,
+   null
+  ]
+ },
+ "doc": "Nearest x2 upsample for 512 channels at 40 x 40 px input (yolo26m layer 67). The test makes its own data (random, self-checked): no data generator."
+}

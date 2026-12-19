@@ -1,0 +1,43 @@
+{
+ "schema": 1,
+ "name": "inst_c3",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3",
+   "when": [
+    "nr % 4 == 0"
+   ],
+   "rule": "measured",
+   "note": "the band form: the chain member of a layer with a C3Q_ADD entry, and --form band"
+  },
+  {
+   "class": "conv3x3_add",
+   "when": [
+    "nr % 4 == 0"
+   ],
+   "rule": "measured",
+   "note": "the band form with the fused add"
+  }
+ ],
+ "files": {
+  "kernel": "inst_c3_kernel.cc",
+  "test": "inst_c3_test.cc",
+  "gen": "inst_c3_gen_data.py"
+ },
+ "gen": {
+  "test_only": "INST3_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "strip_add": true,
+  "count_define": "INST3_N"
+ },
+ "member": {
+  "test": "inst_c3_test_m.cc",
+  "data_names": [
+   "inst_xs",
+   "inst_refs"
+  ],
+  "w3": true
+ },
+ "doc": "3x3 stride-1 convolution in the band form, with or without the fused add (a layer without the add gets the ADD=0 copies, inst_c3_strip_add.py). The kernels take 4, 8 or 16 output planes and input planes in fours; other channel counts run on the padded copy of the layer file (net_split.view), more than 16 output planes as output-channel parts."
+}

@@ -1,0 +1,13 @@
+_entry_point _main_init
+_symbol _main _after  _main_init
+_symbol _main_init 0
+_symbol ye_lut_ab 0x70c00
+_symbol ye_lut_cd 0x71000
+_symbol ye_head 0x71400
+_symbol ye_arena 0x71600
+_stack DM_stack 0x70000 0x600
+_reserved DMb 0x0 0x40000
+_reserved DMb 0x40000 0x10000
+_reserved DMb 0x50000 0x20000
+_reserved DMb 0x80000 0x80000
+_reserved PM 0x4000 0xfc000

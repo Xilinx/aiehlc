@@ -1,0 +1,49 @@
+{
+ "schema": 1,
+ "name": "at_s1",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "attention",
+   "when": [
+    "cin == 512",
+    "cout == 256",
+    "nr == 20",
+    "w == 20"
+   ],
+   "rule": "measured"
+  }
+ ],
+ "files": {
+  "kernel": "at_s1_kernel.cc",
+  "test": "at_s1_test.cc",
+  "gen": "at_gen_data.py",
+  "variants": [
+   "at_s3_kernel.cc"
+  ]
+ },
+ "gen": {
+  "form": "outdir_layer",
+  "remap": {
+   "at_data.h": "inst_data.h",
+   "at_params.h": "inst_params.h"
+  },
+  "test_only": "(AT_COL0|GRP_N|AT_S1_\\w+)",
+  "count_define": "GRP_N"
+ },
+ "member": {
+  "test": "at_s3_test_m.cc",
+  "data_names": [
+   null,
+   "chain_out"
+  ],
+  "append_golden": true,
+  "per_image": true,
+  "api_prefix": "at",
+  "extra_names": [
+   "chain_out"
+  ]
+ },
+ "doc": "Attention written for 512 -> 256 channels at 20 x 20 px (yolo26m layers 51, 97); its kernel knobs are build flags. A chain member runs the in-place kernel at_s3_kernel.cc."
+}

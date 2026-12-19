@@ -1,0 +1,21 @@
+{
+  "about": [
+    "vek385_ddr.json with the placement of the eight programs of the 420 fps application (README quick start,",
+    "'Eight instances on seven partitions'): pose 0..87 | pose 88..118 + hrnet 162..200 on one partition | five more",
+    "HRNet slices. The two programs of the shared partition are in one group; C4 (one controller, the dearest",
+    "bytes) has two HRNet slices, 18 % of the tick's bytes. Board log t2_e2: 35.71 ms per tick.",
+    "Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved. SPDX-License-Identifier: Apache-2.0"
+  ],
+  "memory": {
+    "groups": [
+      {"name": "c0c1", "base": "0x800000000", "bytes": "0x80000000", "rate": 1.0, "heap": true},
+      {"name": "c2c3", "base": "0x50000000000", "bytes": "0x100000000", "rate": 1.1},
+      {"name": "c4", "base": "0x60000000000", "bytes": "0x80000000", "rate": 0.85}
+    ],
+    "place": {
+      "pose_0_87": "c2c3", "pose_88_118": "c2c3", "hrnet_162_200": "c2c3", "hrnet_29_97": "c2c3",
+      "hrnet_0_28": "c0c1", "hrnet_260_321": "c0c1",
+      "hrnet_98_161": "c4", "hrnet_201_259": "c4"
+    }
+  }
+}

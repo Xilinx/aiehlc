@@ -1,0 +1,18 @@
+{
+  "about": [
+    "DDR regions of the VEK385 PDIs of the multicampose pipeline for `net_pipeline.py source --chain --memory`:",
+    "the three DDR controller groups the GMIO path reaches. One group carries 23 - 25 GB/s; buffers on all three",
+    "passed 36.6 GB/s (board log n1_a1g3r). bytes: what a region may hold on this board (C0C1's upper range and",
+    "C4: 2 GiB; C2C3: 4 GiB); rate: the groups' relative rates when all three were busy (board log p1_g3part2).",
+    "The heap (weights) is below 4 GB, on C0C1. The two upper groups are above the 4 TB map of the kernel-only",
+    "BSP: the run time must map them on every core that touches a buffer there.",
+    "Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved. SPDX-License-Identifier: Apache-2.0"
+  ],
+  "memory": {
+    "groups": [
+      {"name": "c0c1", "base": "0x800000000", "bytes": "0x80000000", "rate": 1.0, "heap": true},
+      {"name": "c2c3", "base": "0x50000000000", "bytes": "0x100000000", "rate": 1.1},
+      {"name": "c4", "base": "0x60000000000", "bytes": "0x80000000", "rate": 0.85}
+    ]
+  }
+}

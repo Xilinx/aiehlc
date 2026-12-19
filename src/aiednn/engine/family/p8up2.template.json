@@ -1,0 +1,32 @@
+{
+ "schema": 1,
+ "name": "p8up2",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "upsample",
+   "when": [],
+   "rule": "generic",
+   "note": "what the family takes is decided on the layer file by p8up2_defs.geometry"
+  }
+ ],
+ "files": {
+  "kernel": "p8up2_kernel.cc",
+  "test": "p8up2_test.cc",
+  "gen": "p8up2_gen_data.py",
+  "defs_script": "p8up2_defs.py"
+ },
+ "gen": {
+  "test_only": "UP2_(N|COL0|PASSES)",
+  "count_define": "UP2_N"
+ },
+ "member": {
+  "test": "p8up2_test.cc",
+  "data_names": [
+   "chain_in",
+   null
+  ]
+ },
+ "doc": "Nearest x2 upsample of any P8 geometry (planes, rows, px, non-square maps, the plane offset inside a concat buffer). p8up2_defs.py splits the layer over the 16 cores from the layer file; the data generator proves the integer formula. One test file is both the single-layer test and the chain member."
+}

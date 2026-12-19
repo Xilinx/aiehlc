@@ -1,0 +1,44 @@
+{
+ "schema": 1,
+ "name": "inst_c3q",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3",
+   "when": [
+    "nr % 4 == 0"
+   ],
+   "rule": "measured",
+   "note": "the pass form (C3Q_KNOBS): the single member of every 3x3 stride-1 layer"
+  },
+  {
+   "class": "conv3x3_add",
+   "when": [
+    "nr % 4 == 0"
+   ],
+   "rule": "measured",
+   "note": "the fused add rides the input stream"
+  }
+ ],
+ "files": {
+  "kernel": "inst_c3q_kernel.cc",
+  "test": "inst_c3q_test.cc",
+  "gen": "inst_c3q_gen_data.py",
+  "short_row": "inst_c3q_short_row.py"
+ },
+ "gen": {
+  "test_only": "INST3_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP|RH)",
+  "count_define": "INST3_N"
+ },
+ "member": {
+  "test": "inst_c3q_test_m.cc",
+  "data_names": [
+   "inst_xs",
+   "inst_refs"
+  ],
+  "w3": true,
+  "template": true
+ },
+ "doc": "3x3 stride-1 convolution in the pass form (knobs C3Q_KNOBS: NQ input segments per row, ROWB rows per output block, the image group). The single member of every 3x3 stride-1 layer; rows shorter than one 8-px tile take the short-row form written by inst_c3q_short_row.py."
+}

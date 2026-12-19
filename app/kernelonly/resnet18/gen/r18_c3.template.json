@@ -1,0 +1,31 @@
+{
+ "schema": 1,
+ "name": "r18_c3",
+ "kind": "family",
+ "registered": "table",
+ "table": "net_r18",
+ "serves": [
+  {
+   "class": "conv3x3",
+   "when": [],
+   "note": "ResNet-18 / ResNet-50 recorded plan (front end net_r18.py), not a planner rule"
+  },
+  {
+   "class": "conv3x3_add",
+   "when": [],
+   "note": "as conv3x3"
+  }
+ ],
+ "files": {
+  "kernel": "inst_c3_kernel.cc",
+  "test": "inst_c3_test.cc",
+  "gen": "r18_c3_gen_data.py",
+  "derive": "r18_c3_derive.py"
+ },
+ "gen": {
+  "test_only": "INST3_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "strip_add": true,
+  "count_define": "INST3_N"
+ },
+ "doc": "ResNet 3x3 stride-1 convolution on the yolo band kernel inst_c3_kernel.cc, derived per layer by r18_c3_derive.py. Registered by the network module net_r18.families()."
+}

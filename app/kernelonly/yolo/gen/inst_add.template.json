@@ -1,0 +1,44 @@
+{
+ "schema": 1,
+ "name": "inst_add",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1_add",
+   "when": [],
+   "note": "the add leg of a layer run as two launches (--leg add; LEG_OVERLAY of the network description)"
+  },
+  {
+   "class": "dw3x3_add",
+   "when": [],
+   "note": "the add leg of a depthwise layer run as two launches"
+  }
+ ],
+ "files": {
+  "kernel": "inst_add_kernel.cc",
+  "test": "inst_add_test.cc",
+  "gen": "inst_add_gen_data.py",
+  "defs_script": "inst_add_defs.py"
+ },
+ "gen": {
+  "remap": {
+   "inst_add_params.h": "inst_params.h",
+   "inst_add_data.h": "inst_data.h"
+  },
+  "test_only": "ADD_N",
+  "defs_args": [
+   "ADD_RING_V=5",
+   "ADD_N=20"
+  ],
+  "count_define": "ADD_N"
+ },
+ "member": {
+  "test": "inst_add_test_m.cc",
+  "data_names": [
+   "inst_add_v",
+   "inst_add_ref"
+  ]
+ },
+ "doc": "The fused add as its own launch (the add leg of a layer run as two launches); inst_add_defs.py prints the define set. An application family of app/kernelonly/yolo/gen."
+}
