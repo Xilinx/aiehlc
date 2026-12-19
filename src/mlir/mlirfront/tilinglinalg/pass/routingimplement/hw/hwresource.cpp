@@ -219,8 +219,13 @@ template<> struct GenTraits<2>
  *  All shim tiles (row 0) are ShimNOC — every column has
  *  DMA engines and NOC connectivity to DDR.                    */
 template <> struct GenTraits<5> {
+    // AIEHLC_AIE_DEVICE=T10 selects the T10 array (xc2ve3358: 12 columns, one MemTile row, two core rows);
+    // anything else keeps palmyra
     static const std::string &defaultVariant() {
-        static const std::string def = "PALMYRA";
+        static const std::string def = [] {
+            const char *e = std::getenv("AIEHLC_AIE_DEVICE");
+            return std::string(e && std::string(e) == "T10" ? "T10" : "PALMYRA");
+        }();
         return def;
     }
 
@@ -322,6 +327,25 @@ template <> struct GenTraits<5> {
                  10240, // stackReserveBytes (10KB)
                  49152  // usableDataBytes (48KB)
              }},
+            {"T10",
+             {4,  // rows: shim(0) + mem(1) + core(2-3)
+              12, // columns
+              0x2000'0000'000,
+              25,
+              20,
+              {
+                  {0, 0, TileType::Shim},
+                  {1, 1, TileType::Mem},
+                  {2, 3, TileType::Core},
+              },
+              allColumnsNoc(12),
+              {3, 7},
+              {1, 3},
+              defaultPortTemplates(),
+              defaultDmaLimits(),
+              65536,
+              10240,
+              49152}},
             {"VEK385",
              {
                  7,  // rows: shim(0) + mem(1-2) + core(3-6)

@@ -120,6 +120,10 @@ def check_decode(a, dl, CO):
 def weight_stream(W3, d, CB, CO, NR):
     """inst_w as inst_c3_gen_data.py lays it out (resident half blocks, or the streamed blocks per output row)."""
     OPC, CBH = CO // MESH, CB // 2
+    if os.environ.get("INST3_WS") == "1":  # r18_c3w_kernel.cc: one block per mesh row [CB][3 kh][3 kw][OPC][8 ci][8 co]
+        assert OPC in (2, 4) and not d["INST3_WSTREAM"]
+        blk = np.asarray(W3, np.int64).astype(np.int8).reshape(MESH, OPC, 8, CB, 8, 3, 3)  # [pm][ct][n][cb][k][kh][kw]
+        return np.ascontiguousarray(blk.transpose(0, 3, 5, 6, 1, 4, 2)).reshape(MESH, CB * 9 * 64 * OPC)
     if not d["INST3_WSTREAM"]:
         wpk = base.pack_weights(W3).reshape(CO, 9, 2, CBH, 64)
         return np.ascontiguousarray(wpk.transpose(0, 2, 1, 3, 4)).reshape(CO * 2, 9 * CBH * 64)
@@ -153,6 +157,14 @@ def write_params(path, tag, layer, dl, geo, par, ADD):
             f.write(f"#define INST_CMB_{n} ({v})\n")
         f.write(base.c_array("inst_p", "int8_t", par))
         f.write("#endif\n")
+
+
+def data_images(n):
+    """Test images written to inst_data.h: N (the launch group), or R18_DATA_IMAGES when set (>= 1). A whole-network
+    program (net_gen4) reads image 0 of a member's data only (header_check) and removes the rest, so its generation
+    sets 1: the N-image goldens were most of the generate time (2026-12-12, kit M3)."""
+    k = int(os.environ.get("R18_DATA_IMAGES") or 0)
+    return min(n, k) if k > 0 else n
 
 
 def main():
@@ -189,7 +201,7 @@ def main():
     assert mism == 0
 
     xs, refs, ass = [], [], []
-    for i in range(N):
+    for i in range(data_images(N)):
         idx = (np.arange(NR) + ROT * i) % NR
         xi = x0.copy()
         xi[:, 1:NR + 1, 1:W + 1, :] = x0[:, 1 + idx, 1:W + 1, :]

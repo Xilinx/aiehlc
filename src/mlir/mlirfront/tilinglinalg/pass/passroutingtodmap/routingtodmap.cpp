@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <cstdlib>
 #include "routingtodmap.h"
 #include "routinghw_pkt_slot.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -1029,8 +1030,8 @@ struct RoutingmovedatabyioConvertdmap : public ConversionPattern {
         llvm::outs() << "replicate_on=" << replicate_on << " single_tile_owner=" << single_tile_owner << "\n";
 
         std::vector<Point> tileList;
-        // A split along the rows gives one group per mesh row: the row's cores, one per COLUMN (and a split
-        // along the columns one group per column of `row` cores). The two counts only coincide on a square mesh.
+        // A row split's group is one mesh row (tiles {round_idx, 0..col-1}) and a col split's
+        // one mesh column ({0..row-1, round_idx}); the swapped form only worked on square meshes.
         int tileNum = (split_axis == "row") ? col : row;
         int core_start_row = (int) router_.getRM()->getrsc()->absTileRow(TileType::Core, 0);
         for(int i = 0; i < tileNum; i++) {
@@ -1102,8 +1103,11 @@ struct RoutingmovedatabyioConvertdmap : public ConversionPattern {
         auto gcret = dmap::dmacoregroupconfigType::get(ctx);
         auto gcmap = rewriter.create<create_core_group_with_config>(rewriter.getUnknownLoc(),  gcret, peg.getResult(), "row", configMapAttr);
         auto streamret = dmap::dmapportstreamType::get(ctx);
-        //op level is a outside parameter, opby mem tile will pass mem tile
-        if (moplevel == 1) {
+        // op level is a outside parameter, opby mem tile will pass mem tile
+        //  AIEHLC_MEMTILE_GATHER=1 (memtile staging bring-up, doc/design/memtile_staging.md):
+        //  route gathers (outputs) core -> memtile -> shim.
+        bool viaMem = moplevel == 1 || (processing_type == 2 && std::getenv("AIEHLC_MEMTILE_GATHER"));
+        if (viaMem) {
             auto memio = rewriter.create<define_io_engine>(rewriter.getUnknownLoc(),  ioout, 0, "MEM"); 
             ///*
             auto memiorecvconfig = rewriter.create<create_io_engin_with_config>(rewriter.getUnknownLoc(),  ioconfigret,  memio.getResult(),receivepattern);

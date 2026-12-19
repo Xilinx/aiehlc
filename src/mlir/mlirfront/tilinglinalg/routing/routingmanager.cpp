@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 #include "routingmanager.h"
+#include "program/loweredregion.h"
 #include "tilinglinalg_pipeline.h"
 #include <iostream>
 #include <map>
@@ -667,6 +668,9 @@ routing::TensorRoutingInfoMap routing::collectTensorRoutingInfo(mlir::ModuleOp m
                 info.windowBytes = wb.getInt();
             if (auto ba = op->getAttrOfType<IntegerAttr>(kScheduleBlockAlignAttr))
                 info.blockAlign = ba.getInt();
+            if (auto hw = op->getAttrOfType<IntegerAttr>(kScheduleHaloWindowAttr))
+                info.haloWindow = hw.getInt() != 0;
+            info.layout = op->getAttrOfType<TensorLayoutAttr>(kScheduleTensorLayoutAttr);
         } else if (op->getName().getStringRef() == "dfscheblueprint.declare_data" && op->getNumOperands() == 1) {
             // Matched by name: the routing library does not link the
             // dfscheblueprint dialect.
@@ -682,6 +686,9 @@ routing::TensorRoutingInfoMap routing::collectTensorRoutingInfo(mlir::ModuleOp m
                 info.windowBytes = wb.getInt();
             if (auto ba = op->getAttrOfType<IntegerAttr>(kDeclBlockAlignAttr))
                 info.blockAlign = ba.getInt();
+            if (auto hw = op->getAttrOfType<IntegerAttr>(kDeclHaloWindowAttr))
+                info.haloWindow = hw.getInt() != 0;
+            info.layout = op->getAttrOfType<TensorLayoutAttr>(kDeclTensorLayoutAttr);
         } else {
             return;
         }
@@ -759,6 +766,10 @@ void routing::copyTensorRoutingInfo(routing::createscheduletensor from, mlir::Op
         to->setAttr(kDeclWindowBytesAttr, a);
     if (auto a = from->getAttrOfType<IntegerAttr>(kScheduleBlockAlignAttr))
         to->setAttr(kDeclBlockAlignAttr, a);
+    if (auto a = from->getAttrOfType<IntegerAttr>(kScheduleHaloWindowAttr))
+        to->setAttr(kDeclHaloWindowAttr, a);
+    if (auto a = from->getAttrOfType<TensorLayoutAttr>(kScheduleTensorLayoutAttr))
+        to->setAttr(kDeclTensorLayoutAttr, a);
 }
 
 // The routing func is the module's func.func (@main, or @routing on the
@@ -1428,3 +1439,21 @@ void routingmanager::createroutingfuncBySplitModel(OpBuilder &builder, MLIRConte
         }
     }
 }
+
+// ---- program scope (routing level): fields checked against program/programschema.h ----
+#include "../program/programschema.h"
+::mlir::LogicalResult routing::ProgramOp::verify() { return program::verifyProgram(*this, "routing"); }
+::mlir::LogicalResult routing::OpDeclOp::verify() { return program::verifyFields(*this, "routing.opdecl"); }
+::mlir::LogicalResult routing::BatchOp::verify() { return program::verifyFields(*this, "routing.batch"); }
+::mlir::LogicalResult routing::RunOp::verify() {
+    return program::verifyRun<routing::RunOp, routing::OpDeclOp>(*this, "routing");
+}
+::mlir::LogicalResult routing::BufferOp::verify() { return program::verifyFields(*this, "routing.buffer"); }
+// ---- program pipeline ----
+::mlir::LogicalResult routing::ParamOp::verify() { return program::verifyFields(*this, "routing.param"); }
+::mlir::LogicalResult routing::ProgramPipelineOp::verify() { return program::verifyPipeline(*this); }
+::mlir::LogicalResult routing::ResourceOp::verify() { return program::verifyResource(*this); }
+::mlir::LogicalResult routing::InstanceOp::verify() { return program::verifyInstance(*this); }
+::mlir::LogicalResult routing::LaunchOp::verify() { return program::verifyLaunch(*this); }
+::mlir::LogicalResult routing::TapeOp::verify() { return program::verifyTape(*this); }
+::mlir::LogicalResult routing::StageOp::verify() { return program::verifyFields(*this, "routing.stage"); }

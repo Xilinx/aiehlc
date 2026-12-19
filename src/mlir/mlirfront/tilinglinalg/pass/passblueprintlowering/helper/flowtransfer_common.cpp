@@ -19,6 +19,7 @@
 #include "flowtransfer_internal.h"
 #include "routingmanager.h"
 #include <cassert>
+#include <set>
 
 namespace blueprint_sched {
 
@@ -32,13 +33,19 @@ using namespace dfschedule;
 // routing.routingextract_data, dfscheblueprint.declare_data, and
 // scf.execute_region captures until it reaches a BlockArgument of a func::FuncOp.
 // Returns the argument index (0-based), or -1 if the chain cannot be resolved.
-int traceToFuncArgIndex(Value v) {
+int traceToFuncArgIndex(Value v) { return traceToFuncArg(v, nullptr); }
+int traceToFuncArg(Value v, Operation **owner) {
+    if (owner)
+        *owner = nullptr;
     // Walk up the def chain, max 20 hops to avoid infinite loops
     for (int depth = 0; depth < 20; ++depth) {
         // If v is a block argument of a func op, we found it
         if (auto blockArg = dyn_cast<BlockArgument>(v)) {
-            if (auto funcOp = dyn_cast<func::FuncOp>(blockArg.getOwner()->getParentOp()))
+            if (auto funcOp = dyn_cast<func::FuncOp>(blockArg.getOwner()->getParentOp())) {
+                if (owner)
+                    *owner = funcOp.getOperation();
                 return static_cast<int>(blockArg.getArgNumber());
+            }
             break; // can't follow further through a block argument
         }
         Operation *defOp = v.getDefiningOp();
@@ -84,6 +91,42 @@ int traceFlowConfigToFuncArgIndex(dfscheblueprint::FlowConfigOp flowConfig) {
     if (!viewValue)
         return -1;
     return traceToFuncArgIndex(viewValue);
+}
+
+// The kernel's window numbering (passblueprinttoschedulekernel analyzeKernelParams): inputs (shim / mem -> core flows)
+// sorted by function argument are window_in_0, 1, ..., outputs (core -> shim / mem) likewise window_out_0, 1, ...
+// The same numbering for the flow whose DMA end is `dmaEnd`: its rank among the ports of its direction of the same
+// function, and that function's input count. False when the argument cannot be traced (callers keep their numbering).
+bool kernelPortRank(dfscheblueprint::FlowConfigOp dmaEnd, bool isInput, int &rank, int &numInputs) {
+    Operation *fn = nullptr;
+    const int arg = dmaEnd ? traceToFuncArg(dmaEnd.getView(), &fn) : -1;
+    if (arg < 0 || !fn)
+        return false;
+    Operation *top = dmaEnd.getOperation();
+    while (top->getParentOp())
+        top = top->getParentOp();
+    std::set<int> ins, outs;
+    auto isDmaEnd = [](std::optional<StringRef> t) { return t && (*t == "shim" || *t == "mem"); };
+    top->walk([&](dfscheblueprint::FlowTransferOp ft) {
+        auto from = lookupFlowConfig(ft.getOperation(), ft.getFrom());
+        auto to = lookupFlowConfig(ft.getOperation(), ft.getTo());
+        if (!from || !to)
+            return;
+        const bool in = isDmaEnd(from.getType()) && to.getType() && *to.getType() == "core";
+        const bool out = from.getType() && *from.getType() == "core" && isDmaEnd(to.getType());
+        if (!in && !out)
+            return;
+        Operation *f = nullptr;
+        const int a = traceToFuncArg((in ? from : to).getView(), &f);
+        if (a >= 0 && f == fn)
+            (in ? ins : outs).insert(a);
+    });
+    const std::set<int> &mine = isInput ? ins : outs;
+    if (!mine.count(arg))
+        return false;
+    rank = (int)std::distance(mine.begin(), mine.find(arg));
+    numInputs = (int)ins.size();
+    return true;
 }
 
 // Helper function to look up TileGroupOp by symbol reference (wrapper for backward compatibility)
@@ -700,6 +743,12 @@ OutputTileDescriptor buildOutputTileDescriptor(const BlueprintPassState &passSta
         desc.perTileStrideBytes = outRounds * roundBytes;
         llvm::errs() << "[OutputTileDescriptor] GEMM output_tile_major: roundBytes=" << roundBytes
                      << " rounds/core=" << outRounds << " perTileStride=" << desc.perTileStrideBytes << "\n";
+    } else if (passState.outputTileMajor && outRounds <= 1) {
+        // One block per core: nothing to pack back to back, the output BD keeps the tensor's row stride -- the
+        // output is ROW-MAJOR in DDR, not [mesh row][mesh col][block]. Said here because a host that un-tiles
+        // it as tile-major reads garbage everywhere but at offset 0 (example kernel_program/attn_plan.cc).
+        llvm::errs() << "[OutputTileDescriptor] output_tile_major: one round per core -- the output keeps the "
+                        "tensor's row-major layout (no tile-major packing)\n";
     } else if (passState.outputTileMajor && outRounds > kIterMax) {
         llvm::errs() << "[OutputTileDescriptor] GEMM output_tile_major: " << outRounds << " rounds/core > " << kIterMax
                      << " (6-bit BD iteration): per-round host loop kept\n";
@@ -716,9 +765,27 @@ KernelBlockUse resolveKernelBlock(const routing::TensorRoutingInfoMap &info, int
     KernelBlockUse u;
     const routing::TensorRoutingInfo *ti = routing::lookupTensorRoutingInfo(info, funcArgIdx);
     // fullconnect_auto = 0 (spatial-halo conv): only a {.resident} input -- a
-    // block taken once, e.g. the conv weights -- leaves its schedule to the kernel.
-    if (!ti || !ti->kernelBlock || ti->halo || (!fullConnect && !ti->kernelBlock.getResident()))
+    // block taken once, e.g. the conv weights -- leaves its schedule to the kernel,
+    // and (megak M1.4.3.2.2.1 Pr) a 2-D non-row-contiguous block the kernel RE-READS
+    // (a round axis with > 1 rounds and a zero step: gemm_kacc_ep_affpp row-sliced's
+    // weights, 10 blocks once per a tile, 28 tiles under the halo plan of its staged
+    // a view). Without it the halo path sends the 10 blocks once and the cores stall
+    // on b at tile 1 (board: MemTile view MM2S stall_stream after 1 of 28 iterations).
+    if (!ti || !ti->kernelBlock || ti->halo)
         return u;
+    if (!fullConnect && !ti->kernelBlock.getResident()) {
+        routing::KernelBlockAttr k0 = ti->kernelBlock;
+        ArrayRef<int64_t> s0 = k0.getShape(), t0 = k0.getTensorShape();
+        bool rowContig0 = s0.size() == t0.size();
+        for (size_t d = 1; rowContig0 && d < s0.size(); ++d)
+            rowContig0 &= s0[d] == t0[d];
+        auto zero0 = [](ArrayRef<int64_t> st) { return llvm::all_of(st, [](int64_t v) { return v == 0; }); };
+        const bool reread0 = isInput && s0.size() == 2 && t0.size() == 2 && !rowContig0 &&
+                             ((k0.getRoundsI() > 1 && zero0(k0.getStepI())) ||
+                              (k0.getRoundsJ() > 1 && zero0(k0.getStepJ())));
+        if (!reread0)
+            return u;
+    }
     // A port the dataflow plan (dmaphop.plan*) realizes has no generated core / shim
     // DMA to check against its blocks: the plan programs that data movement itself.
     if (dfplan::activePlan().present && dfplan::activePlan().replaces(funcArgIdx))
@@ -747,12 +814,53 @@ KernelBlockUse resolveKernelBlock(const routing::TensorRoutingInfoMap &info, int
         if (d < kb.getStepJ().size())
             u.strideJBytes += kb.getStepJ()[d] * pitch[d] * elemBytes;
     }
-    u.follow = isInput && rowContiguous;
+    // A 2-D block the kernel re-reads (a round axis with > 1 rounds and a zero
+    // step: gemm_kacc_ep's weights, the same KCH x TKW blocks once per pixel
+    // tile) cannot come from the per-core slice / window split (that sends each
+    // block once: 9 windows where the kernel acquires 14 x 9) -- it follows its
+    // traced blocks too, one block-sized shim BD per round at the block's offset.
+    bool reread = false;
+    if (shape.size() == 2 && !rowContiguous) {
+        auto zero = [](ArrayRef<int64_t> st) { return llvm::all_of(st, [](int64_t v) { return v == 0; }); };
+        reread = (kb.getRoundsI() > 1 && zero(kb.getStepI())) || (kb.getRoundsJ() > 1 && zero(kb.getStepJ()));
+    }
+    u.follow = isInput && (rowContiguous || reread);
+    u.rowContiguous = rowContiguous;
+    // An output whose blocks stack straight down dim 0 (one stepping loop, one
+    // block height per round) is one contiguous panel per core, written block by
+    // block: the gather keeps the per-core panel addressing and takes the block
+    // as its per-round size (applyKernelBlockGather).
+    if (!isInput) {
+        auto stacksDown = [&](ArrayRef<int64_t> step) {
+            if (step.empty() || step[0] != shape[0])
+                return false;
+            for (size_t d = 1; d < step.size(); ++d)
+                if (step[d] != 0)
+                    return false;
+            return true;
+        };
+        const int64_t ri = std::max<int64_t>(kb.getRoundsI(), 1);
+        u.follow = (ri == 1 && u.roundsJ == 1) || (ri == 1 && stacksDown(kb.getStepJ())) ||
+                   (u.roundsJ == 1 && stacksDown(kb.getStepI()));
+    }
     // .tile = {tr, tc} on a [R, C] block: panel-major, 3 shim BD dims --
     // d0 one tile row (tc elements, contiguous), d1 the R rows of the panel
-    // (row pitch), d2 the C / tc panels (tc elements apart).
-    const int64_t tr = kb.getTileR(), tc = kb.getTileC();
-    if (u.follow && tr > 0 && tc > 0 && shape.size() == 2) {
+    // (row pitch), d2 the C / tc panels (tc elements apart). A re-read
+    // non-row-contiguous block is the one-panel case (tc = C).
+    int64_t tr = kb.getTileR(), tc = kb.getTileC();
+    // A 2-D input block that does not span its rows (and is not re-read, above): d0 one block row (tc
+    // elements, contiguous), d1 the block's rows at the tensor's row pitch.
+    if (isInput && !rowContiguous && !reread && shape.size() == 2 && tr <= 0 && (shape[1] * elemBytes) % 4 == 0 &&
+        (tensor[1] * elemBytes) % 4 == 0) {
+        u.block2D = true;
+        u.tileStrides = {4, (int32_t)(tensor[1] * elemBytes)};
+        u.tileWraps = {(int32_t)(shape[1] * elemBytes / 4), (int32_t)shape[0]};
+    }
+    if (u.follow && reread && !(tr > 0 && tc > 0)) {
+        tr = shape[0];
+        tc = shape[1];
+    }
+    if (isInput && u.follow && tr > 0 && tc > 0 && shape.size() == 2) {
         const int64_t rowBytes = tensor[1] * elemBytes, tileRowBytes = tc * elemBytes;
         u.tileStrides = {4, (int32_t)rowBytes, (int32_t)tileRowBytes};
         u.tileWraps = {(int32_t)(tileRowBytes / 4), (int32_t)shape[0], (int32_t)(shape[1] / tc)};

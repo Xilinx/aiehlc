@@ -10,9 +10,15 @@
  ******************************************************************************/
 #include "../conv_desugar.h"
 #include "../kernel_trace.h"
+#include "../text_cond.h"
+#include "../trace_cache.h"
 #include "../trace_routing.h"
 
 #include <cstdio>
+#include <map>
+#include <cstdlib>
+#include <unistd.h>
+#include <vector>
 #include <fstream>
 #include <sstream>
 
@@ -395,6 +401,191 @@ static void testLaunchMeshForms() {
     }
 }
 
+// The mesh of one kernel: the mesh its own launch names. A program may launch its kernels on meshes of
+// different shapes (a 2x4 member in a chain of 4x4 members); the program's first mesh is the fallback only.
+static void testKernelLaunchMesh() {
+    const std::string chain = "#define MR 2\n"
+                              "static void run_a(int8_t *x) { aieArray device;\n"
+                              "#if COL0 > 0\n"
+                              "    aieMesh mesh = device.partition({6, 10, 0, 6}, 4, 4);\n"
+                              "#else\n"
+                              "    aieMesh mesh = device.partition({7, 10, 0, 6}, 4, 4);\n"
+                              "#endif\n"
+                              "    ka<<<mesh>>>(x); }\n"
+                              "static void run_b(int8_t *x) { aieArray device;\n"
+                              "    aieMesh mesh = device.partition({7, 10, 0, 6}, MR, 4);\n"
+                              "    // kb<<<other>>>(x): a comment is no launch\n"
+                              "    kb<<<mesh>>>(x, x); }\n"
+                              "static void run_c(int8_t *x) { aieDim d(1, 4, {7, 10, 0, 6}); kc<3, 5><<<d>>>(x);\n"
+                              "    aieArray dev(2, 2); aieMesh m2 = dev; kd<<<m2>>>(x); ke<<<aieDim(3, 1)>>>(x);\n"
+                              "    kf<<<dev.partition({0, 1, 0, 1}, 1, 2)>>>(x); }\n"
+                              "static void run_g(int8_t *x) { aieArray device; kg<<<device>>>(x);\n"
+                              "    aieMesh ma = device.partition(2, 2), mb = device.partition(2, 2); kh<<<ma>>>(x);\n"
+                              "    aieMesh mc = device.partition(4, 2); kh<<<mc>>>(x); }\n";
+    struct Case {
+        const char *kernel;
+        int rows, cols;
+        const char *why;
+    };
+    const Case cases[] = {
+        {"ka", 4, 4, ""},
+        {"kb", 2, 4, ""}, // its own mesh, not the program's first one
+        {"kc", 1, 4, ""}, // a template instance launch
+        {"kd", 2, 2, ""}, // aieMesh m2 = dev; aieArray dev(2, 2)
+        {"ke", 3, 1, ""},
+        {"kf", 1, 2, ""},
+        {"kg", 0, 0, "declared without a shape"},
+        {"kh", 0, 0, "one mesh shape per kernel"},
+        {"kx", 0, 0, "no launch kx<<<mesh>>>"},
+    };
+    for (const Case &c : cases) {
+        std::string why;
+        auto m = sourceKernelLaunchMesh(chain, "/nonexistent", c.kernel, &why);
+        bool ok = m.first == c.rows && m.second == c.cols && why.find(c.why) != std::string::npos;
+        if (!ok)
+            std::printf("  kernel mesh case %s -> %dx%d why='%s'\n", c.kernel, m.first, m.second, why.c_str());
+        CHECK(ok);
+    }
+    auto prog = sourceLaunchMesh(chain, "/nonexistent");
+    CHECK(prog.first == 4 && prog.second == 4); // the program's first mesh is unchanged
+}
+
+// AIEHLC_SOURCE_MEMO=1, sourceBlankCommentsPrefix (conv_desugar.cpp): the prefix it returns is the prefix of
+// sourceBlankComments for random texts of comments, quotes and backslashes, asked the way the kernel analysis loop
+// asks -- the same text again, then a text whose tail was rewritten (a shorter, a longer, an unrelated one), with
+// `end` in front of, at and behind the first changed character -- and the answer never depends on what was asked
+// before. Without the switch the function is sourceBlankComments.
+static void testBlankPrefixMemo() {
+    unsigned seed = 12345;
+    auto rnd = [&seed](unsigned n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
+    static const char *pieces[] = {"int a = 1;", "/*",        "*/",       "//",    "\n",          "\"",
+                                   "'",          "\\",        "/",        "*",     " x ",         "#define K 3\n",
+                                   "/* c */",    "// line\n", "\"s//t\"", "'\\''", "foo(a, b);\n"};
+    auto text = [&](int n) {
+        std::string t;
+        for (int i = 0; i < n; i++)
+            t += pieces[rnd(sizeof(pieces) / sizeof(pieces[0]))];
+        return t;
+    };
+    int bad = 0, asked = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode)
+            setenv("AIEHLC_SOURCE_MEMO", "1", 1);
+        else
+            unsetenv("AIEHLC_SOURCE_MEMO");
+        for (int round = 0; round < 300; round++) {
+            std::string cur = text(5 + rnd(60));
+            for (int step = 0; step < 6; step++) {
+                const std::string want = sourceBlankComments(cur);
+                for (int q = 0; q < 4; q++) {
+                    const size_t end = q == 3 ? cur.size() + 5 : rnd((unsigned)cur.size() + 1);
+                    const std::string got = sourceBlankCommentsPrefix(cur, end);
+                    const size_t n = std::min(end, cur.size());
+                    asked++;
+                    if (got.size() < n || got.compare(0, n, want, 0, n) != 0)
+                        bad++;
+                }
+                // the next text: keep a prefix, replace the tail (as rewriting the last kernel does)
+                const size_t keep = rnd((unsigned)cur.size() + 1);
+                cur = step == 4 ? text(10) : cur.substr(0, keep) + text(rnd(20));
+            }
+        }
+    }
+    unsetenv("AIEHLC_SOURCE_MEMO");
+    if (bad)
+        std::printf("  blank prefix memo: %d of %d answers differ from sourceBlankComments\n", bad, asked);
+    CHECK(bad == 0 && asked == 2 * 300 * 6 * 4);
+}
+
+// AIEHLC_SOURCE_MEMO=1, the single-pass form of the kernel unit's #define list (kernel_trace.cpp sourceDefines,
+// through traceDefines): the same text as the line-by-line form for random sources of directives, continuation
+// lines, directives inside comments, indented and CR-LF lines, with and without a final newline.
+static void testDefinesMemo() {
+    unsigned seed = 4711;
+    auto rnd = [&seed](unsigned n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
+    static const char *pieces[] = {"#define A 1\n",
+                                   "#define B \\\n  2\n",
+                                   "  # ifdef C\n",
+                                   "#endif\n",
+                                   "#else // x\n",
+                                   "/* #define D 3 */\n",
+                                   "// #if 0\n",
+                                   "int v = 1;\n",
+                                   "#include \"x.h\"\n",
+                                   "\n",
+                                   "#if A && \\\n",
+                                   "foo(); \\\n",
+                                   "\t#elif 1\r\n",
+                                   "/*\n#define IN_COMMENT 1\n*/\n",
+                                   "#ifndef E /* c */\n",
+                                   "#defined F\n",
+                                   "x = \"#define G\";\n",
+                                   "#undef A\n",
+                                   "#define H"};
+    int bad = 0;
+    for (int round = 0; round < 400; round++) {
+        std::string t;
+        for (int i = 0, n = 1 + (int)rnd(40); i < n; i++)
+            t += pieces[rnd(sizeof(pieces) / sizeof(pieces[0]))];
+        unsetenv("AIEHLC_SOURCE_MEMO");
+        const std::string want = traceDefines(t);
+        setenv("AIEHLC_SOURCE_MEMO", "1", 1);
+        if (traceDefines(t) != want)
+            bad++;
+    }
+    unsetenv("AIEHLC_SOURCE_MEMO");
+    if (bad)
+        std::printf("  defines memo: %d of 400 texts give another #define list\n", bad);
+    CHECK(bad == 0);
+}
+
+// AIEHLC_SOURCE_MEMO=1 (conv_desugar.cpp): the macros and the launch meshes are the same with the memo, for a
+// source that includes one header several times, a header that includes another, and after the text changed.
+static void testSourceMemo() {
+    char tmpl[] = "/tmp/aiehlc_srcmemo_XXXXXX";
+    const char *d = mkdtemp(tmpl);
+    CHECK(d != nullptr);
+    if (!d)
+        return;
+    const std::string dir = d;
+    {
+        std::ofstream(dir + "/a.h") << "#define A_ROWS 2\n#include \"b.h\"\n#define SHARED 1\n";
+        std::ofstream(dir + "/b.h") << "#define B_COLS 4\n#define SHARED 2\n";
+    }
+    const std::string src = "#include \"b.h\"\n#include \"a.h\"\n#include \"a.h\"\n#include \"b.h\"\n#define OWN 7\n"
+                            "aieArray dev(A_ROWS, B_COLS);\n"
+                            "__global__ void ka(int *x) {}\n__global__ void kb(int *x) {}\n"
+                            "void host() { aieDim m(A_ROWS, B_COLS); ka<<<m>>>(0); kb<<<m>>>(0); }\n";
+    const std::string src2 = src + "#define LATER 9\n";
+    unsetenv("AIEHLC_SOURCE_MEMO");
+    const auto off = sourceMacros(src, dir), off2 = sourceMacros(src2, dir);
+    const auto ka0 = sourceKernelLaunchMesh(src, dir, "ka"), kb0 = sourceKernelLaunchMesh(src, dir, "kb");
+    const auto p0 = sourceLaunchMesh(src, dir);
+    setenv("AIEHLC_SOURCE_MEMO", "1", 1);
+    for (int pass = 0; pass < 2; pass++) { // second pass: every answer comes from the memo
+        CHECK(sourceMacros(src, dir) == off);
+        CHECK(sourceKernelLaunchMesh(src, dir, "ka") == ka0);
+        CHECK(sourceKernelLaunchMesh(src, dir, "kb") == kb0);
+        CHECK(sourceLaunchMesh(src, dir) == p0);
+    }
+    CHECK(sourceMacros(src2, dir) == off2); // another text: not the memo of the first
+    CHECK(sourceMacros(src, dir) == off);
+    CHECK(sourceMacros(src, "/nonexistent") != off); // another directory: no headers, other macros
+    unsetenv("AIEHLC_SOURCE_MEMO");
+    CHECK(off.count("SHARED") && off.at("SHARED").find('2') != std::string::npos); // the first definition wins
+    CHECK(off.count("A_ROWS") && off.count("B_COLS") && off.count("OWN") && !off.count("LATER") && off2.count("LATER"));
+    CHECK(ka0.first == 2 && ka0.second == 4);
+    std::remove((dir + "/a.h").c_str());
+    std::remove((dir + "/b.h").c_str());
+    rmdir(d);
+}
+
 // End to end: trace the kernel-only conv example on x86 and route its fits.
 static void testTraceExample(const std::string &repo) {
     const std::string dir = repo + "/example/tileprogram/ccode";
@@ -423,6 +614,64 @@ static void testTraceExample(const std::string &repo) {
         CHECK_EQ(sp[0].d[0].l2_size, 19);
         CHECK_EQ(sp[2].d[1].tile_round, 4);
     }
+}
+
+// AIEHLC_TRACE_PCH=1 (the pre-run compiles the text its harnesses share once, as a precompiled header): the trace
+// cache it leaves -- keys, traces, the dependency list of every entry -- is the one of the plain pre-run.
+static std::map<std::string, std::string> readTree(const std::string &root, const std::string &rel = "") {
+    std::map<std::string, std::string> out;
+    for (const std::string &n : tracecache::listDir(root + "/" + rel)) {
+        const std::string r = rel.empty() ? n : rel + "/" + n, p = root + "/" + r;
+        std::ifstream f(p);
+        std::stringstream ss;
+        if (tracecache::listDir(p).empty() && f && (ss << f.rdbuf()))
+            out[r] = ss.str();
+        else
+            for (auto &e : readTree(root, r))
+                out.insert(e);
+    }
+    return out;
+}
+static void testTracePch(const std::string &repo) {
+    const std::string dir = repo + "/example/tileprogram/ccode";
+    std::ifstream f(dir + "/simpleconv2dkernel_port.cc");
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+    std::string err;
+    std::vector<TraceKernel> ks = findPlainKernels(src, dir, err);
+    CHECK(err.empty() && ks.size() == 1);
+    char tmpl[] = "/tmp/aiehlc_tracepch_test_XXXXXX";
+    const char *d = mkdtemp(tmpl);
+    CHECK(d != nullptr);
+    if (ks.size() != 1 || !d)
+        return;
+    // three harnesses with the same prefix and different kernels (the #line of the body differs)
+    std::vector<TraceKernel> three = {ks[0], ks[0], ks[0]};
+    three[1].bodyLine += 1, three[2].bodyLine += 2;
+    const auto mesh = sourceLaunchMesh(src, dir);
+    const char *oldCache = std::getenv("AIEHLC_TRACE_CACHE");
+    const std::string keepCache = oldCache ? oldCache : "";
+    std::map<std::string, std::string> tree[2];
+    for (int pch = 0; pch < 2; pch++) {
+        const std::string cache = std::string(d) + (pch ? "/pch" : "/plain");
+        setenv("AIEHLC_TRACE_CACHE", cache.c_str(), 1);
+        setenv("AIEHLC_TRACE_JOBS", "2", 1);
+        setenv("AIEHLC_TRACE_PCH", pch ? "1" : "0", 1);
+        tracecache::memStore().clear();
+        tracePrewarm(src, dir, three, mesh.first, mesh.second, "port.cc");
+        tree[pch] = readTree(cache);
+    }
+    unsetenv("AIEHLC_TRACE_PCH");
+    unsetenv("AIEHLC_TRACE_JOBS");
+    if (oldCache)
+        setenv("AIEHLC_TRACE_CACHE", keepCache.c_str(), 1);
+    else
+        unsetenv("AIEHLC_TRACE_CACHE");
+    tracecache::memStore().clear();
+    CHECK_EQ(tree[0].size(), 9); // three entries of t1, t2, deps
+    CHECK(tree[0] == tree[1]);
+    std::system((std::string("rm -rf '") + d + "'").c_str());
 }
 
 // Hand-written GemmSpace parsing: defaults, #define / constexpr int
@@ -569,6 +818,66 @@ static void testUntaggedPorts(const std::string &repo) {
     CHECK(findPlainKernels(bad, dir, err).empty() || findPlainKernels(bad, dir, err)[0].ports.empty());
 }
 
+// MemTile-resident chain (simplechain_memtile.cc): t8 Pull core->mem then Push
+// mem->core, no shim bytes; the order and host-access checks fire.
+static void testMemTileChain(const std::string &repo) {
+    std::string dir = repo + "/example/tileprogram/ccode";
+    std::ifstream f(dir + "/simplechain_memtile.cc");
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string src = ss.str();
+    CHECK(!src.empty());
+    // as aiehlc-convtile does before its readers: the example's #ifdef MTCHAIN_HANG_PROBE block (a consumer launched
+    // without its producer, on purpose) is not part of the program
+    resolveConditionals(src);
+    MemTileChainResult r = analyzeMemTileChain(src, dir, "simplechain_memtile.cc");
+    CHECK(r.found);
+    CHECK(r.ok);
+    CHECK_EQ(r.routes.size(), 2);
+    if (r.routes.size() == 2) {
+        CHECK(r.routes[0].dir == "Pull" && r.routes[0].to == "mem" && r.routes[0].port == "win_c");
+        CHECK(r.routes[1].dir == "Push" && r.routes[1].from == "mem" && r.routes[1].port == "win_a");
+        CHECK(r.routes[1].attr() == "resident_mt=\"t8\"");
+    }
+    CHECK_EQ(r.t8_shim_bytes, 0);
+    CHECK_EQ(r.t8_shim_sites, 0);
+    CHECK_EQ(r.memtiles, 4);
+    CHECK_EQ(r.slice_bytes, 256 * 256 / 4);
+    std::string bad = src;
+    size_t p = bad.find("        __Runtime_mtchain_note_run();");
+    CHECK(p != std::string::npos);
+    if (p != std::string::npos)
+        bad.insert(p, "        t8[1] = 3;\n");
+    MemTileChainResult rb = analyzeMemTileChain(bad, dir, "simplechain_memtile.cc");
+    CHECK(rb.found && !rb.ok);
+    // no __Runtime_AllocMemTile: not a chain
+    CHECK(!analyzeMemTileChain("int main() { return 0; }", dir, "x.cc").found);
+}
+
+// AIEHLC_NEST3_FIT helper (findNestWalk): x of the wide 1x1 probe = rb (10 rows, 2) x p (repeat, 4) x q (1 row,
+// 10) x c (5632 B, 6), and a two-level walk must NOT fit it; an irregular walk must not fit either.
+static void testNestWalk() {
+    using convautotile::NestWalk;
+    using convautotile::findNestWalk;
+    std::vector<std::vector<std::vector<int>>> cores(2);
+    for (int pn = 0; pn < 2; pn++)
+        for (int rb = 0; rb < 2; rb++)
+            for (int p = 0; p < 4; p++)
+                for (int q = 0; q < 10; q++)
+                    for (int c = 0; c < 6; c++)
+                        cores[pn].push_back({20 * pn + 10 * rb + q, c * 5632});
+    NestWalk w;
+    CHECK(!findNestWalk(cores, 3, w));
+    CHECK(findNestWalk(cores, 4, w));
+    CHECK(w.trips.size() == 4 && w.trips[0] == 2 && w.trips[1] == 4 && w.trips[2] == 10 && w.trips[3] == 6);
+    CHECK(w.steps[1][0] == 0 && w.steps[1][1] == 0); // the repeat level
+    CHECK(w.steps[0][0] == 10 && w.steps[2][0] == 1 && w.steps[3][1] == 5632);
+    std::vector<std::vector<std::vector<int>>> bad(1);
+    for (int r = 0; r < 12; r++)
+        bad[0].push_back({r * r, 0}); // not a nest
+    CHECK(!findNestWalk(bad, 5, w));
+}
+
 int main(int argc, char **argv) {
     std::string repo = argc > 1 ? argv[1] : AIEHLC_SOURCE_DIR;
     testConvEquivalence(7, 28);
@@ -583,10 +892,17 @@ int main(int argc, char **argv) {
     testLinearView();
     testTraceExample(repo);
     testLaunchMeshForms();
+    testKernelLaunchMesh();
+    testSourceMemo();
+    testTracePch(repo);
+    testBlankPrefixMemo();
+    testDefinesMemo();
     testSpaceParse();
     testSpaceDiff();
     testSpaceKernel(repo);
     testUntaggedPorts(repo);
+    testMemTileChain(repo);
+    testNestWalk();
     std::printf("trace_routing: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

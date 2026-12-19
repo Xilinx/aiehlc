@@ -80,6 +80,48 @@ int main()
         assert(shared->allocateTileBd(0, 0, 7) == 7);
     }
 
+    {
+        // #pragma control_plan_spine_east: the control column east of the mesh, on the second control lane
+        // (channel pair 1, vertical ports VFWD + 1 / VRET - 1, the shim-row BD range), so that a partition
+        // whose mesh is east of the same column keeps lane 0 there
+        auto east = std::make_shared<ResourceMgr>(makeResource("Gen5"));
+        east->setPartitionBounds(0, 4, 0, 6);
+        ControlShimPlacement cp;
+        cp.col = 4;
+        cp.lane = RT_RES_LANE_WEST;
+        cp.mm2sCh = cp.s2mmCh = RT_RES_LANE_CH(cp.lane);
+        cp.exclusive = true;
+        east->setControlPlacement(cp);
+        east->reserveControlPlaneResources(RT_RES_GEN5);
+        auto shim4 = east->getShimTile(0, 4);
+        assert(shim4 && !shim4->isChannelFree(DMADIRECTION::MM2S, 1) && !shim4->isChannelFree(DMADIRECTION::S2MM, 1));
+        assert(shim4->isChannelFree(DMADIRECTION::MM2S, 0) && shim4->isChannelFree(DMADIRECTION::S2MM, 0));
+        const int vfwd = RT_RES_VFWD_PORT_LANE(cp.lane), vret = RT_RES_VRET_PORT_LANE(cp.lane);
+        assert(vfwd == 5 && vret == 2);
+        for (int row : {1, 3, 6}) {
+            auto &t = east->tile(row, 4);
+            assert(t.bank(PortDirection::North).master[vfwd].used && t.bank(PortDirection::South).slave[vfwd].used);
+            assert(t.bank(PortDirection::North).slave[vret].used && t.bank(PortDirection::South).master[vret].used);
+            // lane 0 of the column stays free for the neighbour
+            assert(!t.bank(PortDirection::North).master[RT_RES_VFWD_PORT].used);
+            assert(!t.bank(PortDirection::South).slave[RT_RES_VFWD_PORT].used);
+            assert(!t.bank(PortDirection::North).slave[RT_RES_VRET_PORT].used);
+            assert(!t.bank(PortDirection::South).master[RT_RES_VRET_PORT].used);
+        }
+        assert(!east->tile(3, 3).bank(PortDirection::North).master[vfwd].used);
+        assert(!east->reserveControlShimBds(4, /*shimRow=*/true, cp.lane)); // lane 1 owns the shim-row BDs
+        assert(!east->reserveControlShimBds(4, false, RT_RES_LANES));
+        assert(east->reserveControlShimBds(4, false, cp.lane));
+        for (int bd = 0; bd < 16; ++bd) {
+            bool ctrl = (bd >= RT_RES_SHIMROW_BD_LO && bd <= RT_RES_SHIMROW_BD_HI) || bd == RT_RES_SHIMROW_ACK_BD;
+            assert(east->tile(0, 4).isBdFree(bd) == !ctrl);
+        }
+        // the two lanes' shim BDs are disjoint
+        for (int bd = RT_RES_CTRL_BD_LO_LANE(1); bd <= RT_RES_CTRL_BD_HI_LANE(1); ++bd)
+            assert(bd < RT_RES_CTRL_BD_LO_LANE(0) || bd > RT_RES_CTRL_BD_HI_LANE(0));
+        assert(RT_RES_CTRL_ACK_BD_LO_LANE(1) > RT_RES_CTRL_ACK_BD_HI_LANE(0));
+    }
+
     auto res = makeResource("Gen2");          // default variant
 
     assert(res->getRows()    == 11);

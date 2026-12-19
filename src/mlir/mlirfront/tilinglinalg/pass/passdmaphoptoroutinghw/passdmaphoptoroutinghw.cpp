@@ -5,6 +5,7 @@
 
 #include "aiehlcsymbol.h"
 #include "planroutes.h"
+#include <cstdlib>
 #include "passdmaphoptoroutinghw.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -18,9 +19,13 @@
 #include "routinghwmanager.h"
 #include "routingmanager.h"
 #include "routinghw_pkt_slot.h"
+#include "../../../../../llvm/convautotile/memtile_view.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include <algorithm>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -410,8 +415,19 @@ GetSeqPath(std::optional<std::shared_ptr<const RoutingPath>> rpath, std::shared_
                     }
                     std::cout << "[GetSeqPath-dmap] same-side turn at (" << currentPoint.r << "," << currentPoint.c
                               << ") -> forced port " << portNum << std::endl;
-                } else if (!router_.occupyLink(currentPoint, nextPoint, dioid, portNum, masterDirOnCurrent, slaveDirOnNext)) {
-                    llvm::report_fatal_error("Failed to occupy link in routing topology.");
+                } else {
+                    // A stream passing through a MemTile N/S -> N/S keeps its port index
+                    // (ResourceMgr::requiredMasterIndex, aie-rt MemTile StrmSwCheckPortValidity):
+                    // occupyLinkFrom takes only that index there, or the route is a compile error.
+                    auto inIt = connectionData.find(currentPoint);
+                    PortDirection inDir = inIt == connectionData.end() ? PortDirection::NONE
+                                                                       : inIt->second.SlaveReceiveForwardDirection;
+                    int inIdx = inIt == connectionData.end() ? 0 : inIt->second.SlaveReceiveForwardDirectionPortIdx;
+                    std::string why;
+                    if (!router_.getRM()->occupyLinkFrom(currentPoint, nextPoint, dioid, inDir, inIdx, portNum,
+                                                         masterDirOnCurrent, slaveDirOnNext, &why))
+                        llvm::report_fatal_error(llvm::Twine("aiehlc routing: failed to occupy link in routing topology: ") +
+                                                 why);
                 }
 
                 // If this tile already has a master direction (from a
@@ -444,6 +460,12 @@ GetSeqPath(std::optional<std::shared_ptr<const RoutingPath>> rpath, std::shared_
             }
         }
         tree_round++;
+    }
+
+    if (orderedPathPoints.empty()) {
+        llvm::errs() << "[TilingLinalg] ERROR: no route for DataIO " << dioid << " (shim col " << dio->colpos()
+                     << ", channel " << dio->channel() << "): the router found no free path\n";
+        llvm::report_fatal_error("no route for a DataIO (stream switch ports exhausted?)");
     }
 
     //Process output dataio, when the last tile is be the shim tile of dataio
@@ -751,6 +773,9 @@ struct RoutingContext {
     std::vector<Operation*> orderedTileOps;
     bool isFirstTile = true;
     int pktId = 1;
+    // Kernel-only sources (#routing.kernel_block) avoid a packet U-turn at an S2MM
+    // chain's last tile; other sources route as on main.
+    bool avoidPacketUTurn = false;
 };
 
 // Pattern to convert dmaphop.tile and dmaphop.port to routinghw operations
@@ -787,6 +812,18 @@ struct DmaphopTileConversionPattern : public OpConversionPattern<dmaphop::tile> 
             
             // Erase the dmaphop.tile operation for shim tiles
             // They will be replaced by dynamically allocated shim tiles in the path conversion
+            rewriter.eraseOp(op);
+            return success();
+        } else if (tileType == "mem") {
+            // MemTile end of a resident_mt path (DmapToDmaphop, mtchain): recorded
+            // for the port / path patterns; no routinghw tile op is created here.
+            TileInfo info;
+            info.tileOp = nullptr;
+            info.col = col;
+            info.row = row;
+            info.channel = 0;
+            info.tileType = tileType;
+            routingCtx.tileMap[op.getResult()] = info;
             rewriter.eraseOp(op);
             return success();
         } else if (tileType == "core") {
@@ -864,6 +901,17 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
         }
         auto loc = op.getLoc();
         auto output = rewriter.getI32Type();
+        // MemTile-resident tensor path (core>mem / mem>core, no shim): the
+        // stream-switch route to the MemTile DMA is not lowered by this pass yet,
+        // so it is dropped here with a diagnostic instead of being mis-routed
+        // through the shim-ended logic below.
+        if (auto resident = op->getAttrOfType<StringAttr>("resident_mt")) {
+            if (!lowerResidentPath(op, resident.getValue().str(), rewriter))
+                std::cout << "[mtchain] DmaphopToRoutinghw: resident_mt=" << resident.getValue().str()
+                          << " path: MemTile stream route NOT lowered (unsupported shape)" << std::endl;
+            rewriter.eraseOp(op);
+            return success();
+        }
         // Get producers attribute to determine which tiles should send to DMA (S2MM)
         // Producers are core tiles that send data FROM core TO shim/memory (Pull direction)
         // Use SymbolTable lookup instead of walk to find ports that may have been
@@ -1156,10 +1204,21 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
             static_cast<int>(dmadir),  // dmadirection
             shimchannel  // channelused
         );
-        
+
         // Create routing path (like line 1030 or 1058)
-        auto rpath = router_.createPath(dioid, coreTileList);
-        
+        // An S2MM gather is a packet chain over the producers in this same order,
+        // and the path starts at its last tile. Leaving that tile towards the chain's
+        // predecessor would put the packet master on the side its packets arrive
+        // on -- a U-turn, and those packets never reach the shim (skill
+        // kernelblockgather). Route around it where a route exists.
+        std::optional<Point> noFirstHop;
+        if (routingCtx.avoidPacketUTurn && !isShimToCore && coreTileList.size() >= 2) {
+            const Point &last = coreTileList.back(), &prev = coreTileList[coreTileList.size() - 2];
+            if (std::abs(last.r - prev.r) + std::abs(last.c - prev.c) == 1)
+                noFirstHop = prev;
+        }
+        auto rpath = router_.createPath(dioid, coreTileList, noFirstHop);
+
         if (!rpath || !(*rpath)) {
             rewriter.eraseOp(op);
             return success();
@@ -1216,6 +1275,303 @@ struct DmaphopPathConversionPattern : public OpConversionPattern<dmaphop::create
     }
 
 private:
+    // mtchain: lower a MemTile-resident path (no shim end). Two shapes, both one
+    // core row R and one MemTile M=(r_m, c_m) below it:
+    //   mem>core  (broadcast): M DMA MM2S ch -> up column c_m (circuit) -> row R ->
+    //             east/west along R, every consumer core's DMA S2MM port taps it.
+    //   core>mem  (gather):    every producer core's DMA MM2S (packet, its dmapktid)
+    //             merges along R towards column c_m (packet switch, header kept for
+    //             the MemTile's out-of-order S2MM) -> down column c_m (circuit) ->
+    //             M DMA S2MM ch.
+    // Ports come from the router's resource manager (occupyLink), so the kernel's
+    // other flows routed in the same pass never collide with them.
+    bool lowerResidentPath(dmaphop::create_path op, const std::string &tensor,
+                           ConversionPatternRewriter &rewriter) const {
+        auto loc = op.getLoc();
+        auto i32 = rewriter.getI32Type();
+        auto rm = router_.getRM();
+        auto flatten = [](ArrayAttr a, SmallVector<std::string, 8> &out) {
+            if (!a)
+                return;
+            for (auto at : a) {
+                if (auto sr = dyn_cast<FlatSymbolRefAttr>(at))
+                    out.push_back(sr.getValue().str());
+                else if (auto inner = dyn_cast<ArrayAttr>(at))
+                    for (auto in : inner)
+                        if (auto sr2 = dyn_cast<FlatSymbolRefAttr>(in))
+                            out.push_back(sr2.getValue().str());
+            }
+        };
+        SmallVector<std::string, 8> prods, cons;
+        flatten(op->getAttrOfType<ArrayAttr>("producers"), prods);
+        flatten(op->getAttrOfType<ArrayAttr>("consumers"), cons);
+        struct End {
+            std::string sym;
+            Point pt{-1, -1};
+            int dmaPort = 0;
+            int pktId = 0;
+            bool mem = false;
+            int mtChannel = 0;
+            int stageShimCh = -1, stageS2mmCh = -1; // megak M1.4.3.2.2.1 Pv: staged view hop
+        };
+        auto resolve = [&](const std::string &sym, End &e) -> bool {
+            e.sym = sym;
+            std::string portSym = sym;
+            auto di = routingCtx.consumerDmaPortInfo.find(sym);
+            if (di != routingCtx.consumerDmaPortInfo.end()) {
+                portSym = di->second.portSymName;
+                e.dmaPort = di->second.dmaPort;
+            }
+            auto pi = routingCtx.portSymToTilePoint.find(portSym);
+            if (pi == routingCtx.portSymToTilePoint.end())
+                return false;
+            e.pt = pi->second;
+            e.mem = rm->getrsc()->tileType(e.pt.r, e.pt.c) == TileType::Mem;
+            auto sr = FlatSymbolRefAttr::get(op->getContext(), sym);
+            if (auto portOp = resolvePortFromPathSymbol(op, sr)) {
+                if (auto pk = portOp.getDmapktid())
+                    e.pktId = static_cast<int>(*pk);
+                if (auto t = portOp.getTile().getDefiningOp())
+                    if (auto ch = t->getAttrOfType<IntegerAttr>("mt_channel"))
+                        e.mtChannel = static_cast<int>(ch.getInt());
+                if (auto t = portOp.getTile().getDefiningOp()) {
+                    if (auto x = t->getAttrOfType<IntegerAttr>("mt_stage_shim_ch"))
+                        e.stageShimCh = static_cast<int>(x.getInt());
+                    if (auto x = t->getAttrOfType<IntegerAttr>("mt_stage_s2mm_ch"))
+                        e.stageS2mmCh = static_cast<int>(x.getInt());
+                }
+            }
+            return true;
+        };
+        SmallVector<End, 8> P, C;
+        for (auto &s : prods) {
+            End e;
+            if (!resolve(s, e))
+                return false;
+            P.push_back(e);
+        }
+        for (auto &s : cons) {
+            End e;
+            if (!resolve(s, e))
+                return false;
+            C.push_back(e);
+        }
+        const bool bcast = P.size() == 1 && P[0].mem;            // mem>core
+        const bool gather = C.size() == 1 && C[0].mem;           // core>mem
+        if (bcast == gather)
+            return false;
+        End M = bcast ? P[0] : C[0];
+        SmallVector<End, 8> cores(bcast ? C.begin() : P.begin(), bcast ? C.end() : P.end());
+        if (cores.empty())
+            return false;
+        const int R = cores[0].pt.r;
+        int minc = cores[0].pt.c, maxc = cores[0].pt.c;
+        for (auto &e : cores) {
+            if (e.pt.r != R || e.mem)
+                return false;
+            minc = std::min(minc, e.pt.c);
+            maxc = std::max(maxc, e.pt.c);
+        }
+        const int mc = M.pt.c;
+        if (M.pt.r >= R || mc < minc || mc > maxc)
+            return false;
+        const int linkId = 900000 + (int)(std::hash<std::string>{}(M.sym) % 10000U);
+        std::unordered_map<Point, Value, Point::Hash> tiles;
+        auto tileOf = [&](Point p) -> Value {
+            auto it = tiles.find(p);
+            if (it != tiles.end())
+                return it->second;
+            Value v = rewriter.create<routinghw::TileCreate>(loc, i32, p.r, p.c,
+                                                            std::string("mtchain ") + tensor).getResult();
+            tiles[p] = v;
+            return v;
+        };
+        // Highest free port index first: the router picks the lowest, so the kernel's
+        // other flows keep the ports they would get without this path.
+        auto link = [&](Point a, Point b, int &port, PortDirection &da, PortDirection &db) -> bool {
+            for (int p = 5; p >= 0; --p)
+                if (rm->occupyLinkAtPort(a, b, linkId, p, da, db)) {
+                    port = p;
+                    return true;
+                }
+            std::cout << "[mtchain] DmaphopToRoutinghw: no free link (" << a.r << "," << a.c << ")->(" << b.r << ","
+                      << b.c << ")" << std::endl;
+            return false;
+        };
+        // A vertical run uses ONE port index on every hop: a MemTile passes NORTH/SOUTH
+        // through only on the same index (aie-rt MemTile StrmSwCheckPortValidity).
+        struct Hop {
+            Point a, b;
+            PortDirection da, db;
+        };
+        auto column = [&](SmallVector<Hop, 8> &hops, int &port) -> bool {
+            for (int p = 5; p >= 0; --p) {
+                size_t k = 0;
+                for (; k < hops.size(); ++k)
+                    if (!rm->occupyLinkAtPort(hops[k].a, hops[k].b, linkId, p, hops[k].da, hops[k].db))
+                        break;
+                if (k == hops.size()) {
+                    port = p;
+                    return true;
+                }
+                for (size_t j = 0; j < k; ++j)
+                    rm->releaseLink(hops[j].a, hops[j].b, linkId, p);
+            }
+            std::cout << "[mtchain] DmaphopToRoutinghw: no common free port index on column " << mc << std::endl;
+            return false;
+        };
+        auto cct = [&](Point p, PortDirection sd, int si, PortDirection md, int mi) {
+            std::string why;
+            if (!rm->streamConnectAllowed(p, sd, si, md, mi, &why))
+                llvm::report_fatal_error(llvm::Twine("aiehlc routing: resident MemTile route at (") + llvm::Twine(p.r) +
+                                         "," + llvm::Twine(p.c) + "): " + why);
+            rewriter.create<ConnectStreamSingleSwitchPort>(loc, i32, tileOf(p), PortDirectiontoString(sd), si,
+                                                           PortDirectiontoString(md), mi);
+        };
+        std::map<int, End *> byCol;
+        for (auto &e : cores)
+            byCol[e.pt.c] = &e;
+        std::ostringstream log;
+        log << "[mtchain] DmaphopToRoutinghw: resident_mt=" << tensor << " " << (bcast ? "mem>core" : "core>mem")
+            << " mem=(" << mc << "," << M.pt.r << ") ch=" << M.mtChannel << " row=" << R << " cols=" << minc << ".."
+            << maxc;
+        if (bcast) {
+            // vertical: M -> (R, mc), one port index on the whole run
+            SmallVector<Hop, 8> hops;
+            for (int r = M.pt.r; r < R; ++r)
+                hops.push_back(Hop{Point{r, mc}, Point{r + 1, mc}, PortDirection::NONE, PortDirection::NONE});
+            int vport = 0;
+            if (!column(hops, vport))
+                return false;
+            PortDirection inDir = PortDirection::DMA;
+            int inIdx = M.mtChannel;
+            for (auto &h : hops) {
+                cct(h.a, inDir, inIdx, h.da, vport);
+                inDir = h.db;
+                inIdx = vport;
+            }
+            log << " v:" << vport;
+            // megak M1.4.3.2.2.1 Pv: staged view -- the staging hop shim (0, mc) DMA MM2S -> mux -> NORTH p ->
+            // MemTile SOUTH p -> DMA S2MM ch (circuit). The shim mux port of MM2S channel ch is 3 (ch 0) / 7 (ch 1)
+            // (AIE2PS shim South master mux {3, 7}, XAie_EnableShimDmaToAieStrmPort).
+            if (M.stageS2mmCh >= 0) {
+                const Point S{0, mc}; // shim row
+                const int mux = M.stageShimCh == 0 ? 3 : 7;
+                int sp = 0;
+                PortDirection da, db;
+                if (!link(S, M.pt, sp, da, db))
+                    return false;
+                rewriter.create<EnableExtToAieShimPort>(loc, i32, tileOf(S),
+                                                        rewriter.getStringAttr(PortDirectiontoString(PortDirection::South)),
+                                                        rewriter.getI32IntegerAttr(mux));
+                cct(S, PortDirection::South, mux, da, sp);
+                cct(M.pt, db, sp, PortDirection::DMA, M.stageS2mmCh);
+                auto it = aiehlc_mtview::stageRegistry().find({M.pt.c, M.pt.r});
+                if (it != aiehlc_mtview::stageRegistry().end())
+                    it->second.port = sp;
+                log << " stage:shim(" << S.r << "," << mc << ")ch" << M.stageShimCh << "/mux" << mux << "->n" << sp
+                    << "->s2mm" << M.stageS2mmCh;
+            }
+            // row R: fan out from (R, mc) both ways
+            // Fault injection for the port-share regression (kernel_trace_cases.py PortShare neg):
+            // AIEHLC_ROUTER_FAULT_MT_TAP_DMA=<ch> lands the view on core S2MM channel <ch> instead of
+            // the consumer's own channel -- with <ch> = the weights' channel two flows share one
+            // destination port, which RoutingHWVerifyPass must reject at build time.
+            int faultTap = -1;
+            if (const char *f = std::getenv("AIEHLC_ROUTER_FAULT_MT_TAP_DMA"); f && *f) {
+                faultTap = std::atoi(f);
+                std::cout << "[mtchain] DmaphopToRoutinghw: FAULT INJECTION AIEHLC_ROUTER_FAULT_MT_TAP_DMA=" << faultTap
+                          << std::endl;
+            }
+            auto tap = [&](Point p, PortDirection sd, int si) {
+                auto it = byCol.find(p.c);
+                if (it != byCol.end())
+                    cct(p, sd, si, PortDirection::DMA, faultTap >= 0 ? faultTap : it->second->dmaPort);
+            };
+            tap(Point{R, mc}, inDir, inIdx);
+            for (int dir = -1; dir <= 1; dir += 2) {
+                PortDirection sd = inDir;
+                int si = inIdx;
+                for (int c = mc; (dir > 0 ? c < maxc : c > minc); c += dir) {
+                    int port = 0;
+                    PortDirection da, db;
+                    if (!link(Point{R, c}, Point{R, c + dir}, port, da, db))
+                        return false;
+                    cct(Point{R, c}, sd, si, da, port);
+                    sd = db;
+                    si = port;
+                    tap(Point{R, c + dir}, sd, si);
+                    log << " h" << c + dir << ":" << port;
+                }
+            }
+        } else {
+            // packet merge along row R towards column mc, then down to M
+            auto pktOp = [&](Point p, PortDirection rd, int ri, bool local, int dmaPort, int pktId,
+                             PortDirection fd, int fi) {
+                auto pktSlot = makeDataPlanePktSlotAttrs(rewriter, router_, rd);
+                rewriter.create<routinghw::ConnectStreamPktSwitchPort>(
+                    loc, i32, tileOf(p), rewriter.getStringAttr(PortDirectiontoString(rd)),
+                    rewriter.getI32IntegerAttr(ri), rewriter.getI32IntegerAttr(0), rewriter.getI32IntegerAttr(0),
+                    rewriter.getStringAttr(PortDirectiontoString(local ? PortDirection::DMA : PortDirection::NONE)),
+                    rewriter.getI32IntegerAttr(dmaPort), rewriter.getI32IntegerAttr(pktId),
+                    rewriter.getI32IntegerAttr(0), rewriter.getStringAttr(PortDirectiontoString(fd)),
+                    rewriter.getI32IntegerAttr(fi), rewriter.getBoolAttr(true), ROUTINGHW_PKT_SLOT_ATTRS(pktSlot));
+            };
+            // vertical run (R, mc) -> M first, one port index on every hop
+            SmallVector<Hop, 8> hops;
+            for (int r = R; r > M.pt.r; --r)
+                hops.push_back(Hop{Point{r, mc}, Point{r - 1, mc}, PortDirection::NONE, PortDirection::NONE});
+            int downPort = 0;
+            if (!column(hops, downPort))
+                return false;
+            PortDirection downDa = hops[0].da;
+            // horizontal chains from the far ends towards mc
+            SmallVector<std::pair<PortDirection, int>, 2> intoMc; // receive ports at (R, mc)
+            for (int dir = -1; dir <= 1; dir += 2) {
+                int far = dir > 0 ? maxc : minc;
+                if (far == mc)
+                    continue;
+                PortDirection rd = PortDirection::NONE;
+                int ri = 0;
+                for (int c = far; c != mc; c -= dir) {
+                    int port = 0;
+                    PortDirection da, db;
+                    if (!link(Point{R, c}, Point{R, c - dir}, port, da, db))
+                        return false;
+                    auto it = byCol.find(c);
+                    bool local = it != byCol.end();
+                    pktOp(Point{R, c}, rd, ri, local, local ? it->second->dmaPort : 0, local ? it->second->pktId : 0,
+                          da, port);
+                    rd = db;
+                    ri = port;
+                    log << " h" << c << ":" << port << (local ? "/pkt" + std::to_string(it->second->pktId) : "");
+                }
+                intoMc.push_back({rd, ri});
+            }
+            {
+                auto it = byCol.find(mc);
+                bool local = it != byCol.end();
+                PortDirection rd0 = intoMc.empty() ? PortDirection::NONE : intoMc[0].first;
+                int ri0 = intoMc.empty() ? 0 : intoMc[0].second;
+                pktOp(Point{R, mc}, rd0, ri0, local, local ? it->second->dmaPort : 0, local ? it->second->pktId : 0,
+                      downDa, downPort);
+                if (intoMc.size() > 1)
+                    pktOp(Point{R, mc}, intoMc[1].first, intoMc[1].second, false, 0, 0, downDa, downPort);
+            }
+            // circuit down column mc to M
+            PortDirection sd = hops[0].db;
+            int si = downPort;
+            log << " v:" << downPort;
+            for (size_t k = 1; k < hops.size(); ++k) {
+                cct(hops[k].a, sd, si, hops[k].da, downPort);
+                sd = hops[k].db;
+            }
+            cct(M.pt, sd, si, PortDirection::DMA, M.mtChannel);
+        }
+        std::cout << log.str() << " lowered" << std::endl;
+        return true;
+    }
+
     RoutingTopology &router_;
     RoutingContext &routingCtx;
 };
@@ -1242,6 +1598,16 @@ void DmaphopToRoutinghwPass::runOnOperation() {
     
     // Create routing context
     RoutingContext routingCtx;
+    module->walk([&](Operation *op) {
+        for (NamedAttribute na : op->getAttrs())
+            if (isa<routing::KernelBlockAttr>(na.getValue())) {
+                routingCtx.avoidPacketUTurn = true;
+                return WalkResult::interrupt();
+            }
+        return WalkResult::advance();
+    });
+    if (routingCtx.avoidPacketUTurn)
+        module->setAttr(kPacketUTurnErrorAttr, UnitAttr::get(&ctx));
 
     // Dataflow plan: its routes come from its paths (#dmaphop.stream), taken out before anything below walks
     // the dmaphop tiles / ports, and lowered after the generated flows' connections exist.

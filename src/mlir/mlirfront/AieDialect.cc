@@ -443,13 +443,13 @@ void TestParserOperation(std::string file_path){
         llvm::errs() << "\n";
     }
     auto moduleOp = mlir::dyn_cast<mlir::ModuleOp>(module.get());
-	if (!moduleOp) {
-		llvm::errs() << "Error when casting to ModuleOp\n";
+    if (!moduleOp) {
+        llvm::errs() << "Error when casting to ModuleOp\n";
 		std::cout << "TestParserOperation fails " << file_path << ":[Error]\n";
 		return;
-	}
+    }
 
-	if (failed(moduleOp.verify())) {
+    if (failed(moduleOp.verify())) {
 		llvm::errs() << "Error when verifying the module\n";
 		std::cout << "TestParserOperation fails " << file_path << ":[Error]\n";
 		return;

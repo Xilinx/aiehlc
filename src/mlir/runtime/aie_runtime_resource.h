@@ -87,6 +87,24 @@ typedef enum { RT_RES_GEN1 = 1, RT_RES_GEN2 = 2, RT_RES_GEN5 = 5 } rt_res_gen;
 #define RT_RES_SHIMROW_MAX_COLS (RT_RES_SHIMROW_BD_HI - RT_RES_SHIMROW_BD_LO + 1)
 #define RT_RES_SHIMROW_PORT 0
 
+/* Control lanes of one spine column. Two instances can share a spine column (mesh | spine | mesh): the instance
+ * whose mesh is EAST of the spine is lane 0 (everything above, unchanged), the instance whose mesh is WEST of it
+ * is lane 1. A lane owns a shim channel pair, a vertical port pair, the arbiters of its row heads on the spine
+ * column and its shim BDs. Lane 1 takes the shim-row range of BDs (a spine column shared by two instances has no
+ * shim-row BD control). Budgets: 6 NORTH masters / SOUTH slaves and 4 SOUTH masters / NORTH slaves per tile,
+ * 8 arbiters, 2 MM2S + 2 S2MM channels and 16 BDs per shim. */
+#define RT_RES_LANES 2
+#define RT_RES_LANE_EAST 0 /* the mesh is east of the spine */
+#define RT_RES_LANE_WEST 1 /* the mesh is west of the spine */
+#define RT_RES_LANE_CH(lane) (lane)
+#define RT_RES_VFWD_PORT_LANE(lane) (RT_RES_VFWD_PORT + (lane))
+#define RT_RES_VRET_PORT_LANE(lane) (RT_RES_VRET_PORT - (lane))
+#define RT_RES_LANE_ARB_STEP 2 /* lane 1 heads on the spine column: arbiters RT_RES_ARB_* + 2 */
+#define RT_RES_CTRL_BD_LO_LANE(lane) ((lane) ? RT_RES_SHIMROW_BD_LO : RT_RES_CTRL_BD_LO)
+#define RT_RES_CTRL_BD_HI_LANE(lane) ((lane) ? RT_RES_SHIMROW_BD_HI : RT_RES_CTRL_BD_HI)
+#define RT_RES_CTRL_ACK_BD_LO_LANE(lane) ((lane) ? RT_RES_SHIMROW_ACK_BD : RT_RES_CTRL_ACK_BD_LO)
+#define RT_RES_CTRL_ACK_BD_HI_LANE(lane) ((lane) ? RT_RES_SHIMROW_ACK_BD : RT_RES_CTRL_ACK_BD_HI)
+
 /* Sentinel for the fields that do not apply to a given entry. */
 #define RT_RES_NA 0xFF
 

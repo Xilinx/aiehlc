@@ -48,6 +48,15 @@
 #  undef  XAIE_RES_TILE_NUM_ROWS
 #  define XAIE_RES_TILE_ROW_START  0
 #  define XAIE_RES_TILE_NUM_ROWS   0
+#elif AIE_GEN == 5 && defined(AIEHLC_DEVICE_T10)
+/* T10 (xc2ve3358, board m1a1440): 12 columns, shim row 0, one MemTile row 1, core rows 2-3 */
+#define HW_GEN XAIE_DEV_GEN_AIE2PS
+#define XAIE_NUM_ROWS 4
+#define XAIE_NUM_COLS 12
+#define XAIE_AIE_TILE_ROW_START 2
+#define XAIE_AIE_TILE_NUM_ROWS 2
+#undef XAIE_RES_TILE_NUM_ROWS
+#define XAIE_RES_TILE_NUM_ROWS 1
 #elif AIE_GEN == 5
 #define HW_GEN XAIE_DEV_GEN_AIE2PS
 #define XAIE_NUM_ROWS 7

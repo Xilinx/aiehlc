@@ -258,11 +258,34 @@ static inline PartitionTensor __Runtime_extract_slice_strided_2d(XAie_DevInst *d
 void __Runtime_routing_init(XAie_DevInst *dev);
 // Device teardown (takes explicit dev pointer)
 AieRC __Runtime_device_teardown(XAie_DevInst *dev);
+/* swap the shim-BD control-packet batch state (one copy per cooperatively scheduled engine) */
+size_t __Runtime_ctrl_shim_bd_state_bytes(void);
+void __Runtime_ctrl_shim_bd_state_save(void *dst);
+void __Runtime_ctrl_shim_bd_state_load(const void *src);
+/* called inside the shim-BD batch ack wait (a cooperative app yields there); NULL = spin */
+void __Runtime_set_wait_hook(void (*hook)(void));
+/* Several host cores (bare metal): a core that drives its own partition calls __Runtime_core_bind(slot),
+ * slot 1 .. 7, once before its first runtime call; the run-phase state (shim-BD batches, kernel loads, the
+ * cached GO packet, the wait hook) is then that core's own. Unbound cores are slot 0. Initialization
+ * (partitions, control plans) must run on one core. */
+/* A shim-BD batch sent by someone else (the shim uC): export the open batch's packets instead of kicking
+ * it, and start an exported copy with plain driver calls (recordable in an XAie transaction). */
+int __Runtime_ctrl_shim_bd_export(uint32_t *dst, uint32_t cap, uint32_t *seg_words);
+int __Runtime_ctrl_shim_bd_start_exported(__Runtime_CtrlRowFabric *f, const uint32_t *src, const uint32_t *seg_words);
+void __Runtime_ctrl_shim_bd_disarm(void);
+AieRC __Runtime_ctrl_row_broadcast_arm(__Runtime_CtrlRowFabric *f, uint32_t tile_addr, const uint32_t *data,
+                                       uint32_t nwords, int32_t bd_id, int32_t mm2s_ch, uint32_t *queue_reg,
+                                       uint32_t *queue_val);
+int __Runtime_ctrl_shim_bd_ack_channel(void);
+int __Runtime_ctrl_kernel_pkt_stage(__Runtime_CtrlRowFabric *f, const unsigned char *elf, int32_t bd_id,
+                                    int32_t mm2s_ch, uint32_t *regs, uint32_t *vals, int cap);
+void __Runtime_core_bind(int slot);
+int __Runtime_core_slot(void);
 
 // Enable each AIE core tile's processor bus so the core can write its own
 // memory-module DMA/lock registers (required for KERNELCONFIGOFFLOAD, where
 // kernel.cc self-programs its DMA via MMIO). Iterates the partition's core
-// tiles calling XAie_CoreProcessorBusEnable. Gen5 baremetal only; no-op
+// tiles calling XAie_CoreProcessorBusEnable. Gen2 + Gen5 baremetal; no-op
 // elsewhere. Safe to call unconditionally (only enables bus access).
 AieRC __Runtime_enable_core_proc_bus(XAie_DevInst *dev);
 
@@ -295,6 +318,13 @@ XAie_DevInst *__Runtime_init_mesh_partition(int meshId, int startCol, int numCol
 // routing -- another aiehlc library in the same ELF -- is torn down and
 // re-initialized, so several user-kernel libraries can coexist in one ELF.
 XAie_DevInst *__Runtime_init_mesh_partition_with(int meshId, int startCol, int numCols, void (*route)(XAie_DevInst *));
+// One-shot hint: the NEXT __Runtime_init_mesh_partition_with call returns the
+// partition registered for its meshId whatever routing set it up (initializing
+// one as usual if none is). Generated aieArray::partition() always passes the
+// first kernel's routing, so a multi-kernel app (aiednn eager) calls this right
+// before it; the exact-routing check in __aie_launch then re-initializes only
+// when the launched kernel's routing is not the one on the partition.
+void __Runtime_partition_reuse_next(void);
 
 // DMA and data movement
 XAie_DmaDesc __Runtime_dma_bd_config(XAie_DevInst *dev, XAie_LocType tile, void *buffer, int32_t bd_id, int32_t len,
@@ -333,6 +363,61 @@ XAie_DmaDesc __Runtime_dma_bd_config_multidim_ooo(XAie_DevInst *dev, XAie_LocTyp
 // field in incoming packet headers, bypassing normal sequential BD chaining.
 // Used on shim S2MM channels for gathering output data from multiple core tiles.
 void __Runtime_dma_channel_enable_ooo(XAie_DevInst *dev, XAie_LocType tile, int32_t channel, XAie_DmaDirection dir);
+// Memtile output join (doc/design/memtile_staging.md stage 1): program the memtile
+// above @shim to collect a core row's @n packet-merged C tiles of @tile_bytes each and
+// re-emit them row-major; then one linear shim S2MM BD. Variadic tail of setup: n pairs
+// (int32_t out-of-order BD id, void *DDR target of that core's tile); of shim_bd: n DDR targets.
+// @c_blocked: the core writes C in mmul<4,8,8> block order; the memtile S2MM lands it row-major.
+void __Runtime_memtile_join_setup(XAie_DevInst *dev, XAie_LocType shim, int32_t shim_ch, int32_t n, int32_t tile_bytes,
+                                  int32_t c_blocked, ...);
+XAie_DmaDesc __Runtime_memtile_join_shim_bd(XAie_DevInst *dev, XAie_LocType shim, int32_t bd, int32_t n,
+                                            int32_t tile_bytes, ...);
+// Diagnosis: print each joined memtile's locks and pending BDs, plus its shim S2MM.
+void __Runtime_memtile_join_report(XAie_DevInst *dev);
+// Memtile input staging (stages 2-3): terminate a shim MM2S input stream in the memtile
+// above it and re-send it packed into the mmul<4,8,8> block layout; @kind 0 = A, 1 = B^T.
+void __Runtime_memtile_stage_input_setup(XAie_DevInst *dev, XAie_LocType shim, int32_t shim_ch, int32_t kind);
+// Memtile-resident weights (#pragma memtile_staging(weights)): call before a launch to name
+// the B block it uses (0 = no caching); tail_rows = rows at the end of every window that
+// change on every call (refreshed from DDR even on a hit).
+void __Runtime_memtile_weights_key(uint64_t key, int32_t tail_rows);
+/* after the key: only the first head_rows rows (+ the tail rows) of each window are read by the cores,
+ * so a miss transfers head + tail rows from DDR instead of the whole window (head == tail only;
+ * 0 = whole window). Reset to 0 by every __Runtime_memtile_weights_key. */
+void __Runtime_memtile_weights_head(int32_t head_rows);
+// 1 if a launch with this key will hit on every weight channel (two blocks per channel, LRU):
+// the app may then skip rewriting the static rows; 0 = copy the whole block.
+int __Runtime_memtile_weights_cached(uint64_t key);
+// Forget every memtile weight slot (their BDs are reprogrammed and the next launch misses): a reloaded
+// kernel ELF's first launch (persist_transform: megakernel switch) reconfigures the memtiles from its
+// own host_first, so the slots' BDs and contents can no longer be trusted.
+void __Runtime_memtile_weights_invalidate(void);
+// One-shot: skip the next deferred device sync of exactly this buffer (caller flushed what it wrote).
+void __Runtime_sync_skip_next(const void *ptr);
+struct_ioevent __Runtime_memtile_weights_start(XAie_DevInst *dev, XAie_LocType shim, void *buffer, int32_t bd_id,
+                                               int32_t len, int32_t next_bd, int32_t enable_packet, int32_t packet_id,
+                                               int32_t acq_id, int32_t acq_val, int32_t rel_id, int32_t rel_val,
+                                               int32_t ooo, int32_t num_dims, int32_t s0, int32_t w0, int32_t s1,
+                                               int32_t w1, int32_t s2, int32_t w2, int32_t iter_step, int32_t iter_wrap,
+                                               int32_t shim_ch, int32_t repeat);
+struct_ioevent __Runtime_memtile_weights_start_n(XAie_DevInst *dev, XAie_LocType shim, void *buffer, int32_t bd_id,
+                                                 int32_t len, int32_t next_bd, int32_t enable_packet, int32_t packet_id,
+                                                 int32_t acq_id, int32_t acq_val, int32_t rel_id, int32_t rel_val,
+                                                 int32_t ooo, int32_t num_dims, int32_t s0, int32_t w0, int32_t s1,
+                                                 int32_t w1, int32_t s2, int32_t w2, int32_t iter_step,
+                                                 int32_t iter_wrap, int32_t shim_ch, int32_t repeat, int32_t n,
+                                                 int64_t b_step, int32_t b_period);
+/* n GEMM tiles per launch (persist_transform host_tile_n_start; aie_runtime.c) */
+XAie_DmaDesc __Runtime_ntile_bd_a(XAie_DevInst *dev, XAie_LocType tile, void *buffer, int32_t bd_id, int32_t len,
+                                  int32_t next_bd, int32_t enable_packet, int32_t packet_id, int32_t acq_id,
+                                  int32_t acq_val, int32_t rel_id, int32_t rel_val, int32_t ooo, int32_t num_dims,
+                                  int32_t s0, int32_t w0, int32_t s1, int32_t w1, int32_t s2, int32_t w2,
+                                  int32_t iter_step, int32_t iter_wrap, int32_t n, int64_t a_step);
+XAie_DmaDesc __Runtime_ntile_bd_c(XAie_DevInst *dev, XAie_LocType tile, void *buffer, int32_t bd_id, int32_t len,
+                                  int32_t next_bd, int32_t enable_packet, int32_t packet_id, int32_t acq_id,
+                                  int32_t acq_val, int32_t rel_id, int32_t rel_val, int32_t ooo, int32_t num_dims,
+                                  int32_t s0, int32_t w0, int32_t s1, int32_t w1, int32_t s2, int32_t w2, int32_t s3,
+                                  int32_t w3, int32_t n, int64_t c_step);
 
 struct_io __Runtime_dma_createio(XAie_LocType tile_loc, XAie_DmaDesc dma_desc, int32_t channel_id, int32_t bd_id,
                                  XAie_DmaDirection direction, XAie_MemInst *mem);
@@ -361,6 +446,25 @@ struct_kernel_group __Runtime_load_kernel_group_16t(XAie_DevInst *dev, XAie_LocT
                                                     XAie_LocType t6, XAie_LocType t7, XAie_LocType t8, XAie_LocType t9,
                                                     XAie_LocType t10, XAie_LocType t11, XAie_LocType t12,
                                                     XAie_LocType t13, XAie_LocType t14, XAie_LocType t15, int n);
+struct_kernel_group __Runtime_load_kernel_group_32t(
+    XAie_DevInst *dev, XAie_LocType t0, XAie_LocType t1, XAie_LocType t2, XAie_LocType t3, XAie_LocType t4,
+    XAie_LocType t5, XAie_LocType t6, XAie_LocType t7, XAie_LocType t8, XAie_LocType t9, XAie_LocType t10,
+    XAie_LocType t11, XAie_LocType t12, XAie_LocType t13, XAie_LocType t14, XAie_LocType t15, XAie_LocType t16,
+    XAie_LocType t17, XAie_LocType t18, XAie_LocType t19, XAie_LocType t20, XAie_LocType t21, XAie_LocType t22,
+    XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27, XAie_LocType t28,
+    XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n);
+struct_kernel_group __Runtime_load_kernel_group_64t(
+    XAie_DevInst *dev, XAie_LocType t0, XAie_LocType t1, XAie_LocType t2, XAie_LocType t3, XAie_LocType t4,
+    XAie_LocType t5, XAie_LocType t6, XAie_LocType t7, XAie_LocType t8, XAie_LocType t9, XAie_LocType t10,
+    XAie_LocType t11, XAie_LocType t12, XAie_LocType t13, XAie_LocType t14, XAie_LocType t15, XAie_LocType t16,
+    XAie_LocType t17, XAie_LocType t18, XAie_LocType t19, XAie_LocType t20, XAie_LocType t21, XAie_LocType t22,
+    XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27, XAie_LocType t28,
+    XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, XAie_LocType t32, XAie_LocType t33, XAie_LocType t34,
+    XAie_LocType t35, XAie_LocType t36, XAie_LocType t37, XAie_LocType t38, XAie_LocType t39, XAie_LocType t40,
+    XAie_LocType t41, XAie_LocType t42, XAie_LocType t43, XAie_LocType t44, XAie_LocType t45, XAie_LocType t46,
+    XAie_LocType t47, XAie_LocType t48, XAie_LocType t49, XAie_LocType t50, XAie_LocType t51, XAie_LocType t52,
+    XAie_LocType t53, XAie_LocType t54, XAie_LocType t55, XAie_LocType t56, XAie_LocType t57, XAie_LocType t58,
+    XAie_LocType t59, XAie_LocType t60, XAie_LocType t61, XAie_LocType t62, XAie_LocType t63, int n);
 struct_kernel_group __Runtime_load_kernel_group_4t_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab,
                                                         XAie_LocType t0, XAie_LocType t1, XAie_LocType t2,
                                                         XAie_LocType t3, int n, int32_t bd_id, int32_t mm2s_ch);
@@ -389,11 +493,25 @@ struct_kernel_group __Runtime_load_kernel_group_32t_ctrl(
     XAie_LocType t22, XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27,
     XAie_LocType t28, XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n, int32_t bd_id, int32_t mm2s_ch);
 
+/* 33..MAX_KERNEL_TILES (144: the full 36 x 4 array) cores: n tiles follow as XAie_LocType varargs.
+ * The pipeline emits these past 32 tiles; the positional variants above stay for <= 32. */
 struct_kernel_group __Runtime_load_kernel_group_va(XAie_DevInst *dev, int n, ...);
 struct_kernel_group __Runtime_load_kernel_group_va_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab, int n,
                                                         int32_t bd_id, int32_t mm2s_ch, ...);
 
 struct_event __Runtime_launch_kernel_group(XAie_DevInst *dev, struct_kernel_group kg);
+/* M1.4.2 single-ELF chain: a fused kernel ELF exports a u32 global AIEHLC_CORE_MODE_SYM ("__aiehlc_mode") its
+ * main() branches on. __Runtime_set_core_mode records @mode for @group; every following launch
+ * (__Runtime_launch_kernel_group / _ctrl) writes it into each core tile's data memory after the load and before
+ * core enable. Returns the number of core tiles whose ELF exports the symbol (0 = unfused ELF: a no-op).
+ * The ELF blob pointer does not change with the mode, so PM warm-skip still hits across mode switches. */
+#ifndef AIEHLC_CORE_MODE_SYM
+#define AIEHLC_CORE_MODE_SYM "__aiehlc_mode"
+#endif
+int __Runtime_set_core_mode(struct_kernel_group group, uint32_t mode);
+void __Runtime_core_mode_stats(unsigned *writes, unsigned *launches);
+/* Host code that writes AIE program memory outside this runtime's loaders: the next load of every tile is cold. */
+void __Runtime_pm_note_foreign_write(void);
 struct_event __Runtime_launch_kernel_group_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab,
                                                 struct_kernel_group kg, int32_t bd_id, int32_t mm2s_ch);
 
@@ -406,11 +524,29 @@ void __Runtime_wait_io_cycles(unsigned long long *cycles, unsigned int *calls);
 // GAP-RT1: always-on wait_io time in generic-timer ticks (the XTime counter; aie_host_split.h ahs_now)
 void __Runtime_host_split_wait_ticks(unsigned long long *ticks, unsigned int *calls);
 void __Runtime_ctrl_kernel_pkt_set(const void *blob, unsigned int bytes);
+void __Runtime_ctrl_kernel_pkt_post(const unsigned int *off, const unsigned int *val, unsigned int n);
+void __Runtime_ctrl_core_enable_write(XAie_DevInst *dev, unsigned int *off, unsigned int *val);
+void __Runtime_ctrl_core_status_reg(XAie_DevInst *dev, unsigned int *off, unsigned int *en_mask);
 // Encode a kernel ELF once into the blob __Runtime_ctrl_kernel_pkt_set takes
 // (malloc'd; NULL on failure) -- for callers that reload one kernel often.
 void *__Runtime_ctrl_kernel_pkt_build(__Runtime_CtrlRowFabric *fab, const unsigned char *elf, unsigned int *bytes);
+/* Control-packet ELF loads zero-fill each segment's .bss tail (default on, as XAie_LoadElfMem).
+ * A persistent engine that swaps kernel ELFs mid-run and keeps state in .bss passes 0. */
+void __Runtime_ctrl_elf_zero_bss(int on);
+/* MemTile BD addressing (default 0): a MemTile BD address below 0x80000 is a tile-local offset (aiehlc
+ * MemTile-resident tensors) and is moved into the own-tile window, lock ids 0..63 into 64..127. 1: the caller
+ * gives DMA-view values -- 0x0.. is the WEST neighbour's memory, 0x100000.. the east one's -- kept as given
+ * (a hand-written engine that reads its neighbours' MemTiles, e.g. yoloengine's on-chip layers). */
+void __Runtime_memtile_dma_view(int on);
 // Warm ctrl-plane ELF reload (program memory not resent when unchanged); default on.
 void __Runtime_ctrl_elf_warm_enable(int on);
+/* Lean kernel load through control packets: no zero fill of the kernel's DMA port buffers when they share a .bss
+ * segment with other statics (default off; -DAIEHLC_KLOAD_LEAN=1 turns it on for a build). */
+void __Runtime_ctrl_kload_lean(int on);
+void __Runtime_ctrl_kload_lean_stats(unsigned long *bodies, unsigned long *words, unsigned long *loads);
+/* The load options of ONE kernel group load (dfschedule.config.load_kernel_group {lean, skip_bss}): set in front of
+ * the load, (-1, -1) behind it = the run time's own setting again. lean 0 / 1, skip_bss 0 / 1 / 2. */
+void __Runtime_kload_opts(int lean, int skip_bss);
 void __Runtime_ctrl_aot_register(const void *table);
 void __Runtime_ctrl_aot_window(XAie_DevInst *dev, __Runtime_CtrlRowFabric *f, int nbuf, ...);
 struct_ioevent __Runtime_ioevent_make(XAie_LocType tile, int32_t channel, int32_t bd_id, XAie_DmaDirection dir);
@@ -428,20 +564,168 @@ void __Runtime_core_run(XAie_DevInst *dev, XAie_LocType *tiles, uint32_t num_til
 void __Runtime_wait_event(XAie_DevInst *dev, struct_event ev);
 /* dataflow plan (dmaphop.plan): skip identical BD / ooo-channel rewrites; persistent kernel (go lock >= 0) */
 void __Runtime_plan_setup(int bd_once, int persistent_go_lock);
+void __Runtime_plan_context(int k); /* several persistent plans in one process: the plan the next launch belongs to (0..3) */
+void __Runtime_plan_suspend(void); /* plan state off until the next plan launch (another partition is driven in between) */
+/* Kernel program (aiehlc --single-elf, dataflow-plan kernels, #pragma persistent_kernel): which member's plan
+ * the next launch runs. A change of plan resets the DMA channels of the tiles the previous plan programmed
+ * and makes the next launch that plan's first; no effect while the plan stays the same. */
+void __Runtime_plan_select(XAie_DevInst *dev, int plan_id);
+/* the same for a member with its own (disjoint) plan resources: resumes at the member's own launch count */
+void __Runtime_plan_select_own(XAie_DevInst *dev, int plan_id);
+void __Runtime_plan_rearm(void); /* the current plan's next launch counts as its first (kept operands, restored locks) */
+/* Kept operands across member switches (compiler fact AIEHLC_PLAN_KEEP; emitted behind the plan selection of every
+ * member of such a program): the member at program position pos runs next; its first-launch-only operands (the
+ * weights in its MemTiles) have bytes of their own that the members at positions t0..t1 leave alone (-1, -1: it
+ * keeps none). A launch after a switch back loads nothing when only such members ran since the member's load.
+ * __Runtime_plan_keep_enable(0) (or a build with -DAIEHLC_PLAN_KEEP_OFF): every switch loads again. */
+void __Runtime_plan_keep(XAie_DevInst *dev, int pos, int t0, int t1);
+void __Runtime_plan_keep_enable(int on);
+void __Runtime_plan_keep_stats(unsigned *hits, unsigned *loads);
+int __Runtime_plan_keep_probe(int what); /* unit test hook (unitest/test_plan_keep.cpp) */
+unsigned __Runtime_plan_switches(void);
+unsigned __Runtime_plan_reloads(void); /* launches that needed another core program (cores loaded again) */
+unsigned __Runtime_plan_kg_loads(void); /* loads of a persistent plan's kernel group after its first one (any context) */
+/* Write-once shim BDs: a BD that differs from what the register holds in its address only (the next image of a
+ * batch, another tensor of the same shape) is updated with XAie_DmaUpdateBdAddr instead of rewritten whole. */
+unsigned __Runtime_plan_bd_addr_only(void);
+void __Runtime_plan_bd_addr_only_enable(int on);
+/* Launch batches (aie_runtime.c "launch batches"): after one normal launch of a persistent dataflow-plan kernel,
+ * record the following launches (begin; call the kernel as usual, nothing reaches the array) and replay them
+ * without the host launch path (run) -- on the host, or on the partition's shim microcontroller. */
+int __Runtime_batch_begin(XAie_DevInst *dev);
+int __Runtime_batch_recorded(void);
+int __Runtime_batch_uc_init(XAie_DevInst *dev, const unsigned char *uc_elf);
+int __Runtime_batch_run(XAie_DevInst *dev, int use_uc);
+/* The scope form behind the generated `aieBatch b(mesh[, uc_elf]);`: launches between begin and end run as a
+ * batch (the first as usual, the rest recorded and replayed at the end). */
+void __Runtime_batch_scope_begin(int meshId, const unsigned char *uc_elf);
+int __Runtime_batch_scope_end(void);
+/* Launch tapes (aie_runtime.c, "launch tapes"): the launches of a program recorded while they run -- register
+ * writes, the conditions waited for, the control packets sent -- and replayed on the host or on the partition's
+ * shim microcontroller. Default off. */
+void __Runtime_tape_enable(int on); /* before the partition is set up */
+void __Runtime_tape_runs(int on);   /* images built from now on: runs of writes for the uC (default off) */
+int __Runtime_tape_begin(XAie_DevInst *dev, int ctrl_col);
+void __Runtime_tape_mark(void);
+int __Runtime_tape_end(void);
+void __Runtime_tape_pause(int on); /* host work on the partition that is not part of the recorded launches */
+void __Runtime_tape_free(int id);
+int __Runtime_tape_stats(int id, int seg, unsigned long *v, int n);
+int __Runtime_tape_run_host(int id, int seg0, int nseg);
+void __Runtime_tape_host_settle(int on); /* 0: a host replay ends with its own last waits (default 1: settle) */
+int __Runtime_tape_uc_init(XAie_DevInst *dev, const unsigned char *uc_elf);
+/* ... the uC of shim column @col of the partition, mailbox at host offset @mailbox, firmware features required */
+int __Runtime_tape_uc_init_at(XAie_DevInst *dev, const unsigned char *uc_elf, int col, unsigned mailbox,
+                              unsigned features);
+int __Runtime_tape_uc_kick(int id, int seg0, int nseg);
+int __Runtime_tape_uc_wait(int id, int block);
+void __Runtime_tape_settle(int id, int seg);
+void __Runtime_tape_dump(int id, int seg, int from, int n);
+int __Runtime_tape_verify(int id, int max);
+void __Runtime_tape_resync(void);
+int __Runtime_tape_test_traffic(XAie_DevInst *dev, int n, int bad_poll); /* test: register-only ops */
+int __Runtime_tape_test_ops(XAie_DevInst *dev, int nw, int nmw, int np); /* test: the cost of an op at replay */
+void __Runtime_tape_full(int on); /* segments recorded from now on: self-contained (after a resync each) */
+int __Runtime_tape_pass(int key); /* a pass of the tape's launches for another image count (@key) */
+int __Runtime_tape_pass_stats(int id, int key, int *v);
+int __Runtime_tape_run_host_key(int id, int seg0, int nseg, int key);
+int __Runtime_tape_uc_kick_key(int id, int seg0, int nseg, int key);
+void __Runtime_tape_uc_poll_limit(unsigned long reads);
+void __Runtime_tape_uc_poll_limit_of(int id, long reads); /* ... of one tape's kicks (< 0: the common limit) */
+void __Runtime_tape_capacity(int segments, int kept); /* room of the tapes begun from now on (<= 0 / < 0: default) */
+int __Runtime_tape_limits(int tapes, int segments, int kept, int keys); /* a pipeline's limits (aie_tape_limits.h) */
+void __Runtime_tape_opt(int mask);             /* passes of aie_tape_ir.h on the tapes ended from now on (default 0) */
+void __Runtime_tape_export(int id, int flags); /* the tape as IR text on the console (`T|` lines; uc/tape_tool) */
+/* a built tape (tapebuild/README.md): load it instead of recording (returns the id), or check a recording against
+ * it word for word (returns the differences, 0 = recorded = built); @blob: a tir_blob of `aiehlc tape --emit header` */
+int __Runtime_tape_load(XAie_DevInst *dev, int ctrl_col, const void *blob);
+int __Runtime_tape_check(int id, const void *blob);
+int __Runtime_alloc_log(int cls, int n, uint64_t *base, uint64_t *bytes); /* the run time's own buffers in order */
+double __Runtime_tape_cost(int id, int seg, unsigned long *v); /* the cost model's us of a segment */
+int __Runtime_tape_measure(int id, int key, double (*now)(void), const char *name); /* `[Tape]`: model / board */
+int __Runtime_tape_uc_poll_log(int id, uint32_t *reads, int cap); /* measurement firmware: reads per wait */
+void __Runtime_tape_profile(int id, int seg, const uint32_t *reads, int nreads); /* measurement: a segment's parts */
+void __Runtime_tape_resync_parts(unsigned parts);
+void __Runtime_tape_auto_resync(int on); /* default on: the A78's first launch after a replay resyncs */
+int __Runtime_tape_snapshot(int id, int slot);
+int __Runtime_tape_snapshot_diff(int a, int b, int max);
+unsigned __Runtime_route_ctx_restores(void);
+void __Runtime_plan_prog_stats(unsigned *bd_writes, unsigned *bd_skips);
 /* launches a persistent plan prepares at once (go locks, tile channel starts); 1 = each launch on its own */
 void __Runtime_plan_ahead(int launches);
+/* AXI burst (beats; 0: the build's RT_SEQ_SHIM_AXI_BURST) and AxQOS of the shim BDs built from host BD records
+ * from now on for @dev (aie_runtime_xaie_seq.c); host.cc calls it for the IR fact dfschedule.device */
+#ifdef __cplusplus
+extern "C" { /* as aie_runtime_xaie_seq.h declares it */
+#endif
+void rt_seq_shim_axi_override(XAie_DevInst *dev, uint8_t burst, uint8_t qos);
+#ifdef __cplusplus
+}
+#endif
 /* an output buffer as a ring of n launches ([BD area][launch][block]): see aie_runtime.c */
 void __Runtime_plan_out_ring(void *base, size_t bytes, int n);
 /* the next launch runs n launches back to back on the grouped argument at `base` (aiehlc_plan_arrange_group
  * layout; `image` bytes per launch, AIEHLC_PLAN_GROUP_REGION bytes per column region); n = 0: plain launches */
 void __Runtime_plan_group(int n, void *base, size_t image, size_t region);
+/* the next launch runs n launches on n images back to back at `base`, `image` bytes apart (each one launch's
+ * argument as a plain launch reads it); n = 0: plain launches. Outputs: __Runtime_plan_out_group */
+void __Runtime_plan_group_stride(int n, void *base, size_t image);
+/* the output argument `base` (one launch: `bytes`) of a strided group: the group buffer holds n x bytes, each BD
+ * area's n launches back to back ([BD area][launch][block]), launch i of every call in slot i (chunked when a
+ * BD's iteration count x n exceeds 64) */
+void __Runtime_plan_out_group(void *base, size_t bytes);
+/* batch buffers of one image stride (#pragma aie_layout ports, e.g. P8 tensors): register image 0 of each
+ * ([base, base + stride), images stride bytes apart; base = NULL clears), then __Runtime_plan_image_group(n):
+ * the next launch runs n launches, every shim BD on a registered buffer iterating over the images (n <= 64);
+ * n <= 1 ends it */
+/* Register shadow for the member switches of a kernel program (default off): BD / stream-switch register writes of
+ * the value a register already holds are dropped, masked writes of those registers need no read, route deltas are
+ * replayed as recorded register writes. Call before the first launch. Stats: writes issued, writes dropped,
+ * register reads saved, route deltas replayed, shadow resets (aie_runtime_xaie_seq.h RT_SEQ_SHADOW_*). */
+void __Runtime_reg_shadow_enable(int on);
+void __Runtime_reg_shadow_stats(unsigned long *v, int n);
+/* lean level (bit 1 of __Runtime_reg_shadow_enable, or a runtime built with -DAIEHLC_SHADOW_LEAN): restored
+ * MemTile lock writes issued / skipped because the lock still holds the value */
+void __Runtime_lock_shadow_stats(unsigned *writes, unsigned *skips);
+void __Runtime_plan_image_buffer(void *base, size_t stride);
+void __Runtime_plan_image_group(int n);
+int __Runtime_plan_group_n(void); /* the launch group's size as the starts and go locks take it (>= 1) */
+/* MemTile-resident tensors (aie_runtime_memres.h): a tile channel no go lock paces is started once per launch group
+ * (@per_image runs of the BD chain at @bd per image) and waited for by a busy poll; launch tapes hold both. */
+int __Runtime_tile_group_start(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, int bd, int per_image);
+int __Runtime_hw_channel_wait_busy(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, uint32_t timeout_us);
 /* shims of the columns in `cols` (bit c = array column c) read [base, base + bytes) at + delta: a second copy of
  * the range behind another memory-controller group; cols = 0 ends it */
 void __Runtime_plan_ddr_alt(void *base, size_t bytes, int64_t delta, uint64_t cols);
+/* PLIO (doc/plan/qwen_plio.md): a PDI's PL data mover stream k of column `col` (allplio_table.h,
+ * include/aiehlc_plio.h); a plan's shim (column, BD) fed by PL (column, channel) -- registered by the generated
+ * aiehlc_plan.h */
+void __Runtime_plio_mover(int col, int ch, uint64_t base, int mem, int addr, int words, int word_bytes, uint64_t lo0,
+                          uint64_t size0, uint64_t lo1, uint64_t size1);
+void __Runtime_plan_pl(int shim_col, int bd, int pl_col, int pl_ch);
+void __Runtime_plan_pl_at(XAie_LocType t, int bd, int pl_ch);
+int __Runtime_plio_wait(void);
+int __Runtime_plio_play(int col, int ch, int play_words, int mode_off, int passes_off);
+void __Runtime_plio_remap(int col, uint64_t lo, uint64_t hi, uint64_t launch_bytes, uint64_t col_off, uint64_t dst_base,
+                          uint64_t dst_stride);
 int __Runtime_plan_first(void);
 void __Runtime_tile_bd_config(XAie_DevInst *dev, XAie_LocType t, int bd, int addr, int len, int nd, int s0, int w0,
                               int s1, int w1, int s2, int w2, int iter_step, int iter_wrap, int acq, int acqv, int rel,
                               int relv, int next);
+/* Raw register access (dfschedule.reg.*: write / masked write / block write / masked poll), for hardware
+ * behaviour the other dfschedule ops do not model. t: partition-relative tile; off: byte offset in the tile.
+ * __Runtime_reg_mask_poll returns 0, or -1 after timeout_us (and prints the register). */
+void __Runtime_reg_write(XAie_DevInst *dev, XAie_LocType t, uint32_t off, uint32_t val);
+void __Runtime_reg_mask_write(XAie_DevInst *dev, XAie_LocType t, uint32_t off, uint32_t mask, uint32_t val);
+void __Runtime_reg_block_write(XAie_DevInst *dev, XAie_LocType t, uint32_t off, const uint32_t *vals, uint32_t n);
+void __Runtime_reg_block_write_v(XAie_DevInst *dev, XAie_LocType t, uint32_t off, uint32_t n, ...); /* n values */
+int __Runtime_reg_mask_poll(XAie_DevInst *dev, XAie_LocType t, uint32_t off, uint32_t mask, uint32_t val,
+                            uint32_t timeout_us);
+/* dfschedule.hw.*: named tile operations (channel reset / wait, accumulator cascade, core reset). mm2s: 1 = MM2S. */
+void __Runtime_hw_channel_reset(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s);
+int __Runtime_hw_channel_wait(XAie_DevInst *dev, XAie_LocType t, int ch, int mm2s, uint32_t timeout_us);
+void __Runtime_hw_cascade(XAie_DevInst *dev, XAie_LocType t, int in_dir, int out_dir);
+void __Runtime_hw_core_reset(XAie_DevInst *dev, XAie_LocType t, int reset);
 void __Runtime_tile_lock_set(XAie_DevInst *dev, XAie_LocType t, int id, int value, int later);
 /* a lock the dataflow hands back at its launch-start value: written only when that value changes */
 void __Runtime_tile_lock_set_restored(XAie_DevInst *dev, XAie_LocType t, int id, int value, int later);
@@ -450,14 +734,48 @@ void __Runtime_dma_channel_start(XAie_DevInst *dev, XAie_LocType t, int ch, int 
                                  int first_only);
 struct_ioevent __Runtime_startio_first(XAie_DevInst *dev, struct_io io, int32_t bd_id, int32_t repeat);
 void __Runtime_wait_io(XAie_DevInst *dev, struct_ioevent io_ev);
+/* Time-bounded DMA wait (megak M1.3.2). Polls XAie_DmaGetPendingBdCount until 0 or
+ * @timeout_ms elapsed (CNTVCT on aarch64, CLOCK_MONOTONIC elsewhere); @step (may be NULL)
+ * runs once per poll. On timeout prints "[aie_runtime] HANG tile(c,r) ch= dir= pending=
+ * after_ms=", increments __Runtime_hang_count (and the mtchain hangs). Returns 0 drained,
+ * 1 timeout, -1 pending-count read error; *after_ms (may be NULL) = elapsed ms.
+ * __Runtime_wait_io uses it only when built with -DAIEHLC_WAIT_IO_TIMEOUT_MS=<ms>;
+ * without that the 50M-iteration poll is unchanged. */
+int __Runtime_wait_io_timed(XAie_DevInst *dev, XAie_LocType tile, uint8_t channel, XAie_DmaDirection dir,
+                            uint32_t timeout_ms, void (*step)(void), uint32_t *after_ms);
+extern unsigned int __Runtime_hang_count;
+/* Stall dump of a stuck wait_io: the tile, its shim (c,0) and MemTile; every DMA channel
+ * status (decoded), the current BD of busy channels, lock values. Lines "[STALL_DUMP] ...". */
+void __Runtime_wait_io_stall_dump(XAie_DevInst *dev, XAie_LocType tile);
+#ifdef AIEHLC_WAIT_IO_FAILFAST
+/* -DAIEHLC_WAIT_IO_FAILFAST: __Runtime_wait_io_timed; on timeout stall dump +
+ * "AIE_FAILFAST kind=wait_io tile=(c,r) ch= dir= after_ms=" + _exit(3). __Runtime_wait_io
+ * uses it when also built with -DAIEHLC_WAIT_IO_TIMEOUT_MS. */
+int __Runtime_wait_io_failfast(XAie_DevInst *dev, XAie_LocType tile, uint8_t channel, XAie_DmaDirection dir,
+                               uint32_t timeout_ms, void (*step)(void));
+#endif
+/* Number of wait_io timeouts (HANG lines) so far. */
+unsigned int __Runtime_hangs(void);
 // Wait-idle hook (GHL): host work that is independent of the running launch (e.g. the
 // post-processing of a PREVIOUS launch's output) stepped from __Runtime_wait_io's
 // DMA poll, one fn(arg) call per poll iteration while the array computes. fn does a
 // bounded chunk and returns nonzero when it has nothing left; the slot is then
 // cleared. The caller owns fn/arg: it clears the slot (fn = NULL) after the launch
 // and finishes any remainder itself. fn must not touch the launch's own buffers.
+// The hook is also stepped from __Runtime_wait_event's poll (board: Core_Done, only while a hook is set;
+// with no hook wait_event makes no device read, as before).
+#ifndef AIE_RUNTIME_WAIT_HOOK_FN_DEFINED
+#define AIE_RUNTIME_WAIT_HOOK_FN_DEFINED
 typedef int (*Runtime_wait_hook_fn)(void *arg);
+#endif
 void __Runtime_set_wait_hook(Runtime_wait_hook_fn fn, void *arg);
+// io-only scope (default off): the hook is stepped in __Runtime_wait_io's polls only -- not in wait_event (which then
+// makes no device read, as with no hook) nor in the control-path waits. For persistent kernels (Core_Done never set):
+// there wait_event would run the hook until it has no work left, on the critical path.
+void __Runtime_set_wait_hook_io_only(int on);
+// Tick (XTime counter on the board) of the first poll that observed the launch complete in the last
+// __Runtime_wait_io / __Runtime_wait_event; 0 if no poll observed completion. Resolution = one hook step.
+unsigned long long __Runtime_wait_done_tick(void);
 /* C only: single name for emitted host. */
 #ifndef __cplusplus
 #define __Runtime_wait(dev, x)                                                                                         \
@@ -1015,6 +1333,8 @@ int __Runtime_ctrl_shim_bd_sync(void);
 void __Runtime_ctrl_shim_bd_ctrl_stats_print(void);
 /* AOT shim-BD calls that fell back to JIT since boot (= [SHIM_BD_CTRL] aot_fallbacks) */
 unsigned long long __Runtime_ctrl_aot_fallbacks(void);
+void __Runtime_ctrl_resident_stats(unsigned long long *reset_loads, unsigned long long *noreset_loads,
+                                   unsigned long long *fallback, unsigned long long *patched_blobs);
 
 // Poll the shim S2MM drain until the response lands, sync it for the CPU, and
 // return the first response word. Uses @inst->token armed by
@@ -1058,6 +1378,9 @@ void __Runtime_sync_for_dev(XAie_DevInst *dev, void *ptr, size_t size);
 
 // Invalidate cache lines for the buffer from DDR (after DMA wrote it).
 void __Runtime_sync_for_cpu(XAie_DevInst *dev, void *ptr, size_t size);
+// The same after the replay of the recorded batch the launch is in (dfschedule.cache_invalidate ... after_replay):
+// inside a recording only noted, outside one issued at once.
+void __Runtime_sync_for_cpu_after_replay(XAie_DevInst *dev, void *ptr, size_t size);
 
 // Deferred variant used by the emitted __aie_launch for kernel arguments: queues
 // the range; the runtime performs it inside its poll loops and completes every
@@ -1065,6 +1388,15 @@ void __Runtime_sync_for_cpu(XAie_DevInst *dev, void *ptr, size_t size);
 void __Runtime_sync_for_dev_deferred(XAie_DevInst *dev, void *ptr, size_t size);
 // Complete all deferred maintenance (emitted after host_canonicalized).
 void __Runtime_dsync_drain(void);
+
+// AIE-ML shim BD template counters (aie_runtime.c "AIE-ML shim BD templates"): hits are
+// template + per-BD fields, misses go through the driver; bad = VERIFY-build mismatches.
+void __Runtime_bd_template_stats(unsigned long long *hits, unsigned long long *misses, unsigned long long *bad);
+// Shim BD config calls between begin/end only build their shape's template (no write).
+void __Runtime_bd_template_prepare_begin(void);
+void __Runtime_bd_template_prepare_end(void);
+// Diagnosis: why BD configs bypassed the template path.
+void __Runtime_bd_template_report(void);
 // Contract: the array writes [ptr, ptr+size) and the CPU does not write it
 // between launches (it only reads it after a launch returns). Flushes it once;
 // afterwards its deferred maintenance is invalidate-only and may overlap the
@@ -1083,6 +1415,10 @@ void __Runtime_buffer_device_written(void *ptr, size_t size);
 // Returns 0, or -1 (bad args / unaligned / table full: the range keeps
 // per-launch CIVAC).
 int __Runtime_buffer_device_only(void *ptr, size_t size);
+int __Runtime_buffer_device_virtual(void *ptr, size_t size);
+void __Runtime_plio_replicated(int col, int n);
+/* PLIO: col's copies hold each image n times (repeat <= n: one transfer) */ /* DMA-only address range: never
+                                                                                cache-maintained */
 // Bytes of launch-arg maintenance skipped because of device_only (stats).
 unsigned long long __Runtime_buffer_device_only_skipped(void);
 // Drop a __Runtime_buffer_device_written or _device_only registration whose
@@ -1098,6 +1434,10 @@ void __Runtime_free_uncached(void *ptr);
 // profile, e.g. DDR_CH_1 0x500_0000_0000), mapped Normal Non-cacheable; the zone must hold
 // nothing else. NULL when full / not supported. Zone buffers live for the whole run.
 void *__Runtime_alloc_zone(uint64_t zone_base, uint64_t zone_size, size_t bytes);
+/* The calling core takes the translation regime the runtime built for zones above the BSP's map (a no-op when
+ * there is none, or the core has it). __Runtime_core_bind calls it; a core started before the first such zone and
+ * not bound again calls it before it touches a zone buffer. */
+void __Runtime_xlat_adopt(void);
 
 // Data movement wrappers (wraps XAie routing APIs)
 void __Runtime_move_data_to_tile(XAie_RoutingInstance *routing, XAie_LocType shim_tile, XAie_LocType dest_tile,
@@ -1134,11 +1474,11 @@ typedef struct {
 
 typedef struct __Runtime_CtrlRowFabric_s {
     XAie_DevInst *dev; // partitioned device instance
-    uint8_t shim_col;  // vertical spine column (= row left edge)
+    uint8_t shim_col;  // vertical spine column: the rows' left edge, or the column east of their right edge
     uint8_t dedicated_shim;
     uint8_t ctrl_id;   // 5-bit stream id used for consume-matching
-    uint32_t fwd_vc;   // vertical stream channel for the forward spine
-    uint32_t ret_vc;   // vertical stream channel for the return spine
+    uint32_t fwd_vc;   // control lane (RT_RES_LANE_*) of the forward spine: 1 when the rows are west of shim_col
+    uint32_t ret_vc;   // the same for the return spine (== fwd_vc)
 
     int32_t resp_s2mm_ch; // shim S2MM channel that drains single-target responses
 
@@ -1175,6 +1515,10 @@ AieRC __Runtime_ctrl_row_emit(XAie_DevInst *dev, const acr_oplist *ops);
 // emit every EAST chain in @rows[0..nrows). @rows may be given in any row order (bottom-up
 // preferred); the static planner computes the top row so its return head omits
 // the idle RET_NORTH slot. Responses drain via @resp_s2mm_ch.
+// Rows that all lie WEST of @shim_col (col_hi < shim_col) are built as WEST chains on the second control lane of
+// the spine column (aie_runtime_resource.h, RT_RES_LANE_WEST): the caller then passes that lane's shim channels
+// and send BDs (@resp_s2mm_ch = 1, mm2s_ch = 1, bd_id = RT_RES_CTRL_BD_LO_LANE(1)). A fabric whose rows are east
+// of the same column can run beside it from another partition that contains the column.
 AieRC __Runtime_ctrl_plan_init(__Runtime_CtrlRowFabric *f, XAie_DevInst *dev, uint8_t shim_col, int32_t resp_s2mm_ch,
                                uint8_t ctrl_id, const __Runtime_CtrlRowChain *rows, uint8_t nrows);
 
@@ -1193,6 +1537,11 @@ AieRC __Runtime_ctrl_row_close(__Runtime_CtrlRowFabric *f);
 // __Runtime_ctrl_plan_init that configured at least one row.
 AieRC __Runtime_ctrl_row_broadcast_write(__Runtime_CtrlRowFabric *f, uint32_t tile_addr, const uint32_t *data,
                                          uint32_t nwords, int32_t bd_id, int32_t mm2s_ch, int log);
+/* As above for a write repeated many times (<= 4 words): packet, shim entry and
+ * BD are built once and later calls only re-queue the BD. @rearm = 1 rebuilds
+ * them -- pass it whenever something else may have used @bd_id since. */
+AieRC __Runtime_ctrl_row_broadcast_write_cached(__Runtime_CtrlRowFabric *f, uint32_t tile_addr, const uint32_t *data,
+                                                uint32_t nwords, int32_t bd_id, int32_t mm2s_ch, int rearm);
 
 // Column-subset row-multicast WRITE control packets (@nwords words to tile byte
 // address @tile_addr on the target @row). The stream id is (class<<2)|rowidx with
@@ -1234,5 +1583,260 @@ AieRC __Runtime_ctrl_row_read(__Runtime_CtrlRowFabric *f, uint8_t row, uint32_t 
 // XAIE_OK iff every ack drained. Requires @row configured by __Runtime_ctrl_plan_init.
 AieRC __Runtime_ctrl_row_write_ack(__Runtime_CtrlRowFabric *f, uint8_t row, uint32_t tile_addr, const uint32_t *data,
                                    uint32_t nwords, int32_t bd_id, int32_t mm2s_ch);
+
+/* ---- MemTile-resident tensors + per-tensor shim accounting (mtchain) ----
+ * See aie_runtime.c ("MemTile-resident tensors"). __Runtime_AllocMemTile
+ * returns a tagged, non-dereferenceable handle and allocates no DDR; the
+ * compiler owns the MemTile placement, BDs and locks. */
+typedef struct {
+    unsigned launches, runs, hangs;
+    unsigned long long shim_bytes_t8, shim_bytes_io;
+    unsigned shim_sites_t8, shim_sites_io;
+    unsigned mt_tensors, locks_checked, locks_bad;
+} __Runtime_MtchainStats;
+void *__Runtime_AllocMemTile(size_t bytes);
+void __Runtime_FreeMemTile(void *handle);
+int __Runtime_IsMemTileHandle(const void *p);
+size_t __Runtime_MemTileHandleBytes(const void *p);
+/* Banded resident tensor: band b (= handle + b*band_bytes). A handle-addressed MemTile
+ * BD resolves to the b-th MemTile at @local_base (__Runtime_MemTileResolve); a launch
+ * with a band argument moves its tile-local MemTile BDs to local_base + b*band_bytes and
+ * its MemTile lock pair to 2b/2b+1 (aie_runtime.c rt_mt_band_adjust). 0 ok, -1 rejected. */
+int __Runtime_MemTileSetBands(void *handle, uint32_t band_bytes, uint32_t local_base);
+/* M1.3.2.1.2 generic MemTile view: an affine read of a resident tensor, ONE MemTile MM2S BD
+ * (aiehlc emits it; src/llvm/convautotile/memtile_view.h). Units: elements of @elem_bytes.
+ *   v = __Runtime_MemTileView(t8, elem_bytes, offset, iter_wrap, iter_step, ndims,
+ *                             wrap0, step0, ..., wrap{ndims-1}, step{ndims-1});   // d0 innermost
+ * ndims 1..4 (MemTile BD: d0..d2 wrap <= 1024, d3 step only) + iteration (iter_wrap 1..64);
+ * offset / steps whole 32-bit words, steps <= 2^17 words; the footprint stays inside the
+ * handle. Returns handle + offset bytes (a launch argument that reads the view's stream as
+ * its whole port tensor), NULL if rejected. __Runtime_MemTileViewBytes = streamed bytes. */
+void *__Runtime_MemTileView(void *handle, uint32_t elem_bytes, uint32_t offset, uint32_t iter_wrap,
+                            uint32_t iter_step, uint32_t ndims, ...);
+size_t __Runtime_MemTileViewBytes(const void *view);
+/* megak M1.4.3.2.2.1 Pv: STAGED MemTile view (aiehlc places + lowers it, memtile_view.h View::nslices):
+ *   v = __Runtime_MemTileStagedView(h, src, nslices, slot_bytes, shift_0, .., shift_{n-1},
+ *                                   elem_bytes, offset, iter_wrap, iter_step, ndims, wrap0, step0, ...);
+ * h = __Runtime_AllocMemTile(nslices * slot_bytes); src = a DDR buffer (__Runtime_Alloc) of nslices * slot_bytes the
+ * host writes before each launch on v: slot g (bytes [g*slot, (g+1)*slot) of src) goes to MemTile g (the g-th core row
+ * group's) at the MemTile-local base aiehlc chose. Returns h (the launch argument; its BDs carry MemTile-local offsets),
+ * NULL if rejected. __Runtime_MemTileViewSrc(v) = src. */
+void *__Runtime_MemTileStagedView(void *handle, void *src, uint32_t nslices, uint32_t slot_bytes, ...);
+void *__Runtime_MemTileViewSrc(const void *view);
+/* The staging hop of one MemTile (aiehlc emits it before the view's BD, DmaphopToRoutinghw routed it): shim (shim_col,0)
+ * MM2S channel shim_ch, BD shim_bd: bytes of src(view) + src_off -> MemTile mt S2MM channel s2mm_ch, BD s2mm_bd at
+ * MemTile-local dst; the S2MM BD acquires empty_lock -tokens and releases full_lock +tokens (locks set to 0 / tokens
+ * first and expected back there at the end). port = the shim NORTH / MemTile SOUTH stream port (log only). 0 ok. */
+int __Runtime_mt_stage(XAie_DevInst *dev, XAie_LocType mt, void *view, int32_t src_off, int32_t bytes, int32_t dst,
+                       int32_t shim_col, int32_t shim_ch, int32_t shim_bd, int32_t s2mm_ch, int32_t s2mm_bd,
+                       int32_t port, int32_t full_lock, int32_t empty_lock, int32_t tokens);
+/* The view's MemTile MM2S BD (aiehlc emits it): __Runtime_dma_bd_config_multidim's arguments + the iteration
+ * dim; <= 4 MemTile address dims (strides bytes, d3 step only). */
+XAie_DmaDesc __Runtime_dma_bd_config_mtview(XAie_DevInst *dev, XAie_LocType tile, void *buffer, int32_t bd_id,
+                                            int32_t len, int32_t next_bd, int32_t enable_packet, int32_t packet_id,
+                                            int32_t acquire_lock_id, int32_t acquire_lock_val,
+                                            int32_t release_lock_id, int32_t release_lock_val,
+                                            int32_t out_of_order_bd_id, int32_t num_dims, int32_t s0, int32_t w0,
+                                            int32_t s1, int32_t w1, int32_t s2, int32_t w2, int32_t s3, int32_t w3,
+                                            int32_t iter_step_size, int32_t iter_wrap);
+/* handle + offset -> band index and own-tile DMA address (0x80000 | local).
+ * -1 if not a live handle or the offset is >= the handle's size. */
+int __Runtime_MemTileResolve(const void *p, int *band, uint64_t *dma_addr);
+/* aiehlc own-tile MemTile lock id -> own lock window (id < 64 -> id + 64). */
+int __Runtime_MemTileOwnLockId(int lock_id);
+void __Runtime_mtchain_reset(void);
+/* A DDR buffer that carries the would-be-resident tensor (fallback / old path):
+ * its shim traffic counts as t8 bytes. */
+int __Runtime_mtchain_mark_t8(const void *buf, size_t bytes);
+/* Called for every shim BD the runtime programs: @len bytes x @reps uses. */
+void __Runtime_mtchain_note_shim_bd(const void *buf, int32_t len, uint32_t reps);
+void __Runtime_mtchain_note_launch(void);
+/* Per-kernel stream-switch setup (multi-kernel builds whose kernels route
+ * differently, e.g. a MemTile-resident tensor): undo the active kernel's
+ * routing (init_unroute for the one partition init applied) and apply @route,
+ * unless @route is already active. */
+void __Runtime_switch_routing(XAie_DevInst *dev, void (*route)(XAie_DevInst *), void (*unroute)(XAie_DevInst *),
+                              void (*init_unroute)(XAie_DevInst *));
+/* M1.4 Pr: as __Runtime_switch_routing, with compiler-generated route deltas (aiehlc reroute_<A>__<B>): when the
+ * active routing is deltas[i].from, deltas[i].xfer(dev) takes the stream switches from that routing to @route
+ * (only the registers whose value differs; same final state as unroute(A) + route(B)); otherwise the full
+ * switch. */
+typedef struct {
+    void (*from)(XAie_DevInst *);
+    void (*xfer)(XAie_DevInst *);
+} rt_route_delta;
+void __Runtime_switch_routing_delta(XAie_DevInst *dev, void (*route)(XAie_DevInst *),
+                                    void (*unroute)(XAie_DevInst *), void (*init_unroute)(XAie_DevInst *),
+                                    const rt_route_delta *deltas, int n);
+/* Sticky routes (aiehlc AIEHLC_ROUTE_STICKY=1; default: the deltas above): as __Runtime_switch_routing_delta, but
+ * a register the new member does not use keeps its value unless it would deliver that member's data somewhere
+ * (the member's kill list), so the switches converge to the union of the members' routes and a switch writes
+ * only what two members use differently. Tables generated per program (rt_sr_*): `on(dev, call)` issues enable
+ * call `call`, `off(dev, reg)` puts register `reg` to 0 (returns 0 for a register that has no off form: the
+ * shim mux); call_reg / call_val: the (at most two) registers a call writes and the value ids it leaves. */
+typedef struct {
+    void (*on)(XAie_DevInst *, int call);
+    int (*off)(XAie_DevInst *, int reg);
+    const uint16_t *call_reg; /* 2 per call (0xFFFF: none) */
+    const uint8_t *call_val;  /* 2 per call, 1..255 */
+    uint16_t nregs, ncalls;
+} rt_route_sticky_prog;
+typedef struct {
+    const uint16_t *calls; /* the member's enable calls, in the order of its routing function */
+    const uint32_t *kill;  /* reg << 8 | value id: an unused register that must not stay at that value */
+    uint16_t ncalls, nkill;
+} rt_route_sticky;
+void __Runtime_switch_routing_sticky(XAie_DevInst *dev, void (*route)(XAie_DevInst *),
+                                     void (*unroute)(XAie_DevInst *), void (*init_unroute)(XAie_DevInst *),
+                                     const rt_route_sticky_prog *p, const rt_route_sticky *m);
+/* sticky switches run, enable calls and register-off calls they issued */
+void __Runtime_route_sticky_stats(unsigned *switches, unsigned *on, unsigned *off);
+/* M1.4.1 Pcold: a delta runs only from a KNOWN switch state. Partition reset (init/teardown) forgets the device
+ * (next switch = first launch: init_unroute + full route); an ELF-residency loss forgets the active route (next
+ * switch = unroute(last) + full route). Stats: full route writes, deltas applied, forgets. */
+void __Runtime_route_note_partition_reset(void);
+void __Runtime_route_note_elf_miss(void);
+void __Runtime_route_stats(unsigned *full, unsigned *delta, unsigned *forgets);
+
+/* ---------------------------------------------------------------------------
+ * RP1 route control packets (sprint megak-rp1-ctrlpkt-route). Default OFF.
+ *
+ * Lifecycle (caller = emitted launch / __Runtime_switch_routing_delta user):
+ *   if (__Runtime_ctrl_route_begin(fab) == 0) {        // XAie txn capture, nothing hits HW
+ *       reroute_A__B(dev);                              // stream-switch / packet-switch / shim-mux XAie ops
+ *       if (__Runtime_ctrl_route_commit(fab, w, cap, &n) == 0) -> __Runtime_ctrl_batch_route(b, w, n)
+ *       else reroute_A__B(dev);                         // rejected: the captured ops were NOT applied -> MMIO
+ *   } else full MMIO route;
+ *   __Runtime_ctrl_route_note_state(fp_B);              // route state now known = B
+ * AOT: __Runtime_ctrl_route_replay(entry, b) pushes the recorded words into batch @b with no XAie_* call, only
+ * when the route state is exactly entry->from (rule STATE); otherwise RT_ROUTE_FALLBACK -> full MMIO route.
+ *
+ * Packets: unicast per tile (sid from the unicast resolver); a configured fabric row gets ONE row-multicast
+ * packet per write only when every tile of its chain (col_lo..col_hi) receives the identical ordered write
+ * sequence. Broadcast is never used (it reaches core tiles only). The segment's last packet is the single
+ * write-with-return ack.
+ * Rules: STATE (above); SHIMCTRLPUSHLOSS (__Runtime_ctrl_batch_*: the route segment opens its batch and ends with
+ * one write-with-return ack; task push/go words only after it; a route after a push/go in the same batch is
+ * rejected); CTRLPLANE (a write to a protected ctrl-packet-path register is rejected); SHADOW (MaskWrite32 becomes
+ * Write32 from the shadow image seeded at cold start -- a pre-pass in this layer; rt_ctrl_txn_translate still
+ * rejects MaskWrite; an unknown shadow register -> reject, caller falls back to MMIO).
+ * Return codes: 0 ok, RT_ROUTE_FALLBACK (do the full MMIO route), RT_ROUTE_E_* (< 0, rejected -> MMIO). */
+#include "aie_ctrlpkt_aot.h"
+#define RT_ROUTE_OK 0
+#define RT_ROUTE_FALLBACK 1
+#define RT_ROUTE_E_ARG (-1)
+#define RT_ROUTE_E_MASKWRITE (-2) /* MaskWrite32 without a known shadow value (or shadow off) */
+#define RT_ROUTE_E_CTRLPLANE (-3) /* write to a ctrl-packet-path register */
+#define RT_ROUTE_E_OP (-4)        /* op other than Write32/BlockWrite32/MaskWrite32 */
+#define RT_ROUTE_E_CAST (-5)      /* no unicast stream id for a tile */
+#define RT_ROUTE_E_CAP (-6)       /* output capacity */
+#define RT_ROUTE_E_ORDER (-7)     /* SHIMCTRLPUSHLOSS batch-order violation */
+#define RT_ROUTE_E_ACK (-8)       /* route segment does not end with exactly one write-with-return ack */
+#define RT_ROUTE_SHADOW_MAX 256U
+#define RT_ROUTE_PROTECT_MAX 512U
+typedef struct {
+    /* unicast stream id of tile (col,row); 0 ok. NULL -> every unicast write is rejected (RT_ROUTE_E_CAST). */
+    int (*unicast_sid)(void *ctx, uint8_t col, uint8_t row, uint8_t *sid);
+    void *ctx;
+    uint8_t nrows; /* row-multicast candidates */
+    struct {
+        uint8_t row, col_lo, col_hi, sid;
+    } mrow[ACR_MAX_ROWS];
+} __Runtime_CtrlRouteCast;
+typedef struct {
+    unsigned long long captures, commits_ok, rejects, mcast_pkts, ucast_pkts, mw_shadowed, replays, replay_fallbacks;
+} __Runtime_CtrlRouteStats;
+void __Runtime_ctrl_route_enable(int on);
+int __Runtime_ctrl_route_begin(__Runtime_CtrlRowFabric *fab);
+int __Runtime_ctrl_route_commit(__Runtime_CtrlRowFabric *fab, uint32_t *out, uint32_t out_cap, uint32_t *nwords_out);
+int __Runtime_ctrl_route_replay(const rt_aot_route *entry, struct __Runtime_CtrlBatch_s *batch);
+/* unicast resolver used by commit (until the board route table exists the default is NULL = unicast rejected) */
+void __Runtime_ctrl_route_set_unicast(int (*fn)(void *, uint8_t, uint8_t, uint8_t *), void *ctx);
+/* row-multicast candidates from @fab's configured rows (whole-row class sid, as rt_ctrl_txn_cast_sid) */
+void __Runtime_ctrl_route_cast_from_fabric(const __Runtime_CtrlRowFabric *fab, __Runtime_CtrlRouteCast *cast);
+/* pure translation core of commit (exposed for host tests): serialized txn @buf -> route segment */
+int rt_ctrl_route_translate(XAie_DevInst *dev, const uint8_t *buf, const __Runtime_CtrlRouteCast *cast, uint32_t *out,
+                            uint32_t out_cap, uint32_t *nwords_out, uint32_t ret_sid);
+/* STATE: the route state is known only after note_state (full MMIO route or applied delta), in the same partition
+ * generation; __Runtime_route_note_partition_reset / note_elf_miss forget it (partition reset also drops the
+ * shadow image: cold start re-seeds it). */
+void __Runtime_ctrl_route_note_state(uint32_t fp);
+uint32_t __Runtime_ctrl_route_state(int *known);
+uint32_t __Runtime_ctrl_route_fingerprint(const uint32_t *words, uint32_t nwords);
+/* CTRLPLANE */
+int __Runtime_ctrl_route_protect(uint8_t col, uint8_t row, uint32_t tile_addr);
+int __Runtime_ctrl_route_protect_txn(XAie_DevInst *dev, const uint8_t *buf); /* every write reg of a captured txn */
+void __Runtime_ctrl_route_protect_clear(void);
+/* SHADOW (default off) */
+void __Runtime_ctrl_route_shadow_enable(int on);
+int __Runtime_ctrl_route_shadow_seed(uint8_t col, uint8_t row, uint32_t tile_addr, uint32_t val);
+int __Runtime_ctrl_route_shadow_get(uint8_t col, uint8_t row, uint32_t tile_addr, uint32_t *val);
+/* shadow registers written by the last successful commit (for the AOT recorder); returns the count */
+uint32_t __Runtime_ctrl_route_last_shadow(uint32_t *keys, uint32_t *vals, uint32_t cap);
+void __Runtime_ctrl_route_stats(__Runtime_CtrlRouteStats *out);
+void __Runtime_ctrl_route_reset_all(void); /* host tests: drop state, shadow, protect list, stats; keep enables */
+/* AOT lookup in the registered table (__Runtime_ctrl_aot_register) */
+const rt_aot_route *__Runtime_ctrl_route_aot_find(uint32_t from, uint32_t to);
+/* x86 recorder: write @n entries as a C header defining `static const rt_aot_route <sym>[]` + `<sym>_n` */
+int __Runtime_ctrl_route_aot_write_header(const char *path, const char *sym, const rt_aot_route *e, uint32_t n);
+
+/* SHIMCTRLPUSHLOSS batch: words pushed to the shim ctrl MM2S in one go. */
+typedef struct __Runtime_CtrlBatch_s {
+    uint32_t *buf;
+    uint32_t cap, n;
+    uint32_t route_end; /* word index after the route segment's ack (0: no route segment) */
+    uint8_t phase;      /* 0 empty, 1 route acked, 2 task push/go seen */
+} __Runtime_CtrlBatch;
+void __Runtime_ctrl_batch_init(__Runtime_CtrlBatch *b, uint32_t *buf, uint32_t cap);
+int __Runtime_ctrl_batch_route(__Runtime_CtrlBatch *b, const uint32_t *words, uint32_t nwords);
+int __Runtime_ctrl_batch_task(__Runtime_CtrlBatch *b, const uint32_t *words, uint32_t nwords);
+/* 0 iff @words is a well-formed write segment with exactly one write-with-return, as its last packet */
+int __Runtime_ctrl_route_check_segment(const uint32_t *words, uint32_t nwords);
+/* Called by the emitted __aie_launch for every DDR port before the launch:
+ * a buffer an earlier launch wrote (is_input=0) that a later launch reads
+ * (is_input=1) is a chain intermediate through DDR -> marked as t8. */
+void __Runtime_mtchain_note_arg(const void *buf, size_t bytes, int is_input);
+void __Runtime_mtchain_note_run(void);
+/* Per-launch-arg / per-tensor shim accounting (M1.3.2.1.1 x_shim_bytes).
+ * Before a launch programs its shim BDs, the caller names its DDR args:
+ * arg i = [bufs[i], bufs[i] + bytes[i]) called names[i] (NULL -> "arg<i>"). Every
+ * shim BD (__Runtime_mtchain_note_shim_bd) whose buffer falls in arg i's range is
+ * charged to (i, names[i]); totals accumulate over launches/runs until
+ * __Runtime_mtchain_reset. The table stays in force until the next set_args (the
+ * emitted __aie_launch counts the launch after the host function). 0 ok, -1 rejected. */
+#define RT_MTC_ARG_MAX 16
+#define RT_MTC_ARG_NAME 32
+int __Runtime_mtchain_set_args(int n, void *const *bufs, const size_t *bytes, const char *const *names);
+/* Which tensor the report calls x (x_shim_bytes=): by name; NULL/"" -> default
+ * "X", and if no arg is named "X", the a-port (arg 0). */
+void __Runtime_mtchain_set_x_arg(const char *name);
+/* Shim bytes charged to arg @idx (idx < 0: any index) with name @name (NULL: any name). */
+unsigned long long __Runtime_mtchain_arg_bytes(int idx, const char *name);
+/* Shim bytes charged to the x tensor (see set_x_arg). */
+unsigned long long __Runtime_mtchain_x_shim_bytes(void);
+/* Shim bytes no named launch arg covered (wrong/missing attribution shows up here). */
+unsigned long long __Runtime_mtchain_unattributed_bytes(void);
+void __Runtime_mtchain_note_hang(void);
+/* Register a compiler-emitted MemTile lock and its initial value. */
+int __Runtime_mtchain_expect_lock(XAie_LocType mt, uint8_t lock_id, int32_t init_val);
+/* M1.3.1: MemTile lock init of a resident FULL/EMPTY pair, moved to the current launch's
+ * t8 band pair (lock + 2 * band) when a banded handle is a launch argument. */
+void __Runtime_mtchain_lock_init(XAie_DevInst *dev, XAie_LocType mt, int32_t lock_id, int32_t val);
+/* Lock value of execution ((iv - lb) / step) * nb + j of a looped resident MemTile BD:
+ * is_rel=0 -> -span iff e % per == 0 else 0; is_rel=1 -> span iff e % per == per - 1 else 0. */
+int32_t __Runtime_mt_loop_lock(int32_t iv, int32_t lb, int32_t step, int32_t nb, int32_t j, int32_t per,
+                               int32_t span, int32_t is_rel);
+/* 1 = every registered lock reads its initial value, 0 = some differ / read
+ * fails, -1 = nothing registered. */
+int __Runtime_mtchain_check_locks(XAie_DevInst *dev);
+void __Runtime_mtchain_get(__Runtime_MtchainStats *out);
+/* Distinct MemTiles with registered resident-tensor locks (__Runtime_mtchain_expect_lock). */
+unsigned __Runtime_mtchain_memtiles(void);
+uint32_t __Runtime_crc32(const void *data, size_t bytes);
+/* "[MTCHAIN] launches=.. runs=.. shim_bytes_t8=.. shim_bytes_io=.. lock_end=init|dirty|none
+ * hangs=.. d_crc32=0x.. ..." into @buf / to stdout. Returns 0 iff lock_end=init,
+ * shim_bytes_t8=0 and hangs=0. */
+int __Runtime_mtchain_format(XAie_DevInst *dev, uint32_t d_crc32, char *buf, size_t cap);
+int __Runtime_mtchain_report(XAie_DevInst *dev, uint32_t d_crc32);
 
 #endif // AIE_RUNTIME_H

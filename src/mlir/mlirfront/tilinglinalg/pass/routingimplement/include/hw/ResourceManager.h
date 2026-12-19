@@ -481,6 +481,14 @@ class CoreMemAllocator {
     // Allocate a buffer at next available aligned address
     std::optional<uint32_t> allocate(const std::string &name, uint32_t size, uint32_t alignment = 32, int ownerId = -1);
 
+    // Keep the top ~3 KB of the area (klog ring + kernel statics) free of port buffers: a buffer that would reach
+    // into it goes below the area instead. Set by the pipeline for builds with a #pragma aie_layout port (whose
+    // one-block-per-image outputs are large); off otherwise, so earlier layouts stay byte-identical.
+    static void setKeepTopReserve(bool on);
+    // window ping buffers in one 16 KB bank, pong buffers in the bank below (allocateBanked); AIEHLC_CORE_BANKS=2 too
+    static void setPingPongBanks(bool on);
+    static bool pingPongBanks();
+
     // Get all allocated slots (for BCF generation)
     const std::vector<CoreMemSlot> &getAllocations() const;
 
@@ -497,14 +505,27 @@ class CoreMemAllocator {
     // Get base address of the data memory region
     uint32_t getBaseAddr() const { return baseAddr_; }
 
+    // Lowest allocated address (the stack ends here; below baseAddr_ under AIEHLC_CORE_BANKS)
+    uint32_t getLowestAddr() const;
+
     // Get remaining free space
     uint32_t getFreeSpace() const { return (baseAddr_ + totalSize_) - nextFree_; }
+
+    // BCF stack size from stackBase: up to the lowest buffer, minus kGlobalsReserve when the
+    // buffers leave no gap that large for the linker's globals (see stackSize in the .cpp).
+    uint32_t stackSize(uint32_t stackBase) const;
+    static constexpr uint32_t kGlobalsReserve = 0x400;
 
   private:
     uint32_t baseAddr_;  // 0x78000
     uint32_t totalSize_; // 0x8000
     uint32_t nextFree_;  // next available address
+    uint32_t initBase_, initSize_; // the area before any buffer moved its start down (reset() restores it)
+    uint32_t bankNext_[2] = {0, 0}; // AIEHLC_CORE_BANKS: next free address in input banks 2, 3
+    uint32_t outNext_ = 0;          // AIEHLC_CORE_BANKS: outputs grow down from baseAddr_
     std::vector<CoreMemSlot> allocations_;
+
+    std::optional<uint32_t> allocateBanked(const std::string &name, uint32_t size, uint32_t alignment);
 };
 
 // One core tile's self-programmed DMA config under #pragma KERNELCONFIGOFFLOAD.
@@ -526,6 +547,7 @@ struct CoreOffloadTileConfig {
     int packetId = 0;      // MM2S only; 0 for S2MM (circuit-switched)
     bool enablePacket = false;
     int oooBdId = -1; // MM2S only: shim S2MM BD this tile's data targets
+    int pongOooBdId = -1; // MM2S only: the pong BD's shim BD when it differs (one shim BD per block), else -1
     int bdLenBytes = 0;
     int ppDepth = 1;
     int flowIndex = -1;
@@ -550,6 +572,10 @@ struct ControlShimPlacement {
   int s2mmCh = 0;
   bool exclusive = false;
   bool shimRow = false;
+  // Control lane of the spine column (RT_RES_LANE_*, aie_runtime_resource.h): 0 = the mesh is east of the control
+  // column (the default); 1 = the mesh is west of it (#pragma control_plan_spine_east), on the second vertical port
+  // pair, channel pair and shim BD range, so that two partitions can share one control column.
+  int lane = 0;
 };
 
 class ResourceMgr {
@@ -579,6 +605,39 @@ public:
   // specific index, e.g. an AIE2/2PS core-tile same-side turn (WEST i -> WEST j)
   // is only legal for i == j (aie-rt *_StrmSwCheckPortValidity).
   bool occupyLinkAtPort(Point a, Point b, const int ioId, int portidx, PortDirection &pda, PortDirection &pdb);
+  // ---- Stream-switch connection rules (aie-rt *_StrmSwCheckPortValidity) ----
+  // MemTile (AIE-ML / AIE2PS): a NORTH or SOUTH slave port i may drive a NORTH or
+  // SOUTH master port j only when i == j (_XAie2PS_MemTile_StrmSwCheckPortValidity,
+  // xaie_ss_aie2ps.c). aie-rt returns XAIE_ERR_STREAM_PORT at run time for
+  // anything else, so the router must never emit it: every connection the router
+  // makes at a MemTile goes through this check, and a route that cannot meet it
+  // is a compile error. `slave` / `master` are the switch's hardware roles
+  // (slave = the side the stream comes in on). false + *why on a violation.
+  static bool streamConnectAllowed(::TileType tt, PortDirection slave, int si, PortDirection master, int mi,
+                                   std::string *why = nullptr);
+  bool streamConnectAllowed(Point p, PortDirection slave, int si, PortDirection master, int mi,
+                            std::string *why = nullptr) const;
+  // The only master index the switch accepts for (slave, si) -> master, or -1
+  // when any index is legal (MemTile N/S pass-through: si).
+  static int requiredMasterIndex(::TileType tt, PortDirection slave, int si, PortDirection master);
+  // occupyLink for a stream that enters `a` on (inDir, inIdx) (inDir = the hardware
+  // slave side at a; NONE = the stream starts at a): when the switch at a pins the
+  // master index (requiredMasterIndex), only that index is taken, otherwise the
+  // lowest free one. false (and *why) when no legal index is free.
+  bool occupyLinkFrom(Point a, Point b, int ioId, PortDirection inDir, int inIdx, int &portidx, PortDirection &pda,
+                      PortDirection &pdb, std::string *why = nullptr);
+  // Occupy a whole hop path path[0] -> ... -> path[n] for one stream entering
+  // path[0] on (inDir, inIdx): per hop the lowest index such that every switch on
+  // the way accepts its connection (a MemTile N/S pass-through keeps one index),
+  // backtracking over the free choices. ports[h] = index of hop h. Nothing is
+  // taken when no legal assignment exists (false + *why).
+  bool occupyPath(const std::vector<Point> &path, int ioId, PortDirection inDir, int inIdx, std::vector<int> &ports,
+                  std::string *why = nullptr);
+  // A fixed (hand-written) connection at p: checked with streamConnectAllowed,
+  // then its ports (and the neighbour ends of N/S/E/W links) are marked used for
+  // ownerId so the router routes around them. false + *why when illegal or taken.
+  bool reserveStreamConnect(Point p, PortDirection slave, int si, PortDirection master, int mi, int ownerId,
+                            std::string *why = nullptr);
   bool occupyPointDirection(Point a, int &portidx, PortDirection &pd, bool slave);
   bool releaseLink(Point a, Point b, int ioId, int portidx);
   std::optional<Point> freeShimNoc(std::optional<Point> dst = std::nullopt) const;
@@ -653,6 +712,11 @@ public:
   std::optional<int> allocatePktIdRun(int n, int ownerId = -1);
   bool releasePktId(int pktId, int ownerId = -1);
   bool isPktIdFree(int pktId) const;
+  // pkt_id of the index-th core of one packet-merged output flow: the index-th id not
+  // reserved by the control plane. Data-plane ids need not be unique across flows: every
+  // neighbour-facing data-plane slave slot matches any id (mask 0), and the only exact
+  // match is a core's own DMA slot, which carries that core's packets alone.
+  std::optional<int> flowPktId(int indexInFlow) const;
 
   // Owner sentinel marking a pkt-id reserved by the control plane (never handed
   // out to data-plane allocations).
@@ -667,7 +731,9 @@ public:
   void setControlPlacement(const ControlShimPlacement &p) { ctrlPlacement_ = p; }
   const ControlShimPlacement &controlPlacement() const { return ctrlPlacement_; }
   std::optional<ControlShimPlacement> findFreeControlChannels(int col) const;
-  bool reserveControlShimBds(int col, bool shimRow = false);
+  bool reserveControlShimBds(int col, bool shimRow = false, int lane = 0);
+  // kernel program with disjoint members (routing.kernel_program_taken): a shim BD another member programs
+  bool reserveProgramShimBd(int col, int bd);
 
   // Reserved-resource accessors for routing/scheduling.
   uint32_t reservedArbiterMask() const { return reservedArbiterMask_; }

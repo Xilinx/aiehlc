@@ -191,9 +191,10 @@ gen_r18() {
     export R18_FUSE_DS="${R18_FUSE_DS:-1}"
     case "$target" in
     net)
-        # a chain sets one launch-group size for every member generator: R18_N must not be set
-        env -u R18_N "${desc[@]}" gen4 --layers "$(layer_list 0..22)" --n 32 --b 128 --per-member-n --check hash \
-            --out "$out" "$@"
+        # a chain sets one launch-group size for every member generator: R18_N must not be set. R18_DATA_IMAGES=1:
+        # the member data generators write test image 0 only (net_gen4 keeps nothing else of a member's data)
+        env -u R18_N R18_DATA_IMAGES="${R18_DATA_IMAGES:-1}" "${desc[@]}" gen4 --layers "$(layer_list 0..22)" --n 32 \
+            --b 128 --per-member-n --check hash --out "$out" "$@"
         append_build_env "$out" "DEFINE NET4_REG_SHADOW=1"
         ;;
     *..* | *,*)
@@ -310,6 +311,12 @@ cmd_build() {
         export AIEHLC_SINGLE_ELF_GROUPS="$groups"
         flags+=(--single-elf)
     fi
+    # a whole network has one core program per member (29 for ResNet-18): compile them and their kernel traces
+    # side by side (the tools' default is 8 at a time); cap 32 so a shared host keeps some cores
+    local par
+    par="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 8)"  # GNU nproc obeys OMP_NUM_THREADS
+    [ "$par" -gt 32 ] && par=32
+    export HOSTCOMPILE_KERNEL_JOBS="${HOSTCOMPILE_KERNEL_JOBS:-$par}" AIEHLC_TRACE_JOBS="${AIEHLC_TRACE_JOBS:-$par}"
     bdir="$(build_dir "$out")"
     mkdir -p "$bdir"
     bdir="$(cd "$bdir" && pwd)"

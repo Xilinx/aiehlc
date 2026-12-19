@@ -156,4 +156,28 @@ def aiegraph_AvgPoolFcOp : aiegraphop<"avgpool_fc"> {
   let hasVerifier = 1;
 }
 
+//===----------------------------------------------------------------------===//
+// Program scope (aiegraph): the network as a sequence of launches, with the decisions about the sequence.
+// The same ops as in aiegraph.func, in dataflow order; `want` holds what is decided at this level (how the
+// launches run), `derived` what the compiler computed. Lowered to routing.program (one routing.opdecl + one
+// routing.run per op, the SSA edges kept). Keys / legal values: tilinglinalg/program/programschema.h.
+// doc/design/program_scope.md
+//===----------------------------------------------------------------------===//
+
+def aiegraph_ProgramOp : aiegraphop<"program", [Symbol, SymbolName, AiehlcPublicSymbol, SymbolTable, SingleBlock, NoTerminator]> {
+  let summary = "A network as a program: its ops in dataflow order and the decisions about the launch sequence";
+  let arguments = (ins SymbolNameAttr:$sym_name, OptionalAttr<DictionaryAttr>:$want,
+                       OptionalAttr<DictionaryAttr>:$derived);
+  let regions = (region SizedRegion<1>:$body);
+  let assemblyFormat = "$sym_name (`want` $want^)? (`derived` $derived^)? attr-dict-with-keyword $body";
+  let hasVerifier = 1;
+}
+
+def aiegraph_InputOp : aiegraphop<"input"> {
+  let summary = "A network input of an aiegraph.program (a tensor no op of the program produces)";
+  let arguments = (ins StrAttr:$name);
+  let results = (outs AIEGraph_I8Tensor:$out);
+  let assemblyFormat = "$name attr-dict `:` type($out)";
+}
+
 #endif // aiegraph_OPS

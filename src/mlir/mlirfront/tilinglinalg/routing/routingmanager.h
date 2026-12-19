@@ -35,6 +35,7 @@
 #include "mlir/Interfaces/FunctionImplementation.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
+#include "../aiehlcsymbol.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -110,6 +111,9 @@ GemmTilingScalars readGemmTilingScalars(mlir::ModuleOp moduleOp);
 inline constexpr llvm::StringLiteral kDeclHaloAttr = "routing.halo";
 inline constexpr llvm::StringLiteral kDeclShimDmaAttr = "routing.shim_dma";
 inline constexpr llvm::StringLiteral kDeclKernelBlockAttr = "routing.kernel_block";
+// Set by DmaphopToRoutinghwPass on kernel-only sources: RoutingHWVerifyPass fails a packet U-turn
+// (warns otherwise, where the routing is the same as on main).
+inline constexpr llvm::StringLiteral kPacketUTurnErrorAttr = "routing.packet_uturn_error";
 inline constexpr llvm::StringLiteral kDeclLayoutTransformAttr = "routing.layout_transform";
 inline constexpr llvm::StringLiteral kDeclPpDepthAttr = "routing.pp_depth";
 // Per-port core window cap in bytes (trace-routed kernel-only ports: the traced
@@ -121,6 +125,16 @@ inline constexpr llvm::StringLiteral kDeclWindowBytesAttr = "routing.window_byte
 // {.align = N} on a kernel-only port: its core buffers are N-byte aligned.
 inline constexpr llvm::StringLiteral kScheduleBlockAlignAttr = "block_align";
 inline constexpr llvm::StringLiteral kDeclBlockAlignAttr = "routing.block_align";
+// #pragma halo_input_window on the kernel: a plan-fed input without a traced window (a halo input) takes core
+// buffers of the plan's block, not the kernel-wide cap (blueprint_sched::plannedHaloInputBlockBytes).
+inline constexpr llvm::StringLiteral kScheduleHaloWindowAttr = "halo_window";
+inline constexpr llvm::StringLiteral kDeclHaloWindowAttr = "routing.halo_window";
+// #pragma aie_layout on a kernel-only port: the #routing.tensor_layout of its tensor (TensorLayoutAttr).
+inline constexpr llvm::StringLiteral kScheduleTensorLayoutAttr = "tensor_layout";
+inline constexpr llvm::StringLiteral kDeclTensorLayoutAttr = "routing.tensor_layout";
+// {.header = true [, .modes = n]} on a kernel-only port: [header byte offset in the block, modes]
+// (doc/design/launch_header.md). Read by the dataflow plan (plansynth) into aiehlc_plan.h.
+inline constexpr llvm::StringLiteral kDeclLaunchHeaderAttr = "routing.launch_header";
 // Kernel round schedule on the routing func.func (see KernelTilingAttr).
 inline constexpr llvm::StringLiteral kKernelTilingAttr = "routing.kernel_tiling";
 
@@ -132,6 +146,8 @@ struct TensorRoutingInfo {
     KernelBlockAttr kernelBlock;     // null: not a kernel-only (traced) port
     int64_t windowBytes = 0;         // per-port core window cap (bytes); 0 = none
     int64_t blockAlign = 0;          // {.align = N}: core buffer alignment (bytes); 0 = default
+    bool haloWindow = false;         // #pragma halo_input_window on the tensor's kernel
+    TensorLayoutAttr layout;         // null: the tensor is row-major in its own buffer (no #pragma aie_layout)
 };
 using TensorRoutingInfoMap = llvm::DenseMap<int, TensorRoutingInfo>;
 

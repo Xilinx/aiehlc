@@ -92,7 +92,8 @@ else
     warn "LLVM_INSTALL_DIR not set (needed for aiehlc build)"
 fi
 
-LLVM_AIE="$AIEHLC_DIR/thirdparty/llvm-aie"
+LLVM_AIE="$AIEHLC_DIR/release/prebuild/llvm-aie"
+[ -x "$LLVM_AIE/bin/clang++" ] || LLVM_AIE="$AIEHLC_DIR/thirdparty/llvm-aie"
 if [ -d "$LLVM_AIE" ]; then
     pass "llvm-aie found at $LLVM_AIE"
 else

@@ -4,7 +4,7 @@
  ******************************************************************************/
 
 // #pragma gemm_autotile: the compiler picks the mesh and the A ring of a 2 x 8 shared-operand GEMM
-// (example/tileprogram/ccode/gemm_plan/gemm_plan_body.cc) from its shape and dtype, with a cost model
+// (app/kernelonly/gemm_plan/common/gemm_plan_body.cc) from its shape and dtype, with a cost model
 // calibrated on board measurements (doc/design/dmaphop_dataflow_plan.md "Tiling"). It runs on the source
 // text before the kernel is traced -- the trace needs the mesh -- and writes its choice as #define lines,
 // so the front end, the trace, the dataflow plan and both compiles follow it (like --define).

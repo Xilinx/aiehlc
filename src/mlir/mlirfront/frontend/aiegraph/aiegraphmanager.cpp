@@ -4,6 +4,7 @@
  ******************************************************************************/
 #include "aiegraphmanager.h"
 #include "mlir/IR/OpImplementation.h"
+#include "../../tilinglinalg/program/programschema.h"
 
 #define GET_TYPEDEF_CLASSES
 #define GET_ATTRDEF_CLASSES
@@ -79,6 +80,22 @@ static int64_t i8Elems(mlir::Value v) {
 //===----------------------------------------------------------------------===//
 // FuncOp custom assembly (mirrors dmap::FuncOp)
 //===----------------------------------------------------------------------===//
+
+// aiegraph.program: `want` / `derived` hold only known fields; the body holds aiegraph ops only
+::mlir::LogicalResult aiegraph::ProgramOp::verify() {
+    for (const char *sec : {"want", "derived"}) {
+        auto d = llvm::dyn_cast_or_null<mlir::DictionaryAttr>((*this)->getAttr(sec));
+        std::string err = program::checkDict("aiegraph.program", sec, d);
+        if (!err.empty())
+            return emitOpError() << err;
+    }
+    for (auto &inner : getBody().front())
+        if (!inner.getName().getStringRef().starts_with("aiegraph.") || llvm::isa<aiegraph::FuncOp>(&inner) ||
+            llvm::isa<aiegraph::ProgramOp>(&inner))
+            return emitOpError() << "body holds `" << inner.getName().getStringRef()
+                                 << "`: only the aiegraph tensor ops and aiegraph.input";
+    return mlir::success();
+}
 
 void aiegraph::FuncOp::print(OpAsmPrinter &printer) {
     printer << " ";

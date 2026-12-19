@@ -159,4 +159,57 @@ std::string routedDeclsText(const std::string &kernel, const RoutingPlan &plan, 
 std::vector<std::string> routedTUDecls(const std::string &kernel, const RoutingPlan &plan,
                                        const std::map<std::string, PortFit> &fits);
 
+// ---------------------------------------------------------------------------
+// MemTile-resident intermediates (two chained kernels, simplechain_memtile.cc)
+//
+//   int8_t *t8 = (int8_t *)__Runtime_AllocMemTile(M * N);
+//   matmul<<<mesh>>>(A, B, t8, M, N, K);   // producer: gather port (LtoR_Merge)
+//   mul2<<<mesh>>>(t8, B, D, M, N, K);     // consumer: broadcast port (RowBC)
+//
+// The producer's gather port becomes a Pull that ENDS in the MemTile (core ->
+// mem, not core -> mem -> shim) and the consumer's broadcast port a Push that
+// STARTS there (mem -> core): both carry resident_mt="t8" (the attribute the
+// routing IR lowering keys on), and the tensor crosses the shim 0 times.
+// Compile-time errors (rc 2 in aiehlc-convtile trace):
+//   - a per-MemTile slice of the tensor above kMemTileBytes (the tensor is split
+//     over the MemTiles of the mesh columns, each column's producers -> its own);
+//   - a consumer launched before the producer (or no producer);
+//   - the host reads / writes the tensor (there is no DDR copy);
+//   - a consumer core block not fully covered by the producer's blocks.
+// A consumer core fed from another column's MemTile is allowed (cross-column
+// MemTile -> core), and counted.
+// Kernel-only aie::shape ports (aie::IFM / WEIGHTS / OFM, e.g. the aiednn gemm_kacc_ep / t8_drain
+// templates of convchain_p1.cc) take part too: such a port moves its whole [d0][d1..] tensor per launch,
+// and a launch argument `t8 + <constant>` addresses a band of the resident tensor (bytes = constant x
+// the element size of the allocation's pointer type). Shape-port bands are placed by address: MemTile s
+// holds bytes [s * slice, (s + 1) * slice), and one launch's band must stay inside one MemTile; a
+// consumer band written only by a producer launched after it is a compile error.
+constexpr long kMemTileBytes = 524288; // 5242880 B of MemTile on the device / 10 MemTiles
+
+struct ResidentRoute {
+    std::string tensor, kernel, port;
+    std::string dir;      // "Pull" (producer, core -> mem) / "Push" (consumer, mem -> core)
+    std::string from, to; // endpoints: "core" / "mem"
+    int launch = 0;       // 1-based launch index, source order
+    int line = 0;
+    long bytes = 0;       // bytes the port moves per launch (union of its core blocks)
+    int cross_col = 0;    // consumer core blocks fed (also) from another column's MemTile
+    std::string attr() const { return "resident_mt=\"" + tensor + "\""; }
+};
+
+struct MemTileChainResult {
+    bool found = false; // the source allocates a tensor with __Runtime_AllocMemTile
+    bool ok = true;
+    std::vector<std::string> errors, notes;
+    std::string report;
+    std::vector<ResidentRoute> routes;
+    long t8_shim_bytes = 0; // resident tensors' bytes through the shim, per chain run
+    int t8_shim_sites = 0;  // resident-tensor ports routed through the shim
+    long io_shim_bytes = 0; // the other tensors' bytes through the shim, per chain run
+    int memtiles = 0;
+    long slice_bytes = 0; // largest per-MemTile slice of any resident tensor
+};
+
+MemTileChainResult analyzeMemTileChain(const std::string &src, const std::string &srcDir, const std::string &srcName);
+
 } // namespace convautotile

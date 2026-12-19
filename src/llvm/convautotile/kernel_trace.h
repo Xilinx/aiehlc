@@ -95,12 +95,28 @@ struct PortFit {
     // fields keep the kernel's own blocks (its load_buffer coordinates), `logical_tensor` its aie::shape.
     bool linear_view = false;
     std::vector<int> logical_tensor, q_shape;
+    // A kept output ({.stage = memtile, .keep = true}) stored by ONE mesh row only (e.g. the tail of an axis-0
+    // cascade chain): that row; the other cores never store it. -1: every core stores it.
+    int owner_row = -1;
+    int owner_rows = 0; // mesh rows owner_row .. owner_row + owner_rows - 1 use the port (a band of rows)
 };
 
 // A port whose dim 0 is split over the linear core index gets the 2-D view described at
 // PortFit::linear_view: `shape` (the tensor) and `f` are rewritten in place, `note` says what was
 // done. False (nothing changed) when the blocks do not have that form.
 bool viewLinearSplit(std::vector<int> &shape, PortFit &f, int rows, int cols, std::string &note);
+
+// AIEHLC_NEST3_FIT (side experiment): a deeper loop nest over one core's blocks than the two-level fit of
+// fitPort. Level l has trip count trips[l] (outermost first, all >= 2) and per-dim step steps[l]; block r of a
+// core is at origin + sum_l digit_l(r) * steps[l], digit_l(r) = (r / stride_l) % trips[l], stride_l = product of
+// the inner trips. A zero step is a repeat level (the same blocks again).
+struct NestWalk {
+    std::vector<int> trips;
+    std::vector<std::vector<int>> steps;
+};
+// cores[c][r] = offset vector (rank dims) of block r of core c; every core has the same block count. True, with
+// the fewest levels (2..maxDepth) that fits every core, when such a nest exists. Pure; no effect on fitPort.
+bool findNestWalk(const std::vector<std::vector<std::vector<int>>> &cores, int maxDepth, NestWalk &w);
 
 // Dataflow options of one port, from its load_buffer / store_buffer calls
 // (every block of a port must pass the same). All optional; 0 / false = the
@@ -124,18 +140,39 @@ struct BlockOpts {
     int align = 0; // .align = N: the port's core buffers are N-byte aligned (64 for 64-byte vector access)
     int axis = 0;  // .share = broadcast: 1 the blocks follow the mesh row only (cores of a row read the same),
                    // 2 the mesh column only -- set by the kernel analysis from the fit, not an option
+    // Launch header (doc/design/launch_header.md): .header = true -- the block's first 64 bytes are a header
+    // the host writes per launch (mode, valid length, arguments); .modes = n -- the kernel's functions, picked
+    // by the header's mode. The kernel analysis proves the block schedule the same in every mode and for any
+    // valid length, so one DMA program serves them all.
+    bool header = false;
+    int modes = 0;
+    int64_t header_at = -1; // the header's byte offset in the block -- set by the kernel analysis, not an option
+    // .via = aie::io::gmio (1) / plio (2): the input through the shim DMA / the PDI's PL data movers (routing
+    // io = "gmio" / "plio", plan H11); 0 = not given (the build's default, AIEHLC_PLAN_PL_ARG)
+    int via = 0;
     bool any() const {
-        return depth || resident || tile[0] || tile[1] || share || stage || ring || keep || parts || align;
+        return depth || resident || tile[0] || tile[1] || share || stage || ring || keep || parts || align || header ||
+               modes || via;
     }
     bool operator==(const BlockOpts &o) const {
         return depth == o.depth && resident == o.resident && tile[0] == o.tile[0] && tile[1] == o.tile[1] &&
                share == o.share && stage == o.stage && ring == o.ring && keep == o.keep && parts == o.parts &&
-               align == o.align;
+               align == o.align && header == o.header && modes == o.modes && via == o.via;
     }
+};
+
+// One core's accumulator cascade, from its aie::cascade_read / cascade_write calls (aie_cascade.h):
+// in_axis / out_axis = the chain axis it reads / writes (-1: none). The host sets the core's
+// accumulator-cascade directions from them (axis 0: in NORTH / out SOUTH, axis 1: in WEST / out EAST).
+struct CascadeCore {
+    int p0 = 0, p1 = 0;
+    int in_axis = -1, out_axis = -1;
+    long in_bytes = 0, out_bytes = 0; // per launch
 };
 
 struct KernelTraceResult {
     bool ok = true;
+    std::vector<CascadeCore> cascade; // cores that use the cascade, empty if none
     std::vector<std::string> errors;
     std::vector<std::string> notes;
     std::map<std::string, PortFit> fits;   // by port variable
@@ -164,11 +201,37 @@ KernelTraceResult traceLogical(const std::string &src, const TraceKernel &k, int
 // The plain `__global__ <ret> name(aie::port<...> ...)` kernels of a source.
 std::vector<TraceKernel> findPlainKernels(const std::string &src, const std::string &srcDir, std::string &err);
 
+// Window-port kernels (the simplematmul.cc form): `__global__ void k(aie::port<input_window_int8 *, RowBC> win_a,
+// ...)` whose ports name a `constexpr aie::SpatialPolicy`. The body is not traced (acquire / release windows);
+// the MemTile-chain analysis (trace_routing.h analyzeMemTileChain) only needs each port's direction, operand and
+// mesh layout: 1st input = act ([M][K], split along `layout`), 2nd input = wgt ([N][K]), output = gather
+// ([M][N], mesh rows x mesh cols).
+struct WindowPort {
+    std::string var, policy;
+    bool output = false;
+    std::string operand; // "act" / "wgt" / "out"
+    std::string pattern; // "Broadcast" / "Gather" / "Scatter"
+    std::string layout;  // "Row" / "Col"
+    int elem_bytes = 1;
+};
+
+struct WindowKernel {
+    std::string name;
+    int line = 0; // 1-based line of `__global__`
+    std::vector<WindowPort> ports;
+};
+
+std::vector<WindowKernel> findWindowKernels(const std::string &src);
+
 // Name of block dim `d` of a port role ("output channels" for WEIGHTS dim 0).
 const char *traceDimName(const std::string &role, int d);
 
 // The object-like #define lines of a source (what its kernel TU sees).
 std::string traceDefines(const std::string &src);
+// The parallel trace pre-run of the kernel analysis on its own (the traces of `kernels` into the trace cache;
+// AIEHLC_TRACE_JOBS, AIEHLC_TRACE_PCH): for the unit test that holds its two forms equal.
+void tracePrewarm(const std::string &src, const std::string &srcDir, const std::vector<TraceKernel> &kernels, int rows,
+                  int cols, const std::string &srcName);
 
 // One routed port's traced blocks: what the kernel loads / stores per core
 // (the routing IR's #routing.kernel_block of that tensor).
@@ -200,7 +263,16 @@ struct KernelOnlyResult {
     // caps that port's core window at it (else a port whose block is smaller
     // than its per-core slice gets one slice-sized window -> lock deadlock).
     std::map<std::string, std::map<std::string, int64_t>> window_bytes;
+    // Per kernel that uses aie::cascade_read / cascade_write: its cores' cascade directions.
+    std::map<std::string, std::vector<CascadeCore>> cascade;
 };
+
+// The cascade plans of the kernels inferKernelOnly analyzed (by kernel name); the pipeline sets the
+// cores' accumulator-cascade directions from them (dfschedule.hw.cascade before each launch).
+std::map<std::string, std::vector<CascadeCore>> &cascadePlans();
+// kernel -> port index (= kernel argument) -> the one mesh row that stores that kept output (PortFit::owner_row);
+// read by the dataflow plan (plansynth synthPerCoreKeptOut) to give only that row's cores a route.
+std::map<std::string, std::map<int, std::pair<int, int>>> &ownerRowPlans(); // (first row, rows)
 
 // Kernel-only sources: analyze, derive, verify, and rewrite `src` into the
 // __global__(conv, map) form (in place). No-op when not applicable.

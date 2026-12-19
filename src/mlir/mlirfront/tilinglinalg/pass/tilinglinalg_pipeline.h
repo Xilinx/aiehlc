@@ -73,8 +73,18 @@ struct KernelBlock {
     int ring = 0;      // {.ring = N}: MemTile FIFO ring buffers
     bool keep = false; // {.keep = true}: loaded on the first launch, kept across launches
     int align = 0;     // {.align = N}: the port's core buffers N-byte aligned (-> block_align attr)
+    int planSlots = 0; // {.depth = 3 | 4} on a plan-fed input: the plan's core slots (-> plan_slots attr)
     int parts = 0;     // {.parts = n}: the kernel addresses a block as n row parts (-> dataflow parts)
     int axis = 0;      // share = broadcast: 1 per mesh row, 2 per mesh column (-> dataflow axis)
+    // #pragma aie_layout(<port>, offset, extent:stride, ...): the tensor's element address in the caller's
+    // buffer (-> #routing.tensor_layout); empty = row-major in its own buffer
+    int64_t layoutOffset = 0;
+    std::vector<int64_t> layoutExtents, layoutStrides; // outermost first, elements
+    // {.header = true [, .modes = n]}: the launch header's byte offset in the block (-1: none) and the kernel's
+    // modes (-> routing.launch_header = [at, modes], doc/design/launch_header.md)
+    int64_t headerAt = -1;
+    int modes = 0;
+    int via = 0; // {.via = aie::io::gmio (1) | plio (2)} (-> io = "gmio" | "plio" on the tensor op, plan H11)
     bool empty() const { return shape.empty(); }
 };
 
@@ -84,6 +94,9 @@ struct TensorParam {
     bool isInput;                // true = input, false = output
     DmaAddressing shimDma;       // optional: non-flat DMA addressing for shim
     KernelBlock kernelBlock;     // optional: the kernel's traced blocks (kernel-only sources)
+    std::string residentMt;      // mtchain: MemTile-resident tensor name ("" = DDR tensor)
+    std::string mtView;          // M1.3.2.1.2: the port reads a __Runtime_MemTileView of residentMt
+                                 // (memtile_view.h encode: "eb:off:iw:is:w0,s0;..."), "" = none
 };
 
 /// Per-tensor split descriptor — maps to partitiontensor op attributes.
@@ -296,6 +309,16 @@ struct MeshKernelDesc {
     /// Derived tiling parameters for this kernel (aie::get_*() replacement)
     DerivedTilingParams derivedParams;
 };
+
+/// The ports the block calls of a kernel unit name, per call kind (aie::load_buffer, store_buffer, release,
+/// commit), each list in the order of first appearance in `text`: the order in which the pipeline declares a
+/// plan kernel's local cursors (resolveBlockIoBuiltins).
+std::vector<std::vector<std::string>> blockIoCallPorts(const std::string &text);
+/// AIEHLC_KERNEL_SCOPE=1: the lists of blockIoCallPorts() for the WHOLE-program prologue of the kernel lowered
+/// next (empty: none). A kernel's unit made from its own scope then declares its cursors in the order the
+/// whole-program unit gives -- another member's prologue may name a port of the same name first -- so both
+/// units compile to the same code.
+void setBlockIoUnitPorts(std::vector<std::vector<std::string>> lists);
 
 class TilingLinalgPipeline {
 public:

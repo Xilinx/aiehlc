@@ -14,9 +14,12 @@
 #define TILINGLINALG_DATAFLOWPLAN_TARGET_H
 
 #include <cstdint>
+#include <cstdlib>
 #include <algorithm>
 #include <string>
 #include <vector>
+
+#include "../../../../runtime/aie_runtime_device.h" // the device facts the run time programs (one source)
 
 namespace dfplan {
 
@@ -59,6 +62,7 @@ struct PlanTarget {
     int64_t coreStaticReserve; // kernel statics besides the accumulator (klog area, block-call state)
     int chMaxRepeat;           // largest repeat count of a DMA channel's start (task queue): MaxRepeatCount
     int chStartQueue;          // starts a channel's task queue holds (StartQSizeMax): a longer walk is split
+    int shimAxiBurstMax;       // longest AXI burst (beats) of a shim BD: 4, 8, 16 [, 32] (aie_runtime_device.h)
     int memBankLo(int ch) const { return memBdBank * (ch & 1); }
 };
 
@@ -105,6 +109,7 @@ inline const PlanTarget *planTargets() {
             /*coreStaticReserve*/ 4096,
             /*chMaxRepeat*/ 256,
             /*chStartQueue*/ 4,
+            /*shimAxiBurstMax*/ RT_DEV_SHIM_AXI_BURST_MAX_GEN5,
         },
         {
             "aie2",
@@ -143,6 +148,7 @@ inline const PlanTarget *planTargets() {
             /*coreStaticReserve*/ 4096,
             /*chMaxRepeat*/ 256,
             /*chStartQueue*/ 4,
+            /*shimAxiBurstMax*/ RT_DEV_SHIM_AXI_BURST_MAX_GEN2,
         },
     };
     return t;
@@ -163,6 +169,15 @@ inline const PlanTarget &planTarget() { return planTargets()[planTargetIndex()];
 inline int &planPartitionStartCol() {
     static int c = 0;
     return c;
+}
+// AIEHLC_PART_COL_PITCH=N (unset / 0: off, the kernel text is as before): a kernel finds its partition-relative
+// column as (absolute column - start column) modulo N instead of subtracting the start column, so its object does
+// not depend on the start column and serves every partition of N columns (or fewer) whose start is congruent
+// modulo N -- the instances of one program (program pipeline, `share` of aie_program_members).
+inline int partColPitch() {
+    const char *e = std::getenv("AIEHLC_PART_COL_PITCH");
+    const int n = e ? std::atoi(e) : 0;
+    return n > 0 ? n : 0;
 }
 
 } // namespace dfplan

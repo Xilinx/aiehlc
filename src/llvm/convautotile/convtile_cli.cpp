@@ -21,7 +21,10 @@
 #include "conv_desugar.h"
 #include "kernel_front.h"
 #include "kernel_template.h"
+#include "kernel_fuse.h"
+#include "kernel_autotune.h"
 #include "kernel_trace.h"
+#include "trace_routing.h"
 #include "text_cond.h"
 
 #include <cstdio>
@@ -58,16 +61,81 @@ static std::string baseOf(const std::string &p) {
     return s == std::string::npos ? p : p.substr(s + 1);
 }
 
+// `#include "<file>.cc"` of a kernel library (aiednn gemm_kacc_kernel.cc / t8_drain_kernel.cc in
+// convchain_p1.cc): the line is blanked (line numbers of the source kept) and the file's text appended,
+// so the template instantiation and the kernel / chain analyses see the kernels the compiler sees.
+static void inlineKernelIncludes(std::string &src, const std::string &dir) {
+    std::string tail;
+    for (size_t pos = 0; pos < src.size();) {
+        size_t e = src.find('\n', pos);
+        if (e == std::string::npos)
+            e = src.size();
+        const std::string line = src.substr(pos, e - pos);
+        size_t p = line.find_first_not_of(" \t");
+        if (p != std::string::npos && line.compare(p, 8, "#include") == 0) {
+            size_t a = line.find('"', p + 8);
+            size_t b = a == std::string::npos ? a : line.find('"', a + 1);
+            if (b != std::string::npos) {
+                const std::string f = line.substr(a + 1, b - a - 1);
+                auto ends = [&f](const char *x) {
+                    size_t n = std::strlen(x);
+                    return f.size() > n && f.compare(f.size() - n, n, x) == 0;
+                };
+                std::string txt;
+                if ((ends(".cc") || ends(".cpp")) && readFile(f[0] == '/' ? f : dir + "/" + f, txt)) {
+                    tail += "\n// ---- inlined " + f + "\n" + txt;
+                    for (size_t k = pos; k < e; k++)
+                        src[k] = ' ';
+                }
+            }
+        }
+        pos = e + 1;
+    }
+    src += tail;
+}
+
 // Kernel analysis: kernel-only sources are traced and their DMA layout
 // inferred; __global__(conv, map) sources are traced against the derivation.
 static int traceCommand(std::string src, const std::string &path, const Overrides &ov, const Target &tgt, bool emit) {
-    resolveConditionals(src);
+    inlineKernelIncludes(src, dirOf(path));
+    resolveConditionals(src); // decidable #if groups before the readers below (text_cond.h)
     KernelTemplateResult kt = instantiateKernelTemplates(src, dirOf(path));
     if (kt.found) {
         for (auto &n : kt.notes)
             std::cout << "[KernelTemplate] instance " << n << "\n";
         if (!kt.ok) {
             for (auto &e : kt.errors)
+                std::cout << "ERROR: " << e << "\n";
+            return 2;
+        }
+    }
+    {
+        std::string klog, kerr;
+        const bool ok = applyKernelAutotune(src, dirOf(path), baseOf(path), klog, kerr);
+        std::cout << klog;
+        if (!ok) {
+            std::cout << "ERROR: " << kerr << "\n";
+            return 2;
+        }
+    }
+    KernelFuseResult kf = fuseKernels(src, dirOf(path), baseOf(path));
+    if (kf.found) {
+        for (auto &n : kf.notes)
+            std::cout << "[KernelFuse] " << n << "\n";
+        if (!kf.ok) {
+            for (auto &e : kf.errors)
+                std::cout << "ERROR: " << e << "\n";
+            return 2;
+        }
+    }
+    // MemTile-resident intermediates between chained launches (__Runtime_AllocMemTile).
+    MemTileChainResult mc = analyzeMemTileChain(src, dirOf(path), baseOf(path));
+    if (mc.found) {
+        std::cout << mc.report;
+        for (auto &n : mc.notes)
+            std::cout << "note: " << n << "\n";
+        if (!mc.ok) {
+            for (auto &e : mc.errors)
                 std::cout << "ERROR: " << e << "\n";
             return 2;
         }
@@ -114,7 +182,7 @@ static int traceCommand(std::string src, const std::string &path, const Override
         }
     }
     DesugarResult r = desugarConvMapping(src, dirOf(path), ov, tgt, baseOf(path));
-    if (!r.found && !ko.found && !tf.found && !hs.found) {
+    if (!r.found && !ko.found && !tf.found && !hs.found && !mc.found) {
         std::cerr << path << ": no block-load kernel to analyze\n";
         return 2;
     }

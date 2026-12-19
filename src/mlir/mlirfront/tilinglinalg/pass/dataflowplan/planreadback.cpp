@@ -5,12 +5,17 @@
 
 // Readback (doc/design/dmaphop_dataflow_plan.md, "Readback"): the dfschedule DMA program -> the levels
 // above it. Every op the plan materializes carries its role (dfplan.tag, plandma.cpp), so an edited
-// dfschedule program (AIEHLC_DFSCHEDULE_IR_IN / AIEHLC_DFSCHEDULE_KERNEL_IR_IN) is lifted into what the
-// higher levels can say: resources (BD / lock ids, buffer addresses -> dmaphop.plan_resources, adopted by
-// the allocator) and ring sizes (-> plan_stream ring). The program is then regenerated from the lifted plan
-// and must come out identical to the edited one -- an edit that cannot be expressed above dfschedule is
-// reported, not silently dropped. The read-back plan is written to the dfscheblueprint level
+// dfschedule plan program (AIEHLC_DFSCHEDULE_PLAN_IN, the ir/dfschedule/NN_DataflowPlanProgram.mlir dump) is
+// lifted into what the higher levels can say: resources (BD / lock ids, buffer addresses ->
+// dmaphop.plan_resources, adopted by the allocator) and ring sizes (-> plan_stream ring). The program is then
+// regenerated from the lifted plan and must come out identical to the edited one -- an edit that cannot be expressed
+// above dfschedule is reported, not silently dropped. The read-back plan is written to the dfscheblueprint level
 // (dfscheblueprint.plan on the shared tensors' declare_data) and to the dmaphop level (a re-enterable dump).
+//
+// Also here: readWholeModule, the reader of a whole dfschedule module (AIEHLC_DFSCHEDULE_IR_IN for the host
+// module after DfscheduleExternPass, AIEHLC_DFSCHEDULE_KERNEL_IR_IN for the kernel module after
+// DfscheduleToKernelApiPass; tutorial/understandcompiler/irreentry.md). That one is not lifted: the edited module
+// replaces the generated one and the build continues from it.
 
 #include "dataflowplan.h"
 
@@ -19,10 +24,13 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <sstream>
@@ -236,6 +244,10 @@ SmallVector<NamedAttribute> resourceAttrsOf(Builder &b, const PlanResources &r) 
     na.push_back(b.getNamedAttr("lock_go", b.getI64IntegerAttr(r.lockGo)));
     na.push_back(b.getNamedAttr("lock_sync", b.getI64IntegerAttr(r.lockSync)));
     na.push_back(b.getNamedAttr("slot_base", b.getI64IntegerAttr(r.slotBase)));
+    if (!r.copyF.empty()) { // a copy plan: every stream's F / E locks (lock_f / lock_e hold stream 0's only)
+        na.push_back(b.getNamedAttr("copy_f", ints(b, std::vector<int64_t>(r.copyF.begin(), r.copyF.end()))));
+        na.push_back(b.getNamedAttr("copy_e", ints(b, std::vector<int64_t>(r.copyE.begin(), r.copyE.end()))));
+    }
     SmallVector<Attribute> mem, shim;
     for (size_t si = 0; si < r.mem.size(); si++)
         for (size_t c = 0; c < r.mem[si].size(); c++) {
@@ -303,7 +315,7 @@ OwningOpRef<ModuleOp> buildPlanProgram(ModuleOp host, ModuleOp kernel) {
                 auto rec = b.create<dfschedule::ConfigTileBdOp>(
                     b.getUnknownLoc(), t, constInt(d.getBdId()), (int64_t)constInt(d.getOffset()), (int32_t)d.getLen(),
                     d.getDimStridesAttr(), d.getDimWrapsAttr(), (int32_t)d.getIterStepSize(), (int32_t)d.getIterWrap(),
-                    -1, 0, -1, 0, -1);
+                    -1, 0, -1, 0, -1, /*bd_class=*/IntegerAttr());
                 rec->setAttr("dfplan.tag", tag);
                 return;
             }
@@ -378,7 +390,71 @@ bool checkReadBack(ModuleOp host, ModuleOp kernel, const std::string &dumpPath, 
     return false;
 }
 
-void readPlanResources(Operation *op, DataflowPlan &p) { readPlanResources(op->getAttrDictionary(), p); }
+bool readWholeModule(ModuleOp module, const std::string &kernel, const char *envName, OwningOpRef<ModuleOp> &generated,
+                     size_t &differ, std::string &why) {
+    differ = 0;
+    const char *env = std::getenv(envName);
+    if (!env || !*env)
+        return true;
+    std::string path = env;
+    for (size_t p = path.find("{kernel}"); p != std::string::npos; p = path.find("{kernel}"))
+        path.replace(p, 8, kernel);
+    auto buf = llvm::MemoryBuffer::getFile(path);
+    if (!buf) {
+        why = std::string(envName) + ": cannot open " + path + ": " + buf.getError().message();
+        return false;
+    }
+    llvm::SourceMgr sm;
+    sm.AddNewSourceBuffer(std::move(*buf), llvm::SMLoc());
+    SourceMgrDiagnosticHandler diag(sm, module.getContext()); // parser / verifier messages with file:line:col
+    OwningOpRef<ModuleOp> in = parseSourceFile<ModuleOp>(sm, module.getContext());
+    if (!in || failed(verify(*in))) {
+        why = std::string(envName) + ": " + path + " does not parse / verify (the message above names the line)";
+        return false;
+    }
+    takeWholeModule(module, std::move(in), path + " (" + envName + ")", envName, generated, differ);
+    return true;
+}
+
+void takeWholeModule(ModuleOp module, OwningOpRef<ModuleOp> in, const std::string &label, const std::string &tag,
+                     OwningOpRef<ModuleOp> &generated, size_t &differ) {
+    generated = cast<ModuleOp>(module->clone());
+    // lines that differ: what is left of the two texts after their common first and last lines (an inserted
+    // op counts as its lines, not as every line after it)
+    auto lines = [](const std::string &t) {
+        std::vector<std::string> v;
+        std::istringstream is(t);
+        for (std::string l; std::getline(is, l);)
+            v.push_back(l);
+        return v;
+    };
+    const std::vector<std::string> a = lines(printOp(*generated)), b = lines(printOp(*in));
+    size_t pre = 0, suf = 0;
+    while (pre < a.size() && pre < b.size() && a[pre] == b[pre])
+        pre++;
+    while (suf < a.size() - pre && suf < b.size() - pre && a[a.size() - 1 - suf] == b[b.size() - 1 - suf])
+        suf++;
+    differ = std::max(a.size() - pre - suf, b.size() - pre - suf);
+    if (differ)
+        llvm::outs() << "[DfscheduleIR] " << tag << ": first difference at line " << pre + 1
+                     << "\n  generated: " << (pre < a.size() - suf ? a[pre] : std::string("(nothing)"))
+                     << "\n  read     : " << (pre < b.size() - suf ? b[pre] : std::string("(nothing)")) << "\n";
+    module->setAttrs(in.get()->getAttrDictionary());
+    module->setLoc(in.get()->getLoc()); // a refused module fact names the file (its attributes are on line 1)
+    module.getBody()->getOperations().clear();
+    module.getBody()->getOperations().splice(module.getBody()->end(), in.get().getBody()->getOperations());
+    llvm::outs() << "[DfscheduleIR] IR read from " << label << ": "
+                 << (differ ? std::to_string(differ) + " line(s) differ from the generated IR"
+                            : std::string("identical to the generated IR"))
+                 << "\n";
+}
+
+void readPlanResources(Operation *op, DataflowPlan &p) {
+    readPlanResources(op->getAttrDictionary(), p);
+    // where a refused pin is (FileLineColLoc has no classof of its own here: look for the range)
+    if (auto l = op->getLoc()->findInstanceOf<FileLineColRange>())
+        p.pinned.at = l.getFilename().str() + ":" + std::to_string(l.getStartLine());
+}
 
 void readPlanResources(DictionaryAttr d, DataflowPlan &p) {
     PlanResources &r = p.pinned;
@@ -398,6 +474,11 @@ void readPlanResources(DictionaryAttr d, DataflowPlan &p) {
         r.coreBd.push_back((int)x);
     r.lockF = I("lock_f", -1), r.handDelta = I("hand_delta", 0), r.lockE = I("lock_e", -1);
     r.lockGo = I("lock_go", -1), r.lockSync = I("lock_sync", -1);
+    r.copyF.clear(), r.copyE.clear(); // a copy plan's per-stream locks (absent: an older dump, stream 0's only)
+    for (int64_t x : vec(d.get("copy_f")))
+        r.copyF.push_back((int)x);
+    for (int64_t x : vec(d.get("copy_e")))
+        r.copyE.push_back((int)x);
     if (auto a = d.getAs<IntegerAttr>("slot_base"))
         r.slotBase = a.getInt();
     r.hasCore = !r.coreBd.empty() && r.lockF >= 0 && r.lockE >= 0;
@@ -526,6 +607,7 @@ bool planFromBlueprint(ModuleOp bp, DataflowPlan &p, std::string &why) {
         }
         p.streams.push_back(it->second);
     }
+    attachStreamLayouts(bp, p);
     return true;
 }
 
@@ -590,6 +672,7 @@ void readBackDmaphop(ModuleOp snap, const DataflowPlan &p) {
     ob.setInsertionPointAfter(header);
     OperationState st(header->getLoc(), "dmaphop.plan_resources");
     st.addAttributes(resourceAttrs(b, p));
+    st.addRegion(); // the optional `lowered` region (program/programlowered.h), empty
     ob.create(st);
 }
 

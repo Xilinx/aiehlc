@@ -204,6 +204,11 @@ bool writePlanPaths(ModuleOp module, const DataflowPlan &plan, std::string &why)
             if (!at && traceKernelArg(push.getData()) == s.arg)
                 at = push->getBlock();
         });
+        if (!at) // a kept output (share = "out"): next to its pull
+            module.walk([&](dmaphop::pull pull) {
+                if (!at && traceKernelArg(pull.getData()) == s.arg)
+                    at = pull->getBlock();
+            });
         if (!at) {
             why = "stream of arg " + std::to_string(s.arg) + " has no generated flow (dmaphop.push) to sit next to";
             return false;

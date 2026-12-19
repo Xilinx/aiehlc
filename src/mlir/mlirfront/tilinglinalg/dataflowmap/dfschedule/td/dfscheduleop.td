@@ -249,9 +249,15 @@ def dfschedule_ConfigTileBdOp : dfscheduleop<"config.tile_bd"> {
     DefaultValuedAttr<I32Attr, "0">:$acquire_lock_val,
     DefaultValuedAttr<I32Attr, "-1">:$release_lock_id,
     DefaultValuedAttr<I32Attr, "0">:$release_lock_val,
-    DefaultValuedAttr<I32Attr, "-1">:$next_bd
+    DefaultValuedAttr<I32Attr, "-1">:$next_bd,
+    // MemTile BD class (H5; aiehlc AIEHLC_PLAN_BD_CLASSES / routing.tape want {bd_classes}): the index of the
+    // member's class in its set. Printed by the planner for the BDs of a member in a set, absent otherwise;
+    // class 1 = the BD id was taken from the TOP of its bank (routing.kernel_program_bd_top). A fact: the id is
+    // bd_id; the verifier holds the value to 0 / 1 (the planner knows two classes).
+    OptionalAttr<I64Attr>:$bd_class
   );
   let assemblyFormat = "`(` $tile `)` attr-dict `:` type($tile)";
+  let hasVerifier = 1;
 }
 def dfschedule_ConfigLockSetOp : dfscheduleop<"config.lock_set"> {
   let summary = "Set a tile lock's value every launch (later_value from the second launch on, -1 = same)";
@@ -327,10 +333,27 @@ def dfschedule_LoadKernelGroupOp : dfscheduleop<"config.load_kernel_group"> {
     Variadic<dfschedule_TileHandleType>:$tiles,
     SymbolRefArrayAttr:$callee,
     OptionalAttr<FlatSymbolRefAttr>:$kernel_config,  // NEW: single unified config
-    OptionalAttr<SymbolRefArrayAttr>:$distributed_args  // OLD: for backward compat
+    OptionalAttr<SymbolRefArrayAttr>:$distributed_args,  // OLD: for backward compat
+    // Kernel load options of THIS load (H4), absent = the run time's setting (build macro, or the routing.tape
+    // want {lean_load} knob of the pipeline around its recording). Lowered to __Runtime_kload_opts(lean, skip_bss)
+    // in front of the load and __Runtime_kload_opts(-1, -1) behind it.
+    //   lean: 0 / 1 -- the control-packet load leaves out the zero fill of port buffers (AIEHLC_KLOAD_LEAN)
+    //   skip_bss: 0 / 1 / 2 -- .bss of an ELF load: zero all / skip all / skip port buffers only
+    //             (AIEHLC_SKIP_BSS_DEFAULT, env AIEHLC_SKIP_BSS)
+    OptionalAttr<I64Attr>:$lean,
+    OptionalAttr<I64Attr>:$skip_bss
   );
   let results = (outs dfschedule_KernelGroupType:$kernel_group);
+  let builders = [
+    // (the builder of before the load options: every caller that sets none)
+    OpBuilder<(ins "::mlir::Type":$kernel_group, "::mlir::ValueRange":$tiles, "::mlir::ArrayAttr":$callee,
+                   "::mlir::FlatSymbolRefAttr":$kernel_config, "::mlir::ArrayAttr":$distributed_args), [{
+      build($_builder, $_state, kernel_group, tiles, callee, kernel_config, distributed_args,
+            ::mlir::IntegerAttr(), ::mlir::IntegerAttr());
+    }]>
+  ];
   let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
 }
 
 // ============================================================================
@@ -389,6 +412,119 @@ def dfschedule_GroupRegWriteOp : dfscheduleop<"group_reg_write"> {
 }
 
 // ============================================================================
+// EXTERNAL OPERATIONS AND RAW REGISTER ACCESS
+// ----------------------------------------------------------------------------
+// Hardware behaviour the ops above do not model enters the IR in two ways:
+//   * dfschedule.reg.* -- register-level access (write / masked write / block write / masked poll), the
+//     equivalent of MLIR-AIE's aiex.npu.write32 / maskwrite32 / blockwrite / maskpoll. Any register behaviour
+//     of the array can be written with them; DfscheduleExternPass checks them against the registers of the
+//     BDs, locks and channels the compiler allocated.
+//   * dfschedule.extern_decl + dfschedule.extern_call -- a call of a function the compiler does not see into
+//     (a runtime routine, a microcontroller firmware), declared once with what it holds (claims), when it is
+//     valid (requires) and what it is equivalent to (desc, and optionally a reference body in IR ops). Like a
+//     TVM tensor intrinsic: the compiler checks the use and keeps its own allocation clear of the claims, it
+//     does not generate the inside.
+// ============================================================================
+
+def dfschedule_ExternDeclOp : dfscheduleop<"extern_decl", [Symbol, SymbolName, AiehlcPublicSymbol, NoTerminator, SingleBlock]> {
+  let summary = "Declare an external operation: callee, claims, requirements, meaning";
+  let description = [{
+    `callee`: the C function the call lowers to. `site`: "host" (host.cc) or "kernel" (core code).
+    `dev`: the host call takes the XAie_DevInst* first. `n_operands` / `n_args`: SSA operands and literal
+    arguments a call passes (checked). `claims`: #dfschedule.claim list. `needs`: named conditions the
+    module must meet (DfscheduleExternPass knows: "plan", "persistent", "kernel_program",
+    "kernel_program_members>1", "no_launch_ahead", "pl_mover": the build has a PL channel map, plan H11).
+    `desc`: what the call is equivalent to, in words; the
+    optional body holds the same in dfschedule ops (a reference implementation, not lowered).
+  }];
+  let arguments = (ins
+    SymbolNameAttr:$sym_name,
+    StrAttr:$callee,
+    DefaultValuedAttr<StrAttr, "\"host\"">:$site,
+    UnitAttr:$dev,
+    DefaultValuedAttr<I32Attr, "0">:$n_operands,
+    DefaultValuedAttr<I32Attr, "0">:$n_args,
+    OptionalAttr<ArrayAttr>:$claims,
+    OptionalAttr<ArrayAttr>:$needs,
+    OptionalAttr<StrAttr>:$desc
+  );
+  let regions = (region AnyRegion:$reference);
+  let assemblyFormat = "$sym_name attr-dict-with-keyword $reference";
+}
+
+def dfschedule_ExternCallOp : dfscheduleop<"extern_call"> {
+  let summary = "Call a declared external operation";
+  let description = [{
+    `decl`: the dfschedule.extern_decl. `args`: literal arguments after the operands (integer -> constant,
+    string -> C expression). `at`: where an injected call goes when it is not already placed in a body --
+    "entry" (first statement of the host function), "before_launch" / "after_launch" (around every kernel
+    launch), "exit". `note`: a comment emitted before the call.
+  }];
+  let arguments = (ins
+    FlatSymbolRefAttr:$decl,
+    Variadic<AnyType>:$operands_in,
+    OptionalAttr<ArrayAttr>:$args,
+    OptionalAttr<StrAttr>:$at,
+    OptionalAttr<StrAttr>:$note
+  );
+  let assemblyFormat = "$decl `(` $operands_in `)` attr-dict (`:` type($operands_in)^)?";
+}
+
+def dfschedule_RegWriteOp : dfscheduleop<"reg.write"> {
+  let summary = "Write a 32-bit register of a tile (partition-relative col / row, byte offset in the tile)";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, I32Attr:$offset, I32Attr:$value, OptionalAttr<StrAttr>:$at,
+                       OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+def dfschedule_RegMaskWriteOp : dfscheduleop<"reg.mask_write"> {
+  let summary = "Read-modify-write the bits `mask` of a tile register to `value`";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, I32Attr:$offset, I32Attr:$value, I32Attr:$mask,
+                       OptionalAttr<StrAttr>:$at, OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+def dfschedule_RegBlockWriteOp : dfscheduleop<"reg.block_write"> {
+  let summary = "Write consecutive 32-bit registers of a tile from `offset` on";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, I32Attr:$offset, DenseI32ArrayAttr:$values,
+                       OptionalAttr<StrAttr>:$at, OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+def dfschedule_RegMaskPollOp : dfscheduleop<"reg.mask_poll"> {
+  let summary = "Wait until (register & mask) == value (or timeout_us passes: an error)";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, I32Attr:$offset, I32Attr:$value, I32Attr:$mask,
+                       DefaultValuedAttr<I32Attr, "1000000">:$timeout_us, OptionalAttr<StrAttr>:$at,
+                       OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+
+// Named tile operations the ops above lacked against MLIR-AIE (aiex.dma_channel_reset, aiex.npu.sync /
+// dma_wait, aie.configure_cascade, aiex.core_reset); tile by partition-relative col / row like reg.*.
+def dfschedule_HwChannelResetOp : dfscheduleop<"hw.channel_reset"> {
+  let summary = "Reset and release one DMA channel of a tile (its task queue and running BD)";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, I32Attr:$channel, StrAttr:$direction,
+                       OptionalAttr<StrAttr>:$at, OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+def dfschedule_HwChannelWaitOp : dfscheduleop<"hw.channel_wait"> {
+  let summary = "Wait until a tile DMA channel has finished its queued tasks (or timeout_us: an error)";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, I32Attr:$channel, StrAttr:$direction,
+                       DefaultValuedAttr<I32Attr, "1000000">:$timeout_us, OptionalAttr<StrAttr>:$at,
+                       OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+def dfschedule_HwCascadeOp : dfscheduleop<"hw.cascade"> {
+  let summary = "Set a core's accumulator cascade directions (input: NORTH / WEST, output: SOUTH / EAST)";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, StrAttr:$input, StrAttr:$output,
+                       OptionalAttr<StrAttr>:$at, OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+def dfschedule_HwCoreResetOp : dfscheduleop<"hw.core_reset"> {
+  let summary = "Put a core into reset (reset = true) or release it";
+  let arguments = (ins I32Attr:$col, I32Attr:$row, BoolAttr:$reset, OptionalAttr<StrAttr>:$at,
+                       OptionalAttr<StrAttr>:$note);
+  let assemblyFormat = "attr-dict";
+}
+
+// ============================================================================
 // SCHEDULE PHASE OPERATIONS
 // ============================================================================
 
@@ -413,6 +549,15 @@ def dfschedule_GetBdIdOp : dfscheduleop<"schedule.getbdid"> {
 // Start IO operation
 def dfschedule_StartIoOp : dfscheduleop<"schedule.start_io"> {
   let summary = "Start an IO operation with a given BD ID";
+  let description = [{
+    The start policy of the channel (H13), two optional attributes in the op's dictionary (absent = the compiler's /
+    run time's choice, the text of before):
+    `queued = n`: the start goes into the channel's task queue as n equal starts of repeat_count / n each
+    (DfscheduleToApi checks n against the device: repeat_count % n == 0, repeat_count / n <= MaxRepeatCount,
+    n <= the task queue's depth); without it a start above MaxRepeatCount is split into the fewest such starts.
+    `ahead = n` (1..32): host.cc sets __Runtime_plan_ahead(n) -- the launches a persistent plan prepares at once
+    (go locks, tile channel starts) -- in front of this start.
+  }];
   let arguments = (ins
     dfschedule_IoHandleType:$io_handle,
     I32:$bd_id,
@@ -439,8 +584,7 @@ def dfschedule_ScheduleWaitOp : dfscheduleop<"schedule.wait"> {
 def dfschedule_DSKernelComputeOp : dfscheduleop<"dskernel.compute", [
     IsolatedFromAbove,
     SingleBlock,
-    NoTerminator
-  ]> {
+    NoTerminator]> {
   let summary = "Define a compute kernel logic that can be invoked from a receiver";
   let description = [{
     Defines reusable compute logic that operates on a buffer.
@@ -1326,4 +1470,164 @@ def dfschedule_KernelReturnOp : dfscheduleop<"kernel_return", [Terminator]> {
   let assemblyFormat = "attr-dict";
 }
  
+// ============================================================================
+// PROGRAM SCOPE (dfschedule): the launches of an application at this level.
+// Fields live in two dictionaries: `want` (asked by the author) and `derived` (computed by the compiler; a
+// written `derived` is compared with the re-derived one). Keys / kinds / legal values: program/programschema.h
+// (one table for the verifier and `--describe`); an unknown key or value is an error.
+// ============================================================================
+
+def dfschedule_ProgramOp : dfscheduleop<"program", [Symbol, SymbolName, AiehlcPublicSymbol, SymbolTable, NoTerminator, SingleBlock]> {
+  let summary = "The launches of an application: op declarations, buffers, runs";
+  let cppNamespace = "dfschedule";
+  let arguments = (ins SymbolNameAttr:$sym_name, OptionalAttr<DictionaryAttr>:$want,
+                       OptionalAttr<DictionaryAttr>:$derived);
+  let regions = (region SizedRegion<1>:$body);
+  let assemblyFormat = "$sym_name (`want` $want^)? (`derived` $derived^)? attr-dict-with-keyword $body";
+  let hasVerifier = 1;
+}
+
+def dfschedule_OpDeclOp : dfscheduleop<"opdecl", [Symbol, SymbolName, AiehlcPublicSymbol]> {
+  let summary = "One op (kernel) of the program at this level: its options and its derived facts";
+  let cppNamespace = "dfschedule";
+  let arguments = (ins SymbolNameAttr:$sym_name, OptionalAttr<DictionaryAttr>:$want,
+                       OptionalAttr<DictionaryAttr>:$derived);
+  let assemblyFormat = "$sym_name (`want` $want^)? (`derived` $derived^)? attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_BufferOp : dfscheduleop<"buffer"> {
+  let summary = "A host buffer of the program (identity = the launch-site argument expression)";
+  let cppNamespace = "dfschedule";
+  let arguments = (ins StrAttr:$name);
+  let results = (outs AnyMemRef:$output);
+  let assemblyFormat = "$name attr-dict `:` type($output)";
+}
+
+def dfschedule_RunOp : dfscheduleop<"run"> {
+  let summary = "One launch site: an op declaration applied to buffers; results = the buffers it writes";
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$callee, Variadic<AnyMemRef>:$args,
+                       OptionalAttr<DictionaryAttr>:$want, OptionalAttr<DictionaryAttr>:$derived);
+  let results = (outs Variadic<AnyMemRef>:$outs);
+  let assemblyFormat = "$callee `(` $args `)` (`want` $want^)? (`derived` $derived^)? attr-dict `:` functional-type($args, $outs)";
+  let hasVerifier = 1;
+}
+
+def dfschedule_SwitchOp : dfscheduleop<"switch"> {
+  let summary = "What changes on the array between a launch of `from` and a launch of `to`";
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$from, FlatSymbolRefAttr:$to, OptionalAttr<DictionaryAttr>:$derived);
+  let assemblyFormat = "$from `->` $to (`derived` $derived^)? attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_ResidentOp : dfscheduleop<"resident"> {
+  let summary = "A tensor one op leaves in a MemTile and another op reads there (no DDR in between)";
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$from, FlatSymbolRefAttr:$to, OptionalAttr<DictionaryAttr>:$derived);
+  let assemblyFormat = "$from `->` $to (`derived` $derived^)? attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_MemTileRegionOp : dfscheduleop<"memtile_region"> {
+  let summary = "A MemTile region kept across launch groups: its owner, address, size and lifetime";
+  let description = [{
+    Printed by the residency planner at module level beside dfschedule.program (pass/dataflowplan/planregionir.cpp)
+    from the compiler facts AIEHLC_PLAN_RESIDENT / AIEHLC_PLAN_KEEP, one op per region:
+      kind      resident (a tensor left in the MemTiles: its producer and readers), transit (one image of a 3x3
+                member's input fed from DDR), keep (a member's kept weights), zero (the zero-point source of
+                scoped halo regions)
+      owner     "kernel:port" (the region's first port in program order) or "kernel" (keep)
+      row       MemTile row; part: the partition (-1: one partition)
+      base      tile-local byte address of the region -- the one editable field (AIEHLC_PROGRAM_IR_IN)
+      bytes     its size per MemTile; live: program positions [from, to] it is in use (-1 -1: the whole program)
+      users     every port the region is taken by (resident: producer and readers)
+    Read back (AIEHLC_PROGRAM_IR_IN = the dumped program_dfschedule.mlir or program_memtile_regions.mlir): a
+    moved `base` is taken into the facts before any member is lowered; the regions are checked for address /
+    lifetime overlap, the capacity of a MemTile and a region read before it is written; a refusal names the line.
+  }];
+  let cppNamespace = "dfschedule";
+  let arguments = (ins StrAttr:$kind, StrAttr:$owner, I32Attr:$row, I32Attr:$part, I64Attr:$base, I64Attr:$bytes,
+                       I32Attr:$live_from, I32Attr:$live_to, StrArrayAttr:$users);
+  let assemblyFormat = "$kind $owner `row` $row `part` $part `base` $base `bytes` $bytes `live` $live_from `to` $live_to `users` $users attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_BatchOp : dfscheduleop<"batch", [Symbol, SymbolName, AiehlcPublicSymbol]> {
+  let summary = "A scope of launches run as one batch: the first as usual, the following ones recorded and replayed by its executor";
+  let description = [{
+    The runs of the scope name it in `derived {batch}`. `derived {executor}`: "none" (the launches run one by
+    one), or the name of a dfschedule.extern_decl of the program (@host_replay, @uc_replay): its `needs` are
+    decided against every op launched in the scope, its `claims` against the ops' resources and the other
+    executors of the program.
+  }];
+  let cppNamespace = "dfschedule";
+  let arguments = (ins SymbolNameAttr:$sym_name, OptionalAttr<DictionaryAttr>:$want,
+                       OptionalAttr<DictionaryAttr>:$derived);
+  let assemblyFormat = "$sym_name (`want` $want^)? (`derived` $derived^)? attr-dict";
+  let hasVerifier = 1;
+}
+
+// ============================================================================
+// PROGRAM SCOPE (dfschedule): A78 cache maintenance on a buffer edge and probes of a launch (gaps H7, H9).
+// They live in the body of dfschedule.program and name an op declaration of it; the launch entry
+// __aie_run_<op> prints them at the launch step `at` (one of the op's `steps`). The build prints today's
+// maintenance as these ops (one per port and cache step); an edit (AIEHLC_PROGRAM_IR_IN) may add, remove or
+// move them, the build prints what is written. Probes are printed only when written.
+// ============================================================================
+
+def dfschedule_CacheCleanOp : dfscheduleop<"cache_clean"> {
+  let summary = "Clean (write back) the A78 cache lines of one launch argument before the array reads it";
+  let description = [{
+    Printed at the launch step `at` (a cache step of the op: sync_for_dev, sync_for_dev_deferred, ...) as
+    `__Runtime_sync_for_dev(dev, _t<i>, _s<i>)`, or with `deferred` as `__Runtime_sync_for_dev_deferred` (queued,
+    finished by the runtime before the first data-plane DMA or by a cache_drain). `port`: the op's port name;
+    it must be one of the launch entry's DDR arguments.
+  }];
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$decl, StrAttr:$port, StrAttr:$at, UnitAttr:$deferred);
+  let assemblyFormat = "$decl `port` $port `at` $at (`deferred` $deferred^)? attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_CacheInvalidateOp : dfscheduleop<"cache_invalidate"> {
+  let summary = "Invalidate the A78 cache lines of one launch argument after the array wrote it";
+  let description = [{
+    Printed at the launch step `at` as `__Runtime_sync_for_cpu(dev, _t<i>, _s<i>)`. With `after_replay`:
+    `__Runtime_sync_for_cpu_after_replay(dev, _t<i>, _s<i>)` -- inside a recorded batch the invalidate is noted
+    and issued when the replay has finished (the array writes the buffer only then), outside one it is issued
+    at once.
+  }];
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$decl, StrAttr:$port, StrAttr:$at, UnitAttr:$after_replay);
+  let assemblyFormat = "$decl `port` $port `at` $at (`after_replay` $after_replay^)? attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_CacheDrainOp : dfscheduleop<"cache_drain"> {
+  let summary = "Finish every queued (deferred) cache clean";
+  let description = [{ Printed at the launch step `at` as `__Runtime_dsync_drain()`. }];
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$decl, StrAttr:$at);
+  let assemblyFormat = "$decl `at` $at attr-dict";
+  let hasVerifier = 1;
+}
+
+def dfschedule_ProbeOp : dfscheduleop<"probe"> {
+  let summary = "A measurement point of a launch, placed by the compiler and reported by the runtime";
+  let description = [{
+    kind = timer:   the time the launch step `at` takes (begin before the step, end after it);
+           counter: how often the launch passes the step;
+           trace:   one line per pass with a time stamp.
+    The probes of a program are printed as one table (runtime header aie_probe.h); the report, one line per
+    probe in a fixed format (`[probe] @<op> at <step> <kind>: n=...`), is printed at exit or when the application
+    calls __aie_probes_report(). Nothing is printed for a program without probes.
+  }];
+  let cppNamespace = "dfschedule";
+  let arguments = (ins FlatSymbolRefAttr:$decl, StrAttr:$kind, StrAttr:$at);
+  let assemblyFormat = "$decl `kind` $kind `at` $at attr-dict";
+  let hasVerifier = 1;
+}
+
 #endif // dfschedule_OPS

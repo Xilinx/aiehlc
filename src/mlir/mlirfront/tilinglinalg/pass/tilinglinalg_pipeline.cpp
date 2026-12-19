@@ -2,10 +2,17 @@
  * Copyright (C) 2025 Advanced Micro Devices, Inc. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
+#include "program/program.h"
+#include "program/programlowered.h"
+#include <chrono>
+#include <cstdlib>
 #include "tilinglinalg_pipeline.h"
 #include "dataflowplan/dataflowplan.h"
+#include "dataflowplan/planresident.h"
 #include "dataflowplan/plantarget.h"
 #include "../../../../llvm/convautotile/block_io_names.h"
+#include "../../../../llvm/convautotile/fe_text.h"
+#include "../../../../llvm/convautotile/kernel_trace.h"
 
 #include "dmaptodmaphop.h"
 #include "hw/ResourceManager.h"
@@ -14,6 +21,9 @@
 #include "passblueprinttoschedulekernel.h"
 #include "passcoretraceinsert/passcoretraceinsert.h"
 #include "passstartiointerleave/passstartiointerleave.h"
+#include "passdfscheduleextern/passdfscheduleextern.h"
+#include "passdfscheduleextern/upperextern.h"
+#include "passmemtilejoin/passmemtilejoin.h"
 #include "passdfscheduleprovenancemap.h"
 #include "passdfscheduletoapi.h"
 #include "passdfscheduletokernelapi.h"
@@ -49,6 +59,9 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/FileUtilities.h"
 #include <sstream>
+#include <algorithm>
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -69,6 +82,8 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <set>
+#include <tuple>
 
 using namespace mlir;
 
@@ -249,141 +264,45 @@ static std::string setupPipelineIRDir(const std::string &subdir) {
 // coreRowBase / coreColBase are the absolute array row / column of mesh (0, 0)
 // (from the dmaphop placement); -1 leaves program_id unresolved, so a missing
 // placement is a kernel compile error rather than a silently wrong id.
-// Drop the options argument of every `<call>(port, off, shape, {...})`: the
-// {.depth / .resident / .tile / .reuse / .pad} options configure the DMA and
-// the analysis at compile time; on the core a block is just the next window.
-static std::string dropBlockOptions(const std::string &body, const std::string &call) {
-    std::string out = body;
-    for (size_t pos = 0; (pos = out.find(call, pos)) != std::string::npos;) {
-        size_t open = pos + call.size() - 1, i = open + 1;
-        int depth = 0;
-        std::vector<size_t> commas; // top-level argument separators
-        for (; i < out.size(); ++i) {
-            char ch = out[i];
-            if (ch == '(' || ch == '{' || ch == '[')
-                depth++;
-            else if (ch == ')' || ch == '}' || ch == ']') {
-                if (depth == 0)
-                    break;
-                depth--;
-            } else if (ch == ',' && depth == 0)
-                commas.push_back(i);
+// (convautotile/fe_text.cpp: dropBlockOptionsText and resolveBlockIoText, single passes over the unit's text --
+// a kernel unit of a many-kernel program is the whole program's macros and prologue, megabytes.)
+
+// The four kinds of block call, in the order resolveBlockIoBuiltins rewrites them, and how the port argument
+// ends (`,` behind a load / store port, `)` behind a release / commit port).
+static const struct {
+    const char *fn;
+    char end;
+} kBlockIoCalls[] = {{"load_buffer", ','}, {"store_buffer", ','}, {"release", ')'}, {"commit", ')'}};
+
+// The scan of resolveBlockIoBuiltins without its replacements (which neither add nor remove a call): per
+// kind, every `aie::<fn>(` from the start of the text, the next search behind the port argument.
+std::vector<std::vector<std::string>> blockIoCallPorts(const std::string &text) {
+    std::vector<std::vector<std::string>> lists;
+    for (auto &c : kBlockIoCalls) {
+        std::vector<std::string> ports;
+        const std::string from = std::string("aie::") + c.fn + "(";
+        for (size_t pos = 0; (pos = text.find(from, pos)) != std::string::npos;) {
+            const size_t argStart = pos + from.size(), end = text.find(c.end, argStart);
+            if (end == std::string::npos)
+                break;
+            const std::string port = convautotile::blockIoPortArg(text, argStart, end);
+            if (std::find(ports.begin(), ports.end(), port) == ports.end())
+                ports.push_back(port);
+            pos = end;
         }
-        if (i < out.size() && commas.size() == 3) {
-            // {.parts = n} is the one option the core still needs: block.part(i) addresses part i.
-            std::string opts = out.substr(commas[2], i - commas[2]), parts;
-            size_t pp = opts.find(".parts");
-            if (pp != std::string::npos) {
-                size_t eq = opts.find('=', pp), e = eq;
-                while (e != std::string::npos && ++e < opts.size() && opts[e] != ',' && opts[e] != '}')
-                    ;
-                if (eq != std::string::npos)
-                    parts = ", " + opts.substr(eq + 1, e - eq - 1);
-            }
-            out.replace(commas[2], i - commas[2], parts);
-        }
-        pos = open + 1;
+        lists.push_back(ports);
     }
-    return out;
+    return lists;
 }
 
-// Text position of the `{` opening the kernel function's body (the text may start with the source's
-// macros): `<kernel>(` not inside an identifier, its matching `)`, then `{`.
-static size_t kernelBodyOpen(const std::string &out, const std::string &kernel) {
-    for (size_t k = out.find(kernel + "("); k != std::string::npos; k = out.find(kernel + "(", k + 1)) {
-        if (k > 0 && (std::isalnum((unsigned char)out[k - 1]) || out[k - 1] == '_'))
-            continue;
-        int depth = 0;
-        size_t i = k + kernel.size();
-        for (; i < out.size(); ++i) {
-            if (out[i] == '(')
-                depth++;
-            else if (out[i] == ')' && --depth == 0)
-                break;
-        }
-        size_t b = i < out.size() ? out.find_first_not_of(" \t\r\n", i + 1) : std::string::npos;
-        if (b != std::string::npos && out[b] == '{')
-            return b;
-    }
-    return std::string::npos;
-}
+static std::vector<std::vector<std::string>> s_blockIoUnitPorts;
+void setBlockIoUnitPorts(std::vector<std::vector<std::string>> lists) { s_blockIoUnitPorts = std::move(lists); }
 
 static std::string resolveBlockIoBuiltins(const std::string &body, const std::string &kernel, int coreRowBase,
                                           int coreColBase) {
-    std::string out = dropBlockOptions(dropBlockOptions(body, "aie::load_buffer("), "aie::store_buffer(");
-    auto replaceAll = [&out](const std::string &from, const std::string &to) {
-        for (size_t pos = 0; (pos = out.find(from, pos)) != std::string::npos; pos += to.size())
-            out.replace(pos, from.size(), to);
-    };
-    auto portArg = [&out](size_t argStart, size_t end) {
-        std::string port = out.substr(argStart, end - argStart);
-        while (!port.empty() && std::isspace((unsigned char)port.front()))
-            port.erase(0, 1);
-        while (!port.empty() && std::isspace((unsigned char)port.back()))
-            port.pop_back();
-        return port;
-    };
-    // A dataflow plan's kernel (dmaphop_dataflow_plan.md) passes every block call the port's cursor as a
-    // LOCAL copy (aiehlc_cursor_local, declared at the top of the body) -- its counts then stay in registers
-    // across the kernel's loops -- and release / commit get the port's descriptor and cursor too, which is
-    // how aie_block_io_plan.h tells a shared operand's call from a window's. Without a plan the calls stay
-    // as they were (a build without a plan is byte-identical).
-    const bool plan = dfplan::activePlan().present;
-    std::vector<std::string> ports;
-    auto cursor = [&](const std::string &port) {
-        if (!plan)
-            return convautotile::blockCurVar(kernel, port);
-        if (std::find(ports.begin(), ports.end(), port) == ports.end())
-            ports.push_back(port);
-        return "aiehlc_lc_" + convautotile::blockIoKey(kernel, port) + ".c";
-    };
-    for (const char *fn : {"load_buffer", "store_buffer"}) {
-        const std::string from = std::string("aie::") + fn + "(";
-        for (size_t pos = 0; (pos = out.find(from, pos)) != std::string::npos;) {
-            size_t argStart = pos + from.size();
-            size_t comma = out.find(',', argStart);
-            if (comma == std::string::npos)
-                break;
-            std::string port = portArg(argStart, comma);
-            std::string to = std::string("aiehlc_") + fn + "(" + port + ", " +
-                             convautotile::blockDescVar(kernel, port) + ", " + cursor(port) +
-                             ", aie::program_id(0), aie::program_id(1)";
-            out.replace(pos, comma - pos, to);
-            pos += to.size();
-        }
-    }
-    for (const char *fn : {"release", "commit"}) {
-        const std::string from = std::string("aie::") + fn + "(";
-        for (size_t pos = 0; (pos = out.find(from, pos)) != std::string::npos;) {
-            size_t argStart = pos + from.size(), close = out.find(')', argStart);
-            if (close == std::string::npos)
-                break;
-            std::string port = portArg(argStart, close), to = std::string("aiehlc_") + fn + "(" + port;
-            if (plan)
-                to += ", " + convautotile::blockDescVar(kernel, port) + ", " + cursor(port) +
-                      ", aie::program_id(0), aie::program_id(1)";
-            out.replace(pos, close - pos, to);
-            pos += to.size();
-        }
-    }
-    if (!ports.empty()) {
-        size_t open = kernelBodyOpen(out, kernel);
-        if (open != std::string::npos) {
-            // (program_id stays an inline get_coreid() read at each call: hoisting it -- and the per-core
-            // choices the plan runtime derives from it -- into locals measured ~4 % slower, from register
-            // pressure across the kernel's loops)
-            std::string decls;
-            for (auto &p : ports)
-                decls += "\n    aiehlc_cursor_local aiehlc_lc_" + convautotile::blockIoKey(kernel, p) + "(" +
-                         convautotile::blockCurVar(kernel, p) + ");";
-            out.insert(open + 1, decls);
-        }
-    }
-    if (coreRowBase >= 0)
-        replaceAll("aie::program_id(0)", "((int)(get_coreid() & 0x1F) - " + std::to_string(coreRowBase) + ")");
-    if (coreColBase >= 0)
-        replaceAll("aie::program_id(1)", "((int)(get_coreid() >> 16) - " + std::to_string(coreColBase) + ")");
-    return out;
+    convautotile::PhaseTimer pt("pipeline.blockIo");
+    return convautotile::resolveBlockIoText(body, kernel, coreRowBase, coreColBase, dfplan::activePlan().present,
+                                            s_blockIoUnitPorts);
 }
 
 // Kernel side of a plan with neighbour-shared operands (load_buffer {.share}): the block calls are bound to
@@ -392,12 +311,13 @@ static std::string resolveBlockIoBuiltins(const std::string &body, const std::st
 // operand o (share_args order, the index AIEHLC_PLAN_VIEW(o, pm) & co. take) by descriptor -- a compile-
 // time constant once inlined. A plan without shared operands only gets the include.
 static bool bindPlanSharedOperands(std::string &body, const std::string &kernel,
-                                   const std::vector<std::string> &portVarNames) {
+                                   const std::vector<std::string> &portVarNames, const std::string &planKernel) {
     const dfplan::DataflowPlan &plan = dfplan::activePlan();
     if (!plan.present)
         return true;
     const std::string inc = "#include \"aie_block_io.h\"\n";
-    const std::string planInc = "#include \"aiehlc_plan.h\" /* the dataflow plan's kernel side (constants) */\n";
+    const std::string planInc = "#include \"aiehlc_plan" + (planKernel.empty() ? std::string() : "_" + planKernel) +
+                                ".h\" /* the dataflow plan's kernel side (constants) */\n";
     const size_t at = body.find(inc);
     if (at == std::string::npos) {
         body.insert(0, planInc);
@@ -423,6 +343,30 @@ static bool bindPlanSharedOperands(std::string &body, const std::string &kernel,
         fn += "&d == &" + desc + " ? " + std::to_string(o) + " : ";
     }
     fn += "-1; } /* the plan's shared operands */\n";
+    // kept outputs (share = "out", aie_block_io_plan.h AIEHLC_PLAN_OUTS): output o in stream order
+    {
+        std::string outs;
+        int o = 0;
+        for (const dfplan::PlanStream &s : plan.streams) {
+            if (!dfplan::isOut(s))
+                continue;
+            if (s.arg < 0 || s.arg >= (int)portVarNames.size()) {
+                llvm::errs() << "[DataflowPlan] ERROR: kept output argument " << s.arg << ", the kernel has "
+                             << portVarNames.size() << " port(s)\n";
+                return false;
+            }
+            const std::string desc = convautotile::blockDescVar(kernel, portVarNames[s.arg]);
+            if (body.find("aiehlc_blk_desc " + desc + " ") == std::string::npos) {
+                llvm::errs() << "[DataflowPlan] ERROR: kept output " << portVarNames[s.arg]
+                             << " has no block descriptor in the kernel (is it stored with aie::store_buffer?)\n";
+                return false;
+            }
+            outs += "&d == &" + desc + " ? " + std::to_string(o++) + " : ";
+        }
+        if (o)
+            fn += "AIEHLC_PLAN_INLINE int aiehlc_plan_out(const aiehlc_blk_desc &d) { return " + outs +
+                  "-1; } /* the plan's kept outputs */\n";
+    }
     size_t last = std::string::npos;
     for (size_t p = body.find("static const aiehlc_blk_desc "); p != std::string::npos;
          p = body.find("static const aiehlc_blk_desc ", p + 1))
@@ -512,10 +456,57 @@ static void publishControlPlacement(mlir::ModuleOp module, const ControlShimPlac
     module->setAttr("routing.control_plan_mm2s_ch", b.getI64IntegerAttr(p.mm2sCh));
     module->setAttr("routing.control_plan_s2mm_ch", b.getI64IntegerAttr(p.s2mmCh));
     module->setAttr("routing.control_plan_exclusive", b.getI64IntegerAttr(p.exclusive ? 1 : 0));
+    if (p.lane != 0) // only the second lane is published: the default layout's IR stays as it was
+        module->setAttr("routing.control_plan_lane", b.getI64IntegerAttr(p.lane));
+}
+
+// -O1 and up (routing.opt_level, aiehlc.sh -O<n>): how each launch reaches the shim BDs. Every launch re-arms the
+// shim side of the data movement: a persistent plan moves only a BD's address (2 words) and starts the channel
+// (1); any other kernel writes each BD whole (9), enables and starts the channel (2). Over MMIO a word is one
+// non-posted register write (~0.372 us, doc/performance/register_write_cost.md). Through the runtime's shim-row
+// control packets (__Runtime_ctrl_shim_bd_begin / _commit) a launch measured ~790 us more than MMIO on a
+// persistent plan (gemm_plan 4 x 4, palmyra-23, 2026-12-02: 1.412 -> 7.724 ms per 8 launches, GOLDEN PASS both;
+// simpleeltwise_add_plan 0.458 -> 8.142 ms) -- the ~20 us of the resnet engine's own control path
+// (resnet_aie_engine.md) is not what this path costs. The model uses the measured fixed cost, so it picks control
+// packets only when they are possible (the control plane reserved, a spare column for the spine, at most
+// RT_RES_SHIMROW_MAX_COLS shim columns) AND the MMIO words of a launch cost more than that.
+struct LaunchControlCost {
+    double mmioUs = 0, ctrlUs = 0;
+    int64_t words = 0, streams = 0;
+};
+static LaunchControlCost launchControlCost(mlir::ModuleOp module, int meshCols) {
+    constexpr double kMmioUsPerWrite = 0.372, kCtrlFixedUs = 790.0, kCtrlUsPerWord = 0.05; // (measured, see above)
+    auto pk = module->getAttrOfType<mlir::IntegerAttr>("routing.persistent_kernel");
+    const bool persistent = pk && pk.getInt() != 0;
+    int64_t tensors = 0;
+    module.walk([&](routing::createscheduletensor) { tensors++; });
+    LaunchControlCost c;
+    c.streams = tensors * std::max(meshCols, 1); // a shim stream per tensor and mesh column (an upper bound)
+    c.words = c.streams * (persistent ? 2 + 1 : 9 + 2);
+    c.mmioUs = c.words * kMmioUsPerWrite;
+    c.ctrlUs = kCtrlFixedUs + c.words * kCtrlUsPerWord;
+    return c;
+}
+
+// #pragma control_plan_spine_east: the control column is the partition's last column and the mesh is west of it;
+// the control plane is on the second lane of that column (MM2S ch1 / S2MM ch1, the second vertical port pair), so a
+// partition whose mesh is east of the same column can use it too (two instances as mesh | spine | mesh).
+static bool spineEastRequested(mlir::ModuleOp module, bool reserveControlPlane, bool spare, bool shimBd, bool &ok) {
+    auto a = module->getAttrOfType<mlir::IntegerAttr>("routing.control_plan_spine_east");
+    ok = true;
+    if (!a || a.getInt() == 0)
+        return false;
+    if (reserveControlPlane && spare && !shimBd)
+        return true;
+    llvm::errs() << "[TilingLinalg] ERROR: #pragma control_plan_spine_east needs #pragma "
+                    "control_plan_op_control_packet and a partition with one spare column east of the mesh, and "
+                    "excludes #pragma control_plan_shim_bd_ctrl (the second control lane owns that channel).\n";
+    ok = false;
+    return false;
 }
 
 static bool planControlColumn(mlir::ModuleOp module, bool reserveControlPlane, int relStartCol, int relEndCol,
-                              int meshCols, ControlShimPlacement &placement, int &dataStartCol) {
+                              int meshCols, ControlShimPlacement &placement, int &dataStartCol, int &dataEndCol) {
     auto forceAttr = module->getAttrOfType<mlir::IntegerAttr>("routing.control_plan_dedicated_shim");
     bool force = forceAttr && forceAttr.getInt() != 0;
     int partCols = relStartCol < 0 ? 0 : relEndCol - relStartCol + 1;
@@ -533,6 +524,29 @@ static bool planControlColumn(mlir::ModuleOp module, bool reserveControlPlane, i
     }
     auto shimBdAttr = module->getAttrOfType<mlir::IntegerAttr>("routing.control_plan_shim_bd_ctrl");
     bool shimBd = shimBdAttr && shimBdAttr.getInt() != 0;
+    bool spineEastOk = true;
+    const bool spineEast = spineEastRequested(module, reserveControlPlane, spare, shimBd, spineEastOk);
+    if (!spineEastOk)
+        return false;
+    auto optAttr = module->getAttrOfType<mlir::IntegerAttr>("routing.opt_level");
+    if (optAttr && optAttr.getInt() >= 1 && !shimBd) { // -O1+: the compiler chooses (an explicit pragma wins)
+        const bool feasible = reserveControlPlane && spare && !spineEast && meshCols <= RT_RES_SHIMROW_MAX_COLS;
+        const LaunchControlCost c = launchControlCost(module, meshCols);
+        shimBd = feasible && c.ctrlUs < c.mmioUs;
+        std::cout << "[TilingLinalg] -O" << optAttr.getInt() << " launch control: ~" << c.words
+                  << " shim words per launch (" << c.streams << " streams): MMIO ~" << (int)(c.mmioUs + 0.5)
+                  << " us, control packets ~" << (int)(c.ctrlUs + 0.5) << " us"
+                  << (feasible
+                          ? std::string()
+                          : std::string(" (not possible here: ") +
+                                (!reserveControlPlane ? "no control plane -- #pragma control_plan_op_control_packet"
+                                 : !spare             ? "no spare column for the control spine"
+                                 : spineEast
+                                     ? "control_plan_spine_east: no shim-row channel on lane 1"
+                                     : "more than " + std::to_string(RT_RES_SHIMROW_MAX_COLS) + " shim columns") +
+                                ")")
+                  << " -> " << (shimBd ? "control packets" : "MMIO") << std::endl;
+    }
     mlir::OpBuilder b(module.getContext());
     module->setAttr("routing.control_plan_shim_bd_ctrl", b.getI64IntegerAttr(0));
     if (shimBd && (!reserveControlPlane || !spare || meshCols > RT_RES_SHIMROW_MAX_COLS)) {
@@ -551,6 +565,18 @@ static bool planControlColumn(mlir::ModuleOp module, bool reserveControlPlane, i
     }
     if (!reserveControlPlane || !spare)
         return true;
+    if (spineEast) {
+        placement.lane = RT_RES_LANE_WEST; // the mesh is west of the spine
+        placement.col = relEndCol;
+        placement.mm2sCh = placement.s2mmCh = RT_RES_LANE_CH(placement.lane);
+        placement.exclusive = true;
+        dataEndCol = relEndCol - 1;
+        publishControlPlacement(module, placement);
+        std::cout << "[TilingLinalg] control plane: dedicated shim col " << placement.col << " east of the mesh, lane "
+                  << placement.lane << " (MM2S ch" << placement.mm2sCh << " / S2MM ch" << placement.s2mmCh
+                  << "); data plane uses cols [" << dataStartCol << "," << dataEndCol << "]" << std::endl;
+        return true;
+    }
     placement.col = relStartCol;
     placement.mm2sCh = 0;
     placement.s2mmCh = 0;
@@ -565,11 +591,32 @@ static bool planControlColumn(mlir::ModuleOp module, bool reserveControlPlane, i
     return true;
 }
 
-static void finalizeControlPlacement(mlir::ModuleOp module, const std::shared_ptr<ResourceMgr> &rm, int dataStartCol,
+// The dataflow plan's shim channels are not DataIO in the ResourceMgr (the plan replaced the generated flows),
+// so findFreeControlChannels cannot see them: a pick is refused when the plan streams from (MM2S) or into
+// (S2MM) that shim channel. Without this the control plane took MM2S ch1 of the plan's column 0.
+static bool planUsesShimChannel(int col, const ControlShimPlacement &p) {
+    for (const dfplan::PlanRoute &r : dfplan::activePlan().routes) {
+        if (r.srcShim && r.src.row == 0 && r.src.col == col && r.srcCh == p.mm2sCh)
+            return true;
+        for (const auto &[t, ch] : r.dsts)
+            if (t.row == 0 && t.col == col && ch == p.s2mmCh)
+                return true;
+    }
+    return false;
+}
+
+// false: the only channel left for the control plane is one the dataflow plan streams on (a build error).
+static bool finalizeControlPlacement(mlir::ModuleOp module, const std::shared_ptr<ResourceMgr> &rm, int dataStartCol,
                                      ControlShimPlacement &placement) {
     if (placement.col < 0) {
         int col = dataStartCol < 0 ? 0 : dataStartCol;
-        if (auto pick = rm->findFreeControlChannels(col)) {
+        auto pick = rm->findFreeControlChannels(col);
+        if (pick && planUsesShimChannel(col, *pick)) {
+            std::cout << "[TilingLinalg] control plane: free shim channels on col " << col << " (MM2S ch"
+                      << pick->mm2sCh << " / S2MM ch" << pick->s2mmCh << ") are used by the dataflow plan" << std::endl;
+            pick.reset();
+        }
+        if (pick) {
             placement = *pick;
             std::cout << "[TilingLinalg] control plane: free shim channels on col " << col << " (MM2S ch"
                       << placement.mm2sCh << " / S2MM ch" << placement.s2mmCh << ")" << std::endl;
@@ -578,6 +625,19 @@ static void finalizeControlPlacement(mlir::ModuleOp module, const std::shared_pt
             placement.mm2sCh = 0;
             placement.s2mmCh = 0;
             placement.exclusive = false;
+            // Time-sharing means the control plane owns the channel during load / launch and the data plane
+            // after it. A plan stream on that channel is armed by the plan setup and runs across launches,
+            // so the two cannot take turns: on the board every input shim ends in wait_io TIMEOUT.
+            if (planUsesShimChannel(col, placement)) {
+                llvm::errs() << "[TilingLinalg] ERROR: the control plane has no shim channel of its own: on col "
+                             << col << " the dataflow plan streams on the channels a control pick would use, and "
+                             << "time-sharing MM2S ch0 / S2MM ch0 with a plan stream hangs on the board "
+                             << "(wait_io TIMEOUT on every column).\n"
+                             << "  hint: give the partition one spare column for the control spine "
+                             << "(device.partition one column wider than the mesh, e.g. {start - 1, end}), "
+                             << "or drop #pragma control_plan_op_control_packet.\n";
+                return false;
+            }
             llvm::errs() << "[TilingLinalg] WARNING: no free shim MM2S/S2MM pair for the control plane; "
                             "time-sharing col "
                          << col << " channel 0 with the data plane (control usable only during load/launch). "
@@ -585,30 +645,190 @@ static void finalizeControlPlacement(mlir::ModuleOp module, const std::shared_pt
         }
     }
     publishControlPlacement(module, placement);
+    return true;
 }
 
+// ---- AIEHLC_DMAPHOP_IR_IN with the control-packet plane ----------------------
+// What an edited dmaphop module's flows take that the control plane could hold: shim DMA channels (a
+// create_hop from / to a port on a shim tile: MM2S / S2MM, direction_channel), tile columns, packet ids.
+struct DmaphopEdgeUse {
+    std::string what; // "shim MM2S", "shim S2MM", "tile", "pkt id"
+    int col, ch;      // (tile: ch = row; pkt id: col = -1, ch = the id)
+    mlir::Operation *op;
+    bool operator<(const DmaphopEdgeUse &o) const { return std::tie(what, col, ch) < std::tie(o.what, o.col, o.ch); }
+};
+static std::vector<DmaphopEdgeUse> dmaphopEdgeUses(mlir::ModuleOp m) {
+    std::vector<DmaphopEdgeUse> v;
+    auto i64 = [](mlir::Operation *op, llvm::StringRef n) -> int {
+        auto a = op ? op->getAttrOfType<mlir::IntegerAttr>(n) : mlir::IntegerAttr();
+        return a ? (int)a.getInt() : -1;
+    };
+    m.walk([&](mlir::Operation *op) {
+        const llvm::StringRef name = op->getName().getStringRef();
+        if (name == "dmaphop.tile")
+            v.push_back({"tile", i64(op, "col"), i64(op, "row"), op});
+        if (name == "dmaphop.port" && i64(op, "dmapktid") >= 0)
+            v.push_back({"pkt id", -1, i64(op, "dmapktid"), op});
+        if (name != "dmaphop.create_hop" || op->getNumOperands() < 2)
+            return;
+        for (unsigned k = 0; k < 2; k++) {
+            mlir::Operation *port = op->getOperand(k).getDefiningOp();
+            mlir::Operation *tile = port && port->getNumOperands() ? port->getOperand(0).getDefiningOp() : nullptr;
+            auto type = tile ? tile->getAttrOfType<mlir::StringAttr>("tiletype") : mlir::StringAttr();
+            if (type && type.getValue() == "shim") // the hop's source on a shim: MM2S; its destination: S2MM
+                v.push_back({k == 0 ? "shim MM2S" : "shim S2MM", i64(tile, "col"),
+                             std::max(0, i64(port, "direction_channel")), op});
+        }
+    });
+    return v;
+}
+static std::string lineOf(mlir::Operation *op) {
+    if (auto f = mlir::dyn_cast<mlir::FileLineColLoc>(op->getLoc()))
+        return f.getFilename().str() + ":" + std::to_string(f.getLine());
+    return "?";
+}
+// An edited dmaphop module (AIEHLC_DMAPHOP_IR_IN) with the control-packet plane on: what the edit uses that the
+// generated module did not must stay clear of the control plane, now that its placement is final -- its shim
+// channels (MM2S ch / S2MM ch of the control column when it owns them; ch 1 too with shim-row BD control), the
+// control column when it is a dedicated one (the data plane is confined to [dataStartCol, relEndCol]), and the
+// reserved packet ids. A time-shared control channel (no free pair: ch 0 shared during load / launch) admits no
+// new use. The plan's routes are checked the same way. false: refused, each collision printed with its line.
+static bool checkEditedDmaphopControl(mlir::ModuleOp generated, mlir::ModuleOp edited, const ControlShimPlacement &cp,
+                                      int dataStartCol, int relEndCol, rt_res_gen gen) {
+    std::set<DmaphopEdgeUse> had;
+    for (const DmaphopEdgeUse &u : dmaphopEdgeUses(generated))
+        had.insert(u);
+    const uint32_t pktMask = __Runtime_res_reserved_pktid_mask(gen);
+    auto ctrlChannel = [&](bool mm2s, int col, int ch) -> const char * {
+        if (col != cp.col)
+            return nullptr;
+        if (ch == (mm2s ? cp.mm2sCh : cp.s2mmCh))
+            return cp.exclusive ? "the control plane's own shim channel"
+                                : "the shim channel the control plane "
+                                  "time-shares during load / launch";
+        if (cp.exclusive && cp.shimRow && ch == 1)
+            return "the shim-row BD control channel";
+        return nullptr;
+    };
+    unsigned bad = 0;
+    auto refuse = [&](const std::string &where, const std::string &msg) {
+        llvm::errs() << "[TilingLinalg] ERROR: AIEHLC_DMAPHOP_IR_IN (" << where << "): " << msg << "\n";
+        bad++;
+    };
+    for (const DmaphopEdgeUse &u : dmaphopEdgeUses(edited)) {
+        if (had.count(u))
+            continue; // the generated data plane used it too: the control plane was placed around it
+        const std::string at = lineOf(u.op);
+        if (u.what == "pkt id" && u.ch < 32 && (pktMask >> u.ch & 1))
+            refuse(at, "packet id " + std::to_string(u.ch) + " is reserved for the control plane");
+        else if (u.what == "tile" && dataStartCol >= 0 && (u.col < dataStartCol || u.col > relEndCol))
+            refuse(at, "tile(" + std::to_string(u.col) + "," + std::to_string(u.ch) +
+                           ") is outside the data plane's "
+                           "columns [" +
+                           std::to_string(dataStartCol) + "," + std::to_string(relEndCol) +
+                           "] (the control plane holds column " + std::to_string(cp.col) + ")");
+        else if (u.what != "tile" && u.what != "pkt id")
+            if (const char *why = ctrlChannel(u.what == "shim MM2S", u.col, u.ch))
+                refuse(at, u.what + " ch " + std::to_string(u.ch) + " of shim column " + std::to_string(u.col) +
+                               " is " + why);
+    }
+    for (const dfplan::PlanRoute &r : dfplan::activePlan().routes) {
+        if (r.srcShim && r.src.row == 0)
+            if (const char *why = ctrlChannel(true, r.src.col, r.srcCh); why && cp.exclusive)
+                refuse("dataflow plan route", "MM2S ch " + std::to_string(r.srcCh) + " of shim column " +
+                                                  std::to_string(r.src.col) + " is " + why);
+        for (const auto &[t, ch] : r.dsts)
+            if (t.row == 0)
+                if (const char *why = ctrlChannel(false, t.col, ch); why && cp.exclusive)
+                    refuse("dataflow plan route",
+                           "S2MM ch " + std::to_string(ch) + " of shim column " + std::to_string(t.col) + " is " + why);
+    }
+    llvm::outs() << "[TilingLinalg] AIEHLC_DMAPHOP_IR_IN with the control plane (shim col " << cp.col << ", MM2S ch "
+                 << cp.mm2sCh << " / S2MM ch " << cp.s2mmCh << (cp.exclusive ? ", own" : ", time-shared")
+                 << "): " << (bad ? std::to_string(bad) + " collision(s), refused" : std::string("no collision"))
+                 << "\n";
+    return bad == 0;
+}
+
+// The file dumpPipelineIRToFile wrote last (empty when the last dump failed): what keepLevelIR copies.
+static std::string g_lastIRDump;
+
 static void dumpPipelineIRToFile(mlir::ModuleOp module, const std::string &dir, int stage, const std::string &passName) {
+    g_lastIRDump.clear();
     if (dir.empty())
         return;
     std::string filename = dir + "/" + std::to_string(stage) + "_" + passName + ".mlir";
-    std::error_code ec;
-    llvm::raw_fd_ostream os(filename, ec, llvm::sys::fs::OF_None);
-    if (ec) {
-        llvm::errs() << "Failed to write IR to " << filename << ": " << ec.message() << "\n";
-        return;
+    {
+        std::error_code ec;
+        llvm::raw_fd_ostream os(filename, ec, llvm::sys::fs::OF_None);
+        if (ec) {
+            llvm::errs() << "Failed to write IR to " << filename << ": " << ec.message() << "\n";
+            return;
+        }
+        convautotile::PhaseTimer pt("pipeline.irDump");
+        module.print(os);
     }
-    module.print(os);
+    g_lastIRDump = filename;
     std::cout << "  IR -> " << filename << std::endl;
+}
+
+// Kept IR (script/README.md, "Kept IR and the IR guard"): the last IR of each level of one op's pipeline run, next to
+// the generated sources -- <aout>/ir/<level>.mlir for a single-kernel build, <aout>/ir/<op>/<level>.mlir for each
+// op of a multi-kernel program (the stage dumps under ./ir/ are overwritten by the next op). script/ci/ir_guard.sh
+// refuses a change of generated C that no kept IR shows. AIEHLC_KEEP_IR=0: not written.
+static const char *const kKeptLevels[] = {"routing",         "dmaphop",    "dfscheblueprint",
+                                          "dfschedule_host", "emitc_host", "dfschedule_kernel",
+                                          "emitc_kernel",    "routinghw",  "emitc_routing"};
+
+// <aout>/ir[/<op>] for the output directory <aout>/worklocal (any other directory: <dir>/ir[/<op>]); its stale
+// level files are removed. Empty: kept IR off.
+static std::string setupKeptIRDir(const std::string &outputDir, const std::string &op) {
+    const char *env = std::getenv("AIEHLC_KEEP_IR");
+    if ((env && std::string(env) == "0") || outputDir.empty())
+        return "";
+    std::string out = outputDir;
+    while (out.size() > 1 && out.back() == '/')
+        out.pop_back();
+    std::string dir = (llvm::sys::path::filename(out) == "worklocal" ? llvm::sys::path::parent_path(out).str() : out);
+    dir = (dir.empty() ? std::string("ir") : dir + "/ir") + (op.empty() ? "" : "/" + op);
+    if (std::error_code ec = llvm::sys::fs::create_directories(dir)) {
+        llvm::errs() << "[KeptIR] cannot create " << dir << ": " << ec.message() << "\n";
+        return "";
+    }
+    for (const char *level : kKeptLevels)
+        llvm::sys::fs::remove(dir + "/" + level + ".mlir");
+    return dir;
+}
+
+// Copies the dump just written (the module of `level` as it stands now) to <keepDir>/<level>.mlir; a later call
+// for the same level replaces it, so the file holds the level's last IR.
+static void keepLevelIR(const std::string &keepDir, const char *level) {
+    if (keepDir.empty() || g_lastIRDump.empty())
+        return;
+    const std::string to = keepDir + "/" + level + ".mlir";
+    if (std::error_code ec = llvm::sys::fs::copy_file(g_lastIRDump, to))
+        llvm::errs() << "[KeptIR] cannot copy " << g_lastIRDump << " to " << to << ": " << ec.message() << "\n";
 }
 
 static bool runPipelineSinglePass(MLIRContext &ctx, mlir::ModuleOp module, std::unique_ptr<mlir::Pass> pass,
                           const std::string &irDir, int &stage, const std::string &passName) {
     mlir::PassManager singlePm(&ctx);
     singlePm.addPass(std::move(pass));
+    static const bool timing = std::getenv("AIEHLC_PASS_TIMING") != nullptr;
+    auto t0 = std::chrono::steady_clock::now();
     if (failed(singlePm.run(module))) {
         llvm::errs() << "ERROR: " << passName << " failed!\n";
         return false;
     }
+    if (convautotile::phaseTimesEnabled()) {
+        const double now = convautotile::phaseNow();
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        convautotile::phaseAdd(("pass." + passName).c_str(), now - took, took);
+    }
+    if (timing)
+        llvm::errs() << "[pass-time] " << passName << " "
+                     << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()
+                     << " ms\n";
     dumpPipelineIRToFile(module, irDir, stage, passName);
     stage++;
     return true;
@@ -695,6 +915,22 @@ static void attachTensorRoutingInfo(OpBuilder &builder, ArrayRef<routing::create
             llvm::outs() << "[TilingLinalg] tensor_" << i << " layout_transform=" << split.layoutTransform << "\n";
         }
     }
+    // mtchain: a tensor the host allocated with __Runtime_AllocMemTile stays in the
+    // MemTile; DmapToDmaphop turns its shim-ended paths into MemTile-ended ones.
+    for (unsigned i = 0; i < tensors.size() && i < decls.size(); ++i) {
+        if (tensors[i].residentMt.empty())
+            continue;
+        decls[i]->setAttr("resident_mt", builder.getStringAttr(tensors[i].residentMt));
+        llvm::outs() << "[TilingLinalg] tensor_" << i << " resident_mt=" << tensors[i].residentMt << "\n";
+        if (!tensors[i].mtView.empty()) {
+            // M1.3.2.1.2: the MemTile MM2S BD of this port is the view (FlowTransfer reads mt_view_<arg>)
+            decls[i]->setAttr("mt_view", builder.getStringAttr(tensors[i].mtView));
+            if (auto mod = decls[i]->getParentOfType<ModuleOp>())
+                mod->setAttr("aiehlc.mt_view_" + std::to_string(i), builder.getStringAttr(tensors[i].mtView));
+            llvm::outs() << "[TilingLinalg] tensor_" << i << " mt_view=" << tensors[i].mtView << "\n";
+        }
+    }
+    CoreMemAllocator::setKeepTopReserve(false); // set below by a #pragma aie_layout port
     for (unsigned i = 0; i < tensors.size() && i < decls.size(); ++i) {
         const auto &sd = tensors[i].shimDma;
         routing::createscheduletensor decl = decls[i];
@@ -715,8 +951,31 @@ static void attachTensorRoutingInfo(OpBuilder &builder, ArrayRef<routing::create
             decl.setKernelBlockAttr(routing::KernelBlockAttr::get(ctx, kb.tensorShape, kb.shape, kb.roundsI, kb.roundsJ,
                                                                   kb.stepI, kb.stepJ, kb.resident, kb.tileR, kb.tileC));
             llvm::outs() << "[TilingLinalg] tensor_" << i << " kernel_block=" << decl.getKernelBlockAttr() << "\n";
+            if (!kb.layoutExtents.empty()) { // #pragma aie_layout: the tensor's addresses in the caller's buffer
+                CoreMemAllocator::setKeepTopReserve(true);
+                decl->setAttr(routing::kScheduleTensorLayoutAttr,
+                              routing::TensorLayoutAttr::get(ctx, kb.layoutOffset,
+                                                             mlir::DenseI64ArrayAttr::get(ctx, kb.layoutExtents),
+                                                             mlir::DenseI64ArrayAttr::get(ctx, kb.layoutStrides),
+                                                             mlir::DenseI64ArrayAttr::get(ctx, kb.baseP0),
+                                                             mlir::DenseI64ArrayAttr::get(ctx, kb.baseP1)));
+                llvm::outs() << "[TilingLinalg] tensor_" << i << " tensor_layout="
+                             << decl->getAttr(routing::kScheduleTensorLayoutAttr) << "\n";
+            }
             if (kb.align > 32) // {.align = N}: the port's core buffers N-aligned (flowtransfer_kernel)
                 decl->setAttr(routing::kScheduleBlockAlignAttr, builder.getI64IntegerAttr(kb.align));
+            if (kb.planSlots > 2) // {.depth = 3 | 4} on a plan-fed input: the plan's copy slots (plansynth)
+                decl->setAttr("plan_slots", builder.getI64IntegerAttr(kb.planSlots));
+            if (kb.headerAt >= 0) { // {.header = true}: the launch header (plansynth -> aiehlc_plan.h)
+                decl->setAttr(routing::kDeclLaunchHeaderAttr,
+                              mlir::DenseI64ArrayAttr::get(ctx, {kb.headerAt, (int64_t)std::max(kb.modes, 1)}));
+                llvm::outs() << "[TilingLinalg] tensor_" << i << " launch_header at byte " << kb.headerAt << ", "
+                             << std::max(kb.modes, 1) << " mode(s)\n";
+            }
+            if (kb.via) { // {.via = aie::io::plio | gmio}: PL data movers or the shim DMA (planplio.cpp)
+                decl->setAttr("io", builder.getStringAttr(kb.via == 2 ? "plio" : "gmio"));
+                llvm::outs() << "[TilingLinalg] tensor_" << i << " io = " << (kb.via == 2 ? "plio" : "gmio") << "\n";
+            }
             // load_buffer {.share / .stage / .ring / .keep} -> routing-level dataflow intent; a .stage without
             // .share plans a per-core stream (share = "none", with the core's block origin)
             if (kb.share || kb.stage) {
@@ -885,8 +1144,9 @@ static bool readIROverride(mlir::MLIRContext &ctx, mlir::ModuleOp module, const 
     // the routing IR is dumped and again after re-entry), so a dump that carries
     // it is not an edit: compare without it.
     auto stripDerivedAttrs = [](mlir::ModuleOp m) {
-        for (const char *k : {"routing.control_plan_shim_col", "routing.control_plan_mm2s_ch",
-                              "routing.control_plan_s2mm_ch", "routing.control_plan_exclusive"})
+        for (const char *k :
+             {"routing.control_plan_shim_col", "routing.control_plan_mm2s_ch", "routing.control_plan_s2mm_ch",
+              "routing.control_plan_exclusive", "routing.control_plan_lane"})
             m->removeAttr(k);
     };
     std::string before, after;
@@ -899,7 +1159,7 @@ static bool readIROverride(mlir::MLIRContext &ctx, mlir::ModuleOp module, const 
     module->setAttrs(in.get()->getAttrDictionary());
     module.getBody()->getOperations().clear();
     module.getBody()->getOperations().splice(module.getBody()->end(), in.get().getBody()->getOperations());
-    size_t planOps = 0;
+    size_t planOps = 0, externs = 0;
     {
         // A dataflow plan (dmaphop.plan*) is an addition, not an edit of the
         // generated flows: compare without it, so "identical" still means the
@@ -912,6 +1172,16 @@ static bool readIROverride(mlir::MLIRContext &ctx, mlir::ModuleOp module, const 
         });
         planOps = planOpsList.size();
         for (auto *op : planOpsList)
+            op->erase();
+        // declared external calls (routing / dmaphop .extern_decl / .extern_call, upperextern.h) are additions too
+        llvm::SmallVector<mlir::Operation *> externOps;
+        noPlan->walk([&](mlir::Operation *op) {
+            const llvm::StringRef n = op->getName().getStringRef();
+            if (n.ends_with(".extern_decl") || n.ends_with(".extern_call"))
+                externOps.push_back(op);
+        });
+        externs = externOps.size();
+        for (auto *op : externOps)
             op->erase();
         // the plan as paths (#dmaphop.stream create_path + its hops) and the tags collectDataflowPlan puts on the
         // generated flows it replaces are the plan too
@@ -944,25 +1214,97 @@ static bool readIROverride(mlir::MLIRContext &ctx, mlir::ModuleOp module, const 
     llvm::outs() << "[TilingLinalg] IR read from " << path << " (" << envName << "): "
                  << (differ ? std::to_string(differ) + " line(s) differ from the generated IR"
                             : std::string("identical to the generated IR"))
-                 << (planOps ? " + " + std::to_string(planOps) + " dataflow plan op(s)" : std::string()) << "\n";
+                 << (planOps ? " + " + std::to_string(planOps) + " dataflow plan op(s)" : std::string())
+                 << (externs ? " + " + std::to_string(externs) + " extern op(s)" : std::string()) << "\n";
+    return true;
+}
+
+// Whole dfschedule host module re-entry (AIEHLC_DFSCHEDULE_IR_IN, tutorial/understandcompiler/irreentry.md): the
+// module after DfscheduleExternPass (ir/dfschedule/NN_DfscheduleExternPass.mlir, `{kernel}` = the kernel name)
+// replaces the generated one; everything below (DfscheduleToApiPass ... host.cc) reads it. An edit is checked
+// before it is taken: its BDs / locks / channels against the compiler's program (checkEditedResources), then
+// the extern pass's checks on the whole edited module. A refusal names the file line. No env: nothing runs.
+// A lowered override region for the kernel (program/programlowered.h: routing.run / launch / tape, dmaphop.plan*)
+// is taken the same way, with the same checks; its ops name the line of the IR file the region is in.
+static bool readDfscheduleHostIR(mlir::ModuleOp hostModule, const std::string &kernelName,
+                                 const std::string &hostFuncSuffix, const std::string &target) {
+    mlir::OwningOpRef<mlir::ModuleOp> generated;
+    size_t differ = 0;
+    std::string why, tag = "AIEHLC_DFSCHEDULE_IR_IN";
+    program::lowered::Region region;
+    if (program::lowered::find(kernelName, region)) {
+        tag = "lowered region of " + region.via + " (" + region.at + ")";
+        if (const char *e = std::getenv("AIEHLC_DFSCHEDULE_IR_IN"); e && *e) {
+            llvm::errs() << "[DfscheduleIR] ERROR: kernel " << kernelName << ": both AIEHLC_DFSCHEDULE_IR_IN and the "
+                         << tag << " give its host module; keep one\n";
+            return false;
+        }
+        mlir::OwningOpRef<mlir::ModuleOp> in = program::lowered::parse(hostModule.getContext(), region, why);
+        if (!in) {
+            llvm::errs() << "[DfscheduleIR] ERROR: " << why << "\n";
+            return false;
+        }
+        dfplan::takeWholeModule(hostModule, std::move(in), tag, tag, generated, differ);
+    } else if (!dfplan::readWholeModule(hostModule, kernelName, "AIEHLC_DFSCHEDULE_IR_IN", generated, differ, why)) {
+        llvm::errs() << "[DfscheduleIR] ERROR: " << why << "\n";
+        return false;
+    }
+    if (!generated)
+        return true;
+    unsigned changed = 0;
+    const unsigned collisions = checkEditedResources(*generated, hostModule, target, changed);
+    const bool plan = dfplan::activePlan().present, persistent = plan && dfplan::activePlan().persistentGoLock >= 0;
+    const bool externOk = checkDfscheduleExterns(hostModule, plan, persistent, hostFuncSuffix, target);
+    llvm::outs() << "[DfscheduleIR] " << tag << ": " << changed << " op(s) with other BDs / locks / "
+                 << "channels than the generated ones, " << collisions << " collision(s) with the compiler's program"
+                 << (externOk ? "" : "; extern / register checks FAILED") << "\n";
+    if (collisions || !externOk) {
+        llvm::errs() << "[DfscheduleIR] ERROR: " << tag << " refused (the lines above)\n";
+        return false;
+    }
     return true;
 }
 
 // ---- dataflow plan (dmaphop.plan*): emission hooks --------------------------
 // The plan's kernel-side header (aiehlc_plan.h: shared-port loads, constants). The DMA program itself
 // is dfschedule ops (materializeHostPlan / materializeKernelPlan), lowered by the API passes.
-static bool applyPlanToHost(mlir::ModuleOp, const std::string &outputDir) {
+static bool applyPlanToHost(mlir::ModuleOp, const std::string &outputDir, const std::string &kernel,
+                            bool appendMode) {
     const dfplan::DataflowPlan &plan = dfplan::activePlan();
     if (!plan.present)
         return true;
-    std::error_code ec;
-    llvm::raw_fd_ostream hdr(outputDir + "/aiehlc_plan.h", ec, llvm::sys::fs::OF_None);
-    if (ec) {
-        llvm::errs() << "[DataflowPlan] ERROR: cannot write aiehlc_plan.h: " << ec.message() << "\n";
-        return false;
+    auto put = [&](const std::string &name, const std::string &text, bool append) {
+        std::error_code ec;
+        llvm::raw_fd_ostream hdr(outputDir + "/" + name, ec,
+                                 append ? llvm::sys::fs::OF_Append : llvm::sys::fs::OF_None);
+        if (ec) {
+            llvm::errs() << "[DataflowPlan] ERROR: cannot write " << name << ": " << ec.message() << "\n";
+            return false;
+        }
+        hdr << text;
+        return true;
+    };
+    if (kernel.empty()) { // a single-kernel build: the one plan
+        if (!put("aiehlc_plan.h", dfplan::emitPlanHeader(plan), false))
+            return false;
+        llvm::outs() << "[DataflowPlan] aiehlc_plan.h written\n";
+        return true;
     }
-    hdr << dfplan::emitPlanHeader(plan);
-    llvm::outs() << "[DataflowPlan] aiehlc_plan.h written\n";
+    // A multi-kernel build: every kernel has its own plan. The kernel TU includes aiehlc_plan_<kernel>.h;
+    // aiehlc_plan.h (what the application includes) holds the host side of every kernel's plan,
+    // aiehlc_plan_arrange_<kernel>(); aiehlc_plan_<kernel>_undef.h takes the kernel-side names back
+    // (a kernel program holds several plans in one core translation unit).
+    if (!put("aiehlc_plan_" + kernel + ".h", dfplan::emitPlanHeader(plan, kernel), false) ||
+        !put("aiehlc_plan_" + kernel + "_undef.h", dfplan::emitPlanUndef(plan), false) ||
+        !put("aiehlc_plan.h",
+             (appendMode ? std::string()
+                         : std::string("/* aiehlc_plan.h -- generated: the host side of every kernel's "
+                                       "dataflow plan; do not edit. */\n")) +
+                 dfplan::emitPlanArrange(plan, kernel) + dfplan::emitPlanHostReadback(plan, kernel),
+             appendMode))
+        return false;
+    llvm::outs() << "[DataflowPlan] aiehlc_plan_" << kernel << ".h written (aiehlc_plan.h: aiehlc_plan_arrange_"
+                 << kernel << ")\n";
     return true;
 }
 
@@ -979,12 +1321,19 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     if (!readIROverride(ctx, module, userKernelFuncName, "AIEHLC_ROUTING_IR_IN"))
         return false;
     dfplan::activePlan() = dfplan::DataflowPlan(); // a plan belongs to one pipeline run
+    // a one-kernel source: this run is the whole program (several kernels: the driver owns the program)
+    if (!program::Context::get().active() && hostFuncSuffix.empty() && !appendMode && !userRewrittenSource.empty()) {
+        program::Context::get().reset();
+        program::Context::get().setActive(true);
+        program::Context::get().beginOp(userKernelFuncName.empty() ? "computekernel" : userKernelFuncName);
+    }
 
     // Extract partition bounds from createhwmesh op in the IR (if present)
     int partStartCol = -1, partEndCol = -1, partStartRow = -1, partEndRow = -1;
-    int meshCols = 0;
+    int meshCols = 0, meshRows = 0;
     module.walk([&](routing::createhwmesh meshOp) {
         meshCols = std::max<int>(meshCols, meshOp.getCol());
+        meshRows = std::max<int>(meshRows, meshOp.getRow());
         if (auto sc = meshOp.getStartCol())
             partStartCol = *sc;
         if (auto ec = meshOp.getEndCol())
@@ -995,11 +1344,27 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
             partEndRow = *er;
     });
 
+    // The router only routes inside the partition rows: a mesh row past partEndRow
+    // gets no path, and its flows would be dropped silently (cores starved -> hang).
+    if (partEndRow >= 0 && meshRows > 0) {
+        RoutingTopology probe(aieGen, "", -1, -1, -1, -1);
+        const int coreStartRow = (int)probe.getRM()->getrsc()->absTileRow(::TileType::Core, 0);
+        const int lastMeshRow = coreStartRow + meshRows - 1;
+        if (lastMeshRow > partEndRow) {
+            llvm::errs() << "[TilingLinalg] ERROR: the " << meshRows << "-row mesh needs core rows " << coreStartRow
+                         << ".." << lastMeshRow << " but the partition ends at row " << partEndRow
+                         << " (aieArray::partition({startCol, endCol, startRow, endRow}) -- raise endRow to "
+                         << lastMeshRow << ")\n";
+            return false;
+        }
+    }
+
     // Convert absolute partition columns to 0-based partition-relative columns.
     // XAie_SetupPartitionConfig handles the physical mapping, so the pipeline
     // should generate coordinates relative to the partition origin.
     // Only enable partition mode when both startCol and endCol are specified;
     // otherwise keep relStartCol = -1 so RoutingTopology skips setPartitionBounds.
+    // Routing works partition-relative; rebase the absolute NoC-shim column list.
     setResourcePartitionStartCol(partStartCol >= 0 && partEndCol >= 0 ? partStartCol : 0);
     int relStartCol = (partStartCol >= 0 && partEndCol >= 0) ? 0 : -1;
     int relEndCol = (partStartCol >= 0 && partEndCol >= 0) ? (partEndCol - partStartCol) : -1;
@@ -1012,9 +1377,9 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     dfplan::planPartitionStartCol() = partStartCol >= 0 ? partStartCol : 0;
 
     ControlShimPlacement ctrlPlacement;
-    int dataStartCol = relStartCol;
-    if (!planControlColumn(module, reserveControlPlane, relStartCol, relEndCol, meshCols, ctrlPlacement,
-                           dataStartCol))
+    int dataStartCol = relStartCol, dataEndCol = relEndCol;
+    if (!planControlColumn(module, reserveControlPlane, relStartCol, relEndCol, meshCols, ctrlPlacement, dataStartCol,
+                           dataEndCol))
         return false;
     auto reserveControl = [&](const std::shared_ptr<ResourceMgr> &rm) {
         if (!reserveControlPlane)
@@ -1023,7 +1388,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
         rm->reserveControlPlaneResources(resourceGen);
     };
 
-    RoutingTopology rtopology(aieGen, "", dataStartCol, relEndCol, partStartRow, partEndRow);
+    RoutingTopology rtopology(aieGen, "", dataStartCol, dataEndCol, partStartRow, partEndRow);
     reserveControl(rtopology.getRM());
 
     // Reset the shared core-memory allocator so each pipeline run allocates its
@@ -1055,10 +1420,29 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
         // Singleton not yet initialized on the first pipeline run; nothing to reset.
     }
 
-    std::string irDir = setupPipelineIRDir("dfschedule");
+    // AIEHLC_IR_PER_KERNEL=1: dump each kernel's stages to ir/dfschedule/<kernel>/
+    // (a multi-kernel source otherwise leaves only the last kernel's dumps).
+    const char *irPerKernel = std::getenv("AIEHLC_IR_PER_KERNEL");
+    bool perKernelIR = irPerKernel && *irPerKernel && std::string(irPerKernel) != "0" && !userKernelFuncName.empty();
+    std::string irDir = setupPipelineIRDir(perKernelIR ? "dfschedule/" + userKernelFuncName : "dfschedule");
     int stage = 0;
+    const std::string keepDir = setupKeptIRDir(outputDir, hostFuncSuffix); // aout/ir[/<op>]: the kept IR
 
     dumpPipelineIRToFile(module, irDir, stage++, "initial");
+    keepLevelIR(keepDir, "routing");
+    { // the board's PL movers / DDR regions (routing.resource at the top of the routing IR; planboard.cpp): read,
+      // then taken out of the module
+        std::string why;
+        if (!dfplan::readPlanBoard(module, userKernelFuncName, why)) {
+            llvm::errs() << "[DataflowPlan] ERROR: " << why << "\n";
+            return false;
+        }
+    }
+    // declared external calls of the routing / dmaphop IR (upperextern.h): out of the module before the lowering
+    // passes, kept in the level's dump (above for routing), placed and checked by DfscheduleExternPass
+    mlir::OwningOpRef<mlir::ModuleOp> upperExterns;
+    if (!upperextern::take(module, "routing", upperExterns))
+        return false;
 
     // ── IR-sourced builtin resolution (get_arg_per_round_size_in_dim) ──
     // Read the on-core per-round slice for each (tensor, dim) directly from the
@@ -1124,18 +1508,20 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     // from here. Phase 1 above still ran, keeping `rtopology` as a normal build
     // leaves it. The one consumer of that state is the control-plane placement,
     // which picks free shim channels around the data plane's: with the control
-    // plane on, only an unchanged file is accepted.
-    {
-        size_t dmaphopDiffer = 0;
-        if (!readIROverride(ctx, module, userKernelFuncName, "AIEHLC_DMAPHOP_IR_IN", &dmaphopDiffer))
-            return false;
-        if (dmaphopDiffer && reserveControlPlane) {
-            llvm::errs() << "[TilingLinalg] ERROR: AIEHLC_DMAPHOP_IR_IN: an edited dmaphop IR cannot be combined "
-                            "with the control-packet plane (its shim channels are chosen around the generated "
-                            "data plane); edit the routing IR or drop #pragma control_plan_op_control_packet\n";
-            return false;
-        }
-    }
+    // plane on, an edit is checked against the placement once it is final
+    // (checkEditedDmaphopControl, after finalizeControlPlacement below).
+    size_t dmaphopDiffer = 0;
+    mlir::OwningOpRef<mlir::ModuleOp> dmaphopGenerated; // (only with the env and the control plane)
+    if (const char *e = std::getenv("AIEHLC_DMAPHOP_IR_IN"); e && *e && reserveControlPlane)
+        dmaphopGenerated = cast<ModuleOp>(module->clone());
+    if (!readIROverride(ctx, module, userKernelFuncName, "AIEHLC_DMAPHOP_IR_IN", &dmaphopDiffer))
+        return false;
+    // a lowered region on a dmaphop.plan* op (program/programlowered.h): the kernel's host module, taken after
+    // DfscheduleExternPass (readDfscheduleHostIR); cleared here so that the passes below do not see it
+    if (!program::lowered::takeDmaphopRegions(module, userKernelFuncName))
+        return false;
+    if (!upperextern::take(module, "dmaphop", upperExterns))
+        return false;
     // Where mesh (0, 0) landed, for aie::program_id in the kernel body: the lowest
     // core tile row / column of the placement (columns are partition-relative).
     int coreRowBase = -1, coreColBase = -1;
@@ -1155,8 +1541,30 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     // read + validated here, the flows it replaces tagged; the plan_route ops stay
     // for the routing clone below (DmaphopToRoutinghwPass lowers them), the rest
     // are erased.
-    {
+    { // PLIO attributes first (planplio.cpp): a refused edit names its IR line before the plan synthesis
+      // trips over it (the facts are read again into the plan below: collectDataflowPlan starts a fresh one)
+        dfplan::DataflowPlan probe;
         std::string why;
+        if (!dfplan::readPlio(module, probe, why)) {
+            llvm::errs() << "[DataflowPlan] ERROR: " << why << "\n";
+            return false;
+        }
+    }
+    {
+        // a kept output stored by one mesh row only (kernel_trace fitPort owner_row): `routing.owner_row_<arg>`
+        auto &owners = convautotile::ownerRowPlans();
+        auto oit = owners.find(userKernelFuncName);
+        if (oit == owners.end() && owners.size() == 1)
+            oit = owners.begin();
+        if (oit != owners.end()) {
+            mlir::Builder ob(&ctx);
+            for (const auto &[arg, rr] : oit->second) {
+                module->setAttr("routing.owner_row_" + std::to_string(arg), ob.getI32IntegerAttr(rr.first));
+                module->setAttr("routing.owner_rows_" + std::to_string(arg), ob.getI32IntegerAttr(rr.second));
+            }
+        }
+        std::string why;
+        dfplan::synthArgNames() = portVarNames; // the port names a plan fact may name (AIEHLC_PLAN_CORNER)
         if (!dfplan::synthesizeDataflowPlan(module, why)) {
             llvm::errs() << "[DataflowPlan] ERROR: cannot synthesize the plan from the routing IR: " << why << "\n";
             return false;
@@ -1164,19 +1572,58 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     }
     // the dmaphop plan as synthesized / read in: the readback writes the plan the build ends with into it
     mlir::OwningOpRef<mlir::ModuleOp> planDmaphopSnapshot = cast<ModuleOp>(module->clone());
+    upperextern::restore(*planDmaphopSnapshot, "dmaphop", upperExterns ? *upperExterns : mlir::ModuleOp());
     // read + validated; its routes / streams become plan paths (#dmaphop.stream create_path + create_hop)
     const bool planOk =
         dfplan::collectDataflowPlan(module, dfplan::activePlan(), coreRowBase > 1 ? coreRowBase - 1 : 1);
     dumpPipelineIRToFile(module, irDir, stage++, "DataflowPlan");
     if (!planOk)
         return false;
-    if (reserveControlPlane)
-        finalizeControlPlacement(module, rtopology.getRM(), dataStartCol, ctrlPlacement);
+    // A plan with a kept output streams both directions of every core's DMA at full rate while the kernel computes:
+    // the windows' ping and pong buffers go in two different 16 KB banks (CoreMemAllocator::setPingPongBanks), the
+    // kernel's statics in a third, so the DMA on one buffer set never shares a bank with the kernel on the other.
+    {
+        const dfplan::DataflowPlan &pl = dfplan::activePlan();
+        const bool keptOut = pl.present && std::any_of(pl.streams.begin(), pl.streams.end(),
+                                                       [](const dfplan::PlanStream &s) { return dfplan::isOut(s); });
+        CoreMemAllocator::setPingPongBanks(keptOut);
+        if (keptOut)
+            llvm::outs() << "[DataflowPlan] kept output: window ping / pong buffers in separate core memory banks\n";
+    }
+    if (dfplan::activePlan().present) { // {.header = true}: the launch header (doc/design/launch_header.md)
+        dfplan::activePlan().argNames = portVarNames; // (collectDataflowPlan starts a fresh plan)
+        std::string why;
+        if (!dfplan::readLaunchHeader(module, dfplan::activePlan(), why)) {
+            llvm::errs() << "[DataflowPlan] ERROR: " << why << "\n";
+            return false;
+        }
+    }
+    { // PLIO (plan H11): io = "plio" | "gmio" on the routing tensors, routing.pl_channels on the module
+        std::string why;
+        if (!dfplan::readPlio(module, dfplan::activePlan(), why) ||
+            (dfplan::activePlan().present && !dfplan::checkPlioColumns(dfplan::activePlan(), why))) {
+            llvm::errs() << "[DataflowPlan] ERROR: " << why << "\n";
+            return false;
+        }
+    }
+    if (reserveControlPlane && !finalizeControlPlacement(module, rtopology.getRM(), dataStartCol, ctrlPlacement))
+        return false;
+    if (dmaphopDiffer && dmaphopGenerated &&
+        !checkEditedDmaphopControl(*dmaphopGenerated, module, ctrlPlacement, dataStartCol, relEndCol, resourceGen))
+        return false;
 
     // Generate provenance map JSON after dmaphop IR is available
     {
         auto provenancePass = std::make_unique<DmaphopProvenanceMapPass>(outputDir, partStartCol, aieGen);
-        runPipelineSinglePass(ctx, module, std::move(provenancePass), irDir, stage, "DmaphopProvenanceMapPass");
+        if (runPipelineSinglePass(ctx, module, std::move(provenancePass), irDir, stage, "DmaphopProvenanceMapPass"))
+            keepLevelIR(keepDir, "dmaphop");
+    }
+    if (upperExterns) { // the dmaphop IR kept with its declared external calls (taken out of `module` above)
+        mlir::OwningOpRef<mlir::ModuleOp> withExterns = cast<ModuleOp>(module->clone());
+        if (upperextern::restore(*withExterns, "dmaphop", *upperExterns)) {
+            dumpPipelineIRToFile(*withExterns, irDir, stage++, "DmaphopExtern");
+            keepLevelIR(keepDir, "dmaphop");
+        }
     }
 
     // Read the GEMM K-triple from the #routing.tiling op while the partitiontensor op is
@@ -1209,9 +1656,16 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     // Keep memref func args intact — routing lowering passes need the tensor
     // operands connected through bufferization.to_tensor. RoutingDeadArgPass
     // will strip unused args after lowering.
+    // Several kernels in one source (template instances, a kernel program): every kernel's routing is emitted
+    // as routing() into routing.cc and kept as routing_<kernel>() / unrouting_<kernel>() in
+    // routing_<kernel>.inc, which routing.cc includes (the routing.cc writer below); the program scope decides
+    // whether the launches switch between them (__Runtime_switch_routing, program/programroute.cpp). The
+    // aiednn branch's routing_<kernel>.cc per kernel + partition re-init per launch is the same function by
+    // the other route; one mechanism is kept.
+    const std::string routingName = "routing";
     for (auto func : routingDmaphopModule.getOps<mlir::func::FuncOp>()) {
         if (func.getName() == "main") {
-            func.setName("routing");
+            func.setName(routingName);
             // Insert XAie_DevInst* as arg 0
             auto devInstType = emitc::OpaqueType::get(&ctx, "XAie_DevInst");
             auto devInstPtrType = emitc::PointerType::get(devInstType);
@@ -1228,6 +1682,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     if (!runPipelineSinglePass(ctx, module, std::make_unique<DmaphopTodfscheblueprintPass>(), irDir, stage,
                        "DmaphopTodfscheblueprintPass"))
         return false;
+    keepLevelIR(keepDir, "dfscheblueprint");
     // the plan on the dfscheblueprint level: the whole plan, typed (streams on the shared tensors' declare_data,
     // routes + plan facts on the module; the assigned resources follow in the readback dump)
     dfplan::annotateBlueprint(module, dfplan::activePlan(), false);
@@ -1241,9 +1696,14 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
             llvm::errs() << "[DataflowPlan] ERROR: dfscheblueprint: " << why << "\n";
             return false;
         }
+        fromBlueprint.launchHeader = dfplan::activePlan().launchHeader; // (routing-level: not on the blueprint)
+        fromBlueprint.plio = dfplan::activePlan().plio;                 // (routing-level as well)
+        fromBlueprint.argNames = dfplan::activePlan().argNames;
+        fromBlueprint.pinned.at = dfplan::activePlan().pinned.at; // (the IR line a refused pin names)
         dfplan::activePlan() = std::move(fromBlueprint);
         // the blueprint dump of this stage shows the plan it carries (same stage number, rewritten)
         dumpPipelineIRToFile(module, irDir, stage - 1, "DmaphopTodfscheblueprintPass");
+        keepLevelIR(keepDir, "dfscheblueprint");
     }
     mlir::OwningOpRef<mlir::ModuleOp> planBlueprintSnapshot = cast<ModuleOp>(module->clone());
     mlir::OwningOpRef<mlir::ModuleOp> planHostSnapshot;
@@ -1316,6 +1776,17 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
                           << " B, AIEHLC_DM_MIN_STACK " << minStack << ")" << std::endl;
             }
         }
+        if (!fits && pinned && *pinned) {
+            // a pinned area start below 0x78000 (4 KB multiple from 0x71000, CoreMemAllocator) holds everything
+            // from there to the top, less the klog ring / statics (convautotile portBufferLimit, same rule)
+            const unsigned long base = std::strtoul(pinned, nullptr, 0);
+            if (base >= 0x71000 && base < 0x78000 && base % 0x1000 == 0 &&
+                totalBufferBytes <= (uint64_t)(0x80000 - base - 3072)) {
+                fits = true;
+                std::cout << "[TilingLinalg] Memory check: " << totalBufferBytes
+                          << " B fits the pinned buffer area from AIEHLC_DM_BUF_BASE=" << pinned << std::endl;
+            }
+        }
         if (!fits) {
             llvm::errs() << "[TilingLinalg] ERROR: Memory budget exceeded!\n"
                          << "  " << errMsg << "\n"
@@ -1372,14 +1843,13 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
     bool enableGroupWrites = grwAttr && grwAttr.getInt() != 0;
     bool enableKernelControl = ctrlAttr && ctrlAttr.getInt() != 0;
     if (enableGroupWrites || enableKernelControl) {
-        if (!runPipelineSinglePass(ctx, hostModule,
-                                   std::make_unique<mlir::GroupRegWritePass>(enableGroupWrites, enableKernelControl,
-                                                                             1, ctrlPlacement.s2mmCh, RT_RES_CTRL_BD_LO,
-                                                                             ctrlPlacement.mm2sCh,
-                                                                             ctrlPlacement.col < dataStartCol
-                                                                                 ? ctrlPlacement.col
-                                                                                 : -1),
-                                   irDir, stage, "GroupRegWritePass"))
+        if (!runPipelineSinglePass(
+                ctx, hostModule,
+                std::make_unique<mlir::GroupRegWritePass>(
+                    enableGroupWrites, enableKernelControl, 1, ctrlPlacement.s2mmCh,
+                    RT_RES_CTRL_BD_LO_LANE(ctrlPlacement.lane), ctrlPlacement.mm2sCh,
+                    ctrlPlacement.col < dataStartCol || ctrlPlacement.col > dataEndCol ? ctrlPlacement.col : -1),
+                irDir, stage, "GroupRegWritePass"))
             return false;
     } else {
         llvm::errs() << "[TilingLinalg] GroupRegWritePass skipped (enable with "
@@ -1392,11 +1862,66 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
 
     // Dataflow plan: its MemTile + shim DMA program as dfschedule ops, lowered with everything else below.
     if (dfplan::activePlan().present) {
+        if (dfplan::residentEnabled() || dfplan::keepEnabled())
+            dfplan::setResidentKernel(hostFuncSuffix);
         if (!dfplan::materializeHostPlan(hostModule, dfplan::activePlan()))
             return false;
         dumpPipelineIRToFile(hostModule, irDir, stage++, "DataflowPlanToDfschedule");
         planHostSnapshot = cast<ModuleOp>(hostModule->clone()); // its plan ops, before the API lowering
     }
+    // MemTile-resident ports (AIEHLC_PLAN_RESIDENT, planresident.h): their shim transfers become MemTile BDs; the
+    // routes follow in phase 5. Off (the default): nothing runs.
+    if (dfplan::residentEnabled()) {
+        bool changed = false;
+        std::string why;
+        if (!dfplan::applyHostResidency(hostModule, hostFuncSuffix, dfplan::activePlan(), changed, why)) {
+            llvm::errs() << "[TilingLinalg] ERROR: MemTile residency: " << why << "\n";
+            return false;
+        }
+        if (changed)
+            dumpPipelineIRToFile(hostModule, irDir, stage++, "MemTileResidency");
+    }
+    // Core-to-core cascade (aie::cascade_read / cascade_write, kernel_trace.cpp checkCascade): each such core's
+    // accumulator-cascade directions, as `routing.cascade` = [[col, row, in, out], ...] (col partition-relative,
+    // row absolute; in 0 NORTH / 1 WEST, out 0 SOUTH / 1 EAST) for DfscheduleExternPass to set before the launch.
+    {
+        auto &plans = convautotile::cascadePlans();
+        auto it = plans.find(userKernelFuncName);
+        if (it == plans.end() && plans.size() == 1)
+            it = plans.begin();
+        if (it != plans.end() && !it->second.empty()) {
+            if (coreRowBase < 0 || coreColBase < 0) {
+                llvm::errs() << "[TilingLinalg] ERROR: cascade: no core placement for " << userKernelFuncName << "\n";
+                return false;
+            }
+            mlir::Builder ab(&ctx);
+            llvm::SmallVector<mlir::Attribute> cores;
+            const int colBase = coreColBase - (partStartCol >= 0 ? partStartCol : 0);
+            for (const auto &c : it->second)
+                cores.push_back(ab.getI32ArrayAttr(
+                    {colBase + c.p1, coreRowBase + c.p0, c.in_axis == 1 ? 1 : 0, c.out_axis == 1 ? 1 : 0}));
+            hostModule->setAttr("routing.cascade", ab.getArrayAttr(cores));
+        }
+    }
+    // External operations (hardware behaviour the ops above do not model): the kernel program's run-time
+    // selection, AIEHLC_DFSCHEDULE_EXTERN_IN, raw register ops -- placed and checked against the program above.
+    if (!runPipelineSinglePass(ctx, hostModule,
+                               std::make_unique<DfscheduleExternPass>(
+                                   dfplan::activePlan().present,
+                                   dfplan::activePlan().present && dfplan::activePlan().persistentGoLock >= 0,
+                                   hostFuncSuffix, resourceGen == RT_RES_GEN5 ? "aie2ps" : "aie2",
+                                   upperExterns ? *upperExterns : mlir::ModuleOp()),
+                               irDir, stage, "DfscheduleExternPass"))
+        return false;
+    if (!readDfscheduleHostIR(hostModule, userKernelFuncName, hostFuncSuffix,
+                              resourceGen == RT_RES_GEN5 ? "aie2ps" : "aie2"))
+        return false;
+    keepLevelIR(keepDir, "dfschedule_host");
+    // Program scope: this op's shim BDs per host argument (the facts its port contracts are checked against).
+    program::collectHostFacts(hostModule, dfplan::activePlan().present,
+                              dfplan::activePlan().present && dfplan::activePlan().persistentGoLock >= 0);
+    if (dfplan::activePlan().present)
+        program::notePlanTaken(hostModule, dfplan::planTakenText(dfplan::activePlan()));
     if (!runPipelineSinglePass(ctx, hostModule,
                                std::make_unique<mlir::DfscheduleToApiPass>(/*enableDebug=*/true, runtimeDebugLevel),
                                irDir, stage, "DfscheduleToApiPass"))
@@ -1407,6 +1932,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
                                "RoutingConstantFoldPass"))
         return false;
 
+    // Issue each DMA channel right after its BD chain (mlir-aie-style interleave).
     if (!runPipelineSinglePass(ctx, hostModule, std::make_unique<StartioInterleavePass>(), irDir, stage,
                                "StartioInterleavePass"))
         return false;
@@ -1428,6 +1954,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
                                        partStartCol < 0 ? 0 : partStartCol, aotPartCols, aotGen),
                                    irDir, stage, "APIToControlPacketPass(emit)"))
             return false;
+        keepLevelIR(keepDir, "emitc_host");
     }
 
     // Phase 3: kernel path (blueprint -> kernel schedule -> kernel API)
@@ -1435,6 +1962,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
                                std::make_unique<mlir::BlueprintToScheduleKernelPass>(0.5, maxPingPongBytes), irDir,
                                stage, "BlueprintToScheduleKernelPass"))
         return false;
+    keepLevelIR(keepDir, "dfschedule_kernel");
 
     // Collapse the per-core-tile core DMA config into one BD group per window.
     // BlueprintToScheduleKernelPass emits a declaretile/dma_bd/create_io/start_io
@@ -1448,6 +1976,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
         if (!runPipelineSinglePass(ctx, kernelModule, std::make_unique<mlir::DfscheduleKernelAggregationPass>(), irDir,
                                    stage, "DfscheduleKernelAggregationPass"))
             return false;
+        keepLevelIR(keepDir, "dfschedule_kernel");
     } else {
         llvm::errs() << "[TilingLinalg] DfscheduleKernelAggregationPass skipped (enable with "
                         "#pragma KERNELCONFIGOFFLOAD).\n";
@@ -1515,6 +2044,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
         if (!dfplan::materializeKernelPlan(kernelModule, dfplan::activePlan()))
             return false;
         dumpPipelineIRToFile(kernelModule, irDir, stage++, "DataflowPlanToDfschedule(kernel)");
+        keepLevelIR(keepDir, "dfschedule_kernel");
         // the plan's DMA program on its own (the readback format), checked against an edited one read back
         std::string why;
         if (!dfplan::checkReadBack(planHostSnapshot ? *planHostSnapshot : mlir::ModuleOp(), kernelModule,
@@ -1526,12 +2056,26 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
         // (re-enterable with AIEHLC_DMAPHOP_IR_IN) and dfscheblueprint
         dfplan::readBackDmaphop(*planDmaphopSnapshot, dfplan::activePlan());
         dumpPipelineIRToFile(*planDmaphopSnapshot, irDir, stage++, "DataflowPlanReadback(dmaphop)");
+        keepLevelIR(keepDir, "dmaphop"); // the plan the build ends with replaces the dmaphop IR kept above
         dfplan::annotateBlueprint(*planBlueprintSnapshot, dfplan::activePlan(), true);
         dumpPipelineIRToFile(*planBlueprintSnapshot, irDir, stage++, "DataflowPlanReadback(dfscheblueprint)");
+        keepLevelIR(keepDir, "dfscheblueprint");
     }
     if (!runPipelineSinglePass(ctx, kernelModule, std::make_unique<mlir::DfscheduleToKernelApiPass>(partStartCol),
                                irDir, stage, "DfscheduleToKernelApiPass"))
         return false;
+    {
+        // AIEHLC_DFSCHEDULE_KERNEL_IR_IN: the kernel module after its last pass (kernel.cc as emitc ops), whole
+        mlir::OwningOpRef<mlir::ModuleOp> generated;
+        size_t differ = 0;
+        std::string why;
+        if (!dfplan::readWholeModule(kernelModule, userKernelFuncName, "AIEHLC_DFSCHEDULE_KERNEL_IR_IN", generated,
+                                     differ, why)) {
+            llvm::errs() << "[DfscheduleIR] ERROR: " << why << "\n";
+            return false;
+        }
+    }
+    keepLevelIR(keepDir, "emitc_kernel");
 
     // Create output directory
     if (std::error_code EC = llvm::sys::fs::create_directories(outputDir)) {
@@ -1634,7 +2178,7 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
                     op->erase();
             }
         }
-        if (!appendMode && !applyPlanToHost(hostModule, outputDir))
+        if (!applyPlanToHost(hostModule, outputDir, hostFuncSuffix, appendMode))
             return false;
         if (failed(mlir::emitc::translateToCpp(hostModule, stream))) {
             llvm::errs() << "Failed to translate host MLIR to C++.\n";
@@ -1954,6 +2498,14 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
             stream << "    aiePartition partition;\n";
             stream << "    int meshId;\n";
             stream << "};\n";
+            // aieBatch: the launches of a persistent kernel inside its scope run as one batch -- the first as
+            // usual, the following ones recorded and replayed when the scope ends, by the host or (with a
+            // firmware image) the shim microcontroller (aie_runtime.c "launch batches").
+            stream << "struct aieBatch {\n";
+            stream << "    aieBatch(aieMesh m, const unsigned char *uc_elf = nullptr) { "
+                      "__Runtime_batch_scope_begin(m.meshId, uc_elf); }\n";
+            stream << "    ~aieBatch() { __Runtime_batch_scope_end(); }\n";
+            stream << "};\n";
             // This library's stream-switch setup (routing.cc), passed to the runtime
             // explicitly so several aiehlc libraries -- each with routing() made
             // local by aiekernel's isolation -- share one ELF: the runtime
@@ -2016,7 +2568,11 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
             // inside its own ack/DMA poll loops where it would otherwise spin. A range
             // registered with __Runtime_buffer_device_written() is invalidate-only and may
             // overlap the launch's DMA. After the launch: __Runtime_dsync_drain() finishes
-            // whatever is still queued before control returns to the caller.
+            // whatever is still queued, then SyncForCPU invalidates every argument again:
+            // a line the A72 pulled back in while the DMA ran (prefetch, or a neighbour of
+            // runtime-touched data) would otherwise serve stale output (VEK280: C row 0 on
+            // launch 1). __Runtime_alloc_buffer keeps every buffer on its own cache lines,
+            // so this invalidate never discards someone else's dirty data.
             auto emitSyncCalls = [&](llvm::raw_fd_ostream &os, unsigned nDdrArgs, const std::string &indent,
                                      bool beforeLaunch) {
                 unsigned limit = nDdrArgs;
@@ -2036,84 +2592,56 @@ bool TilingLinalgPipeline::runPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mo
                     return;
                 }
                 for (unsigned i = 0; i < limit; ++i) {
-                    os << indent << "__Runtime_sync_for_dev_deferred(dev, _t" << i << ", _s" << i << ");\n";
+                    os << indent << (beforeLaunch ? "__Runtime_sync_for_dev_deferred" : "__Runtime_sync_for_cpu")
+                       << "(dev, _t" << i << ", _s" << i << ");\n";
                 }
             };
 
-            // --- __aie_launch with partition registry (init-once, dispatch by kernel name) ---
-            if (numDdrArgs > 0) {
-                // aieMesh overload (new programming model)
-                stream << "inline void __aie_launch(const char* kernel, aieMesh mesh";
-                for (unsigned i = 0; i < numDdrArgs; ++i)
-                    stream << ", void* _t" << i << ", size_t _s" << i;
-                stream << ", ...) {\n";
-                stream << "    XAie_DevInst* dev = __Runtime_get_partition_dev(mesh.meshId);\n";
-                stream << "    __Runtime_set_kernel_elf(_binary_kernel_" << computeKernelName << "_start);\n";
-                emitKpktSet("    ");
-                // Flush+invalidate ALL buffers (inputs AND outputs) before DMA
-                emitSyncCalls(stream, numDdrArgs, "    ", /*beforeLaunch=*/true);
-                stream << "    " << hostFuncName << "(dev";
-                for (unsigned i = 0; i < numDdrArgs; ++i)
-                    stream << ", _t" << i;
-                stream << ");\n";
-                // Post-launch: drain the deferred queue, then invalidate the outputs
-                emitSyncCalls(stream, numDdrArgs, "    ", /*beforeLaunch=*/false);
-                stream << "}\n";
-
-                // aieDim overload (backward compatibility)
-                stream << "inline void __aie_launch(const char* kernel, aieDim mesh";
-                for (unsigned i = 0; i < numDdrArgs; ++i)
-                    stream << ", void* _t" << i << ", size_t _s" << i;
-                stream << ", ...) {\n";
-                stream << "    (void)kernel;\n";
-                stream << "    XAie_DevInst* dev;\n";
-                stream << "    if (mesh.hasPartition) {\n";
-                stream << "        dev = __Runtime_explicit_init_partition(mesh.partition.startCol, "
-                          "mesh.partition.endCol - mesh.partition.startCol + 1);\n";
-                stream << "    } else {\n";
-                stream << "        dev = __Runtime_explicit_init();\n";
-                stream << "    }\n";
-                stream << "    __Runtime_set_kernel_elf(_binary_kernel_" << computeKernelName << "_start);\n";
-                emitKpktSet("    ");
-                // Flush+invalidate ALL buffers (inputs AND outputs) before DMA
-                emitSyncCalls(stream, numDdrArgs, "    ", /*beforeLaunch=*/true);
-                stream << "    " << hostFuncName << "(dev";
-                for (unsigned i = 0; i < numDdrArgs; ++i)
-                    stream << ", _t" << i;
-                stream << ");\n";
-                // Post-launch: drain the deferred queue, then invalidate the outputs
-                emitSyncCalls(stream, numDdrArgs, "    ", /*beforeLaunch=*/false);
-                stream << "    __Runtime_explicit_teardown(dev);\n";
-                stream << "}\n";
-            } else {
-                // aieMesh overload (new programming model)
-                stream << "template<typename... Args>\n";
-                stream << "inline void __aie_launch(const char* kernel, aieMesh mesh, Args... args) {\n";
-                stream << "    XAie_DevInst* dev = __Runtime_get_partition_dev(mesh.meshId);\n";
-                stream << "    __Runtime_set_kernel_elf(_binary_kernel_" << computeKernelName << "_start);\n";
-                emitKpktSet("    ");
-                stream << "    " << hostFuncName << "(dev);\n";
-                stream << "}\n";
-
-                // aieDim overload (backward compatibility)
-                stream << "template<typename... Args>\n";
-                stream << "inline void __aie_launch(const char* kernel, aieDim mesh, Args... args) {\n";
-                stream << "    (void)kernel;\n";
-                stream << "    XAie_DevInst* dev;\n";
-                stream << "    if (mesh.hasPartition) {\n";
-                stream << "        dev = __Runtime_explicit_init_partition(mesh.partition.startCol, "
-                          "mesh.partition.endCol - mesh.partition.startCol + 1);\n";
-                stream << "    } else {\n";
-                stream << "        dev = __Runtime_explicit_init();\n";
-                stream << "    }\n";
-                stream << "    __Runtime_set_kernel_elf(_binary_kernel_" << computeKernelName << "_start);\n";
-                emitKpktSet("    ");
-                stream << "    " << hostFuncName << "(dev);\n";
-                stream << "    __Runtime_explicit_teardown(dev);\n";
-                stream << "}\n";
+            // --- the launch entry: printed from the program of this source (routing.program ->
+            // dfschedule.program, ir/program/), as for several kernels. doc/design/program_scope.md ---
+            (void)emitSyncCalls;
+            program::SingleKernel sk;
+            sk.host = hostFuncName;
+            sk.ddrArgs = numDdrArgs;
+            sk.aotKpkt = aotKpkt;
+            sk.op.name = computeKernelName;
+            for (size_t i = 0; i < tensors.size(); i++) {
+                program::PortDesc pd;
+                pd.name = i < portVarNames.size() ? portVarNames[i] : "t" + std::to_string(i);
+                pd.isInput = tensors[i].isInput;
+                pd.elemBytes = std::max(1, tensors[i].elementBitWidth / 8);
+                pd.shape = tensors[i].shape;
+                pd.bytes = pd.elemBytes;
+                for (auto d : pd.shape)
+                    pd.bytes *= d;
+                pd.resident = tensors[i].residentMt;
+                {
+                    const auto &kb = tensors[i].kernelBlock;
+                    int64_t last = kb.layoutOffset; // the layout's highest element
+                    for (size_t d = 0; d < kb.layoutExtents.size() && d < kb.layoutStrides.size(); d++)
+                        last += (kb.layoutExtents[d] - 1) * kb.layoutStrides[d];
+                    if (!kb.layoutExtents.empty())
+                        pd.extent = (last + 1) * pd.elemBytes;
+                }
+                sk.op.ports.push_back(pd);
             }
+            auto flag = [&](const char *n) {
+                if (auto a = hostModule->getAttrOfType<mlir::IntegerAttr>(n))
+                    return a.getInt() != 0;
+                if (auto a = hostModule->getAttrOfType<mlir::BoolAttr>(n))
+                    return a.getValue();
+                return hostModule->hasAttr(n);
+            };
+            sk.op.kernelConfigOffload = flag("routing.kernel_config_offload");
+            sk.op.outputTileMajor = flag("routing.output_tile_major");
+            sk.op.persistentKernel = flag("routing.persistent_kernel");
+            sk.controlPacket = flag("routing.control_plan_op_control_packet") || flag("routing.control_plan_shim_bd_ctrl");
+            std::string userOut = userRewrittenSource;
+            if (!program::singleKernelProgram(ctx, sk, outputDir, stream, userOut))
+                return false;
+            program::Context::get().setActive(false);
 
-            stream << userRewrittenSource << "\n";
+            stream << userOut << "\n";
         } else if (!tensors.empty()) {
             // Standalone / unittest mode: generate a default main() that
             // allocates DDR buffers matching the tensor parameters, fills
@@ -2290,7 +2818,7 @@ after_host_emit:
                                                       portVarNames, perTensorRounds);
             resolvedKernelBody =
                 resolveBlockIoBuiltins(resolvedKernelBody, computeKernelName, coreRowBase, coreColBase);
-            if (!bindPlanSharedOperands(resolvedKernelBody, computeKernelName, portVarNames))
+            if (!bindPlanSharedOperands(resolvedKernelBody, computeKernelName, portVarNames, hostFuncSuffix))
                 return false;
             stream << "// User-provided compute kernel (extracted from __global__ function)\n";
             stream << resolvedKernelBody << "\n";
@@ -2397,7 +2925,7 @@ after_host_emit:
         if (!allocations.empty()) {
             TilingBcf bcf;
             constexpr uint32_t kStackBase = 0x70000;
-            bcf.setStack(kStackBase, allocator.getBaseAddr() - kStackBase);
+            bcf.setStack(kStackBase, allocator.stackSize(kStackBase));
             // Keep the linker's own .data/.bss (libme's control_rnd/control_sat,
             // main()'s sync_buffer, any kernel global) inside THIS tile's memory,
             // after the buffers. Unreserved, bridge placed them at DMb 0x0, which
@@ -2409,6 +2937,21 @@ after_host_emit:
             bcf.addReservedDMB(0x40000, 0x10000);
             bcf.addReservedDMB(0x50000, 0x20000); // remaining neighbour windows below own 0x70000
             bcf.addReservedDMB(0x80000, 0x80000); // TM register window, not memory
+            // Core program memory is 16 KiB on AIE-ML and AIE2PS (aie-rt ProgMemSize); the chess
+            // models' PM is 1 MiB, so reserve the rest and let bridge fail an oversized .text
+            // ("cannot find free read-only area ... in memory PM") instead of the ELF loader.
+            constexpr uint32_t kCorePmSize = 0x4000, kChessPmSize = 0x100000;
+            {
+                // AIEHLC_PM_LIMIT=<bytes>: a smaller program memory for tests (the automatic program groups of a
+                // kernel program, script/kprog_groups.sh, are exercised by making a small program "too big")
+                uint32_t pm = kCorePmSize;
+                if (const char *e = std::getenv("AIEHLC_PM_LIMIT")) {
+                    const unsigned long v = std::strtoul(e, nullptr, 0);
+                    if (v >= 1024 && v < kCorePmSize)
+                        pm = (uint32_t)(v & ~3UL);
+                }
+                bcf.addReservedPM(pm, kChessPmSize - pm);
+            }
             // This crashes the simulator, commenting out for now
             // bcf.addReservedDMB(0x7F800, 0x800);
             // Buffer ranges are NOT reserved: bridge rejects a pinned _symbol inside a
@@ -2416,6 +2959,24 @@ after_host_emit:
             // full allocated size (DfscheduleToKernelApiPass, CoreMemAllocator::getSize).
             for (const auto &slot : allocations) {
                 bcf.addSymbol(slot.symbolName, slot.address);
+            }
+            // Ping / pong banks (CoreMemAllocator::setPingPongBanks): the rest of the two buffer banks is reserved, so
+            // the linker puts the kernel's statics (tables, scratch) in the bank above -- not next to a buffer set the
+            // DMA streams while the kernel computes on the other set.
+            if (CoreMemAllocator::pingPongBanks()) {
+                constexpr uint32_t kBank = 0x4000, kPingBank = 0x74000, kPongBank = 0x78000;
+                uint32_t pingEnd = kPingBank, pongLo = kPongBank + kBank;
+                for (const auto &slot : allocations) {
+                    if (slot.address >= kPingBank && slot.address < kPongBank)
+                        pingEnd = std::max<uint32_t>(pingEnd, slot.address + slot.size);
+                    if (slot.address >= kPongBank && slot.address < kPongBank + kBank)
+                        pongLo = std::min<uint32_t>(pongLo, slot.address);
+                }
+                pingEnd = (pingEnd + 15) & ~15u;
+                if (pingEnd < kPongBank)
+                    bcf.addReservedDMB(pingEnd, kPongBank - pingEnd);
+                if (pongLo > kPongBank)
+                    bcf.addReservedDMB(kPongBank, pongLo - kPongBank);
             }
 
             // Suffix BCF/PRX with kernel name in multi-kernel mode
@@ -2469,15 +3030,35 @@ after_host_emit:
         // consumed shim/port resources from the original rtopology. Phase 5 reads
         // shim tile info from the dmaphop IR and allocates its own DataIO objects.
         // Use the same 0-based partition-relative columns as the host path.
-        RoutingTopology routingPathTopology(aieGen, "", dataStartCol, relEndCol, partStartRow, partEndRow);
+        RoutingTopology routingPathTopology(aieGen, "", dataStartCol, dataEndCol, partStartRow, partEndRow);
         reserveControl(routingPathTopology.getRM());
 
         if (!runPipelineSinglePass(ctx, routingDmaphopModule,
                                    std::make_unique<DmaphopToRoutinghwPass>(routingPathTopology), routingIrDir, rstage,
                                    "DmaphopToRoutinghwPass"))
             return false;
+        // routinghw IR re-entry (AIEHLC_ROUTINGHW_IR_IN, `{kernel}` = the kernel name): an edited
+        // ir/simplerouting/1_DmaphopToRoutinghwPass.mlir replaces the module the pass made; everything below
+        // (RoutingHWVerifyPass with its checks -- a refusal names the file line --, the lowering, routing.cc)
+        // reads it. No env: nothing runs.
+        {
+            mlir::OwningOpRef<mlir::ModuleOp> generated;
+            size_t differ = 0;
+            std::string why;
+            if (!dfplan::readWholeModule(routingDmaphopModule, userKernelFuncName, "AIEHLC_ROUTINGHW_IR_IN", generated,
+                                         differ, why)) {
+                llvm::errs() << "[TilingLinalg] ERROR: " << why << "\n";
+                return false;
+            }
+        }
         if (!runPipelineSinglePass(ctx, routingDmaphopModule, std::make_unique<RoutingHWVerifyPass>(), routingIrDir,
                                    rstage, "RoutingHWVerifyPass"))
+            return false;
+        // Memtile output join bring-up (doc/design/memtile_staging.md stage 1).
+        if ((memtileStaging(routingDmaphopModule) &
+             (kMemtileStageOutput | kMemtileStageInput | kMemtileStageWeights)) &&
+            !runPipelineSinglePass(ctx, routingDmaphopModule, std::make_unique<MemtileOutputJoinRoutingPass>(),
+                                   routingIrDir, rstage, "MemtileOutputJoinRoutingPass"))
             return false;
 
         {
@@ -2490,8 +3071,9 @@ after_host_emit:
         // BEFORE RoutingHWLowerPass, while the routinghw connection ops still exist.
         {
             auto routingResourcePass = std::make_unique<RoutingResourceMapPass>(outputDir, partStartCol, aieGen);
-            runPipelineSinglePass(ctx, routingDmaphopModule, std::move(routingResourcePass), routingIrDir, rstage,
-                                  "RoutingResourceMapPass");
+            if (runPipelineSinglePass(ctx, routingDmaphopModule, std::move(routingResourcePass), routingIrDir, rstage,
+                                      "RoutingResourceMapPass"))
+                keepLevelIR(keepDir, "routinghw");
         }
 
         if (!runPipelineSinglePass(ctx, routingDmaphopModule, std::make_unique<RoutingHWLowerPass>(routingPathTopology),
@@ -2507,6 +3089,7 @@ after_host_emit:
         if (!runPipelineSinglePass(ctx, routingDmaphopModule, mlir::createCanonicalizerPass(), routingIrDir, rstage,
                                    "CanonicalizerPass"))
             return false;
+        keepLevelIR(keepDir, "emitc_routing");
 
         // After all routing lowering passes, clean up residual memref-related
         // ops (bufferization.to_tensor and routing.routingcreatescheduletensor)
@@ -2542,7 +3125,7 @@ after_host_emit:
             func.setFunctionType(FunctionType::get(func.getContext(), argTypes, func.getFunctionType().getResults()));
         }
 
-        std::string routingPath = outputDir + "/routing.cc";
+        std::string routingPath = outputDir + "/" + routingName + ".cc";
         std::error_code ec;
         llvm::raw_fd_ostream stream(routingPath, ec, llvm::sys::fs::OF_None);
         if (ec) {
@@ -2551,9 +3134,93 @@ after_host_emit:
         }
         // Emit #include before the translated C++ so int32_t etc. are declared
         stream << "#include <xaiengine.h>\n\n";
-        if (failed(mlir::emitc::translateToCpp(routingDmaphopModule, stream))) {
-            llvm::errs() << "Failed to translate routing MLIR to C++.\n";
-            return false;
+        dfplan::writeResidentRouteFacts(outputDir, hostFuncSuffix); // (for flowcheck.py, before the cut)
+        if (dfplan::residentEnabled()) { // resident ports: their routes start / end at the MemTile DMA
+            std::string why;
+            if (!dfplan::cutResidentRoutes(routingDmaphopModule, why)) {
+                llvm::errs() << "[TilingLinalg] ERROR: MemTile residency routes: " << why << "\n";
+                return false;
+            }
+        }
+        program::collectRouteFacts(routingDmaphopModule); // the op's stream-switch setup, for the program's switches
+        std::string routingCpp;
+        {
+            llvm::raw_string_ostream rs(routingCpp);
+            if (failed(mlir::emitc::translateToCpp(routingDmaphopModule, rs))) {
+                llvm::errs() << "Failed to translate routing MLIR to C++.\n";
+                return false;
+            }
+        }
+        {
+            // The translation prints a prototype `int32_t XAie_X(XAie_DevInst*, XAie_LocType, int32_t);` for an
+            // aie-rt function the module declares but does not call (its calls are folded into opaque calls
+            // elsewhere). In C++ that is a NEW overload with C++ linkage: a later kernel's routing_<k>() in the same
+            // file (multi-kernel mode) then binds to it and the link fails (radar rd4x2.cc: undefined reference to
+            // XAie_EnableShimDmaToAieStrmPort(XAie_DevInst*, XAie_LocType, int)). xaiengine.h declares them all.
+            std::istringstream in(routingCpp);
+            std::string line;
+            while (std::getline(in, line)) {
+                const bool proto = line.rfind("int32_t XAie_", 0) == 0 && line.find(");") != std::string::npos &&
+                                   line.find('{') == std::string::npos && line.find('=') == std::string::npos;
+                if (!proto)
+                    stream << line << "\n";
+            }
+        }
+        // Per-kernel stream-switch setup (multi-kernel mode): kernels of one mesh whose
+        // flows differ (mtchain: k1 gathers into a MemTile, k2 broadcasts out of it) cannot
+        // share one routing(). Each kernel's routing is also kept as routing_<k>() plus its
+        // inverse unrouting_<k>() (every Enable -> Disable); the launch switches between them
+        // (__Runtime_switch_routing). routing.cc includes every kernel's file written so far
+        // and unrouting.inc (inverse of this routing(), the one partition init applies).
+        auto writeRoutingInc = [&](const std::string &path, const std::string &fwd, const std::string &inv,
+                                   bool withFwd) -> bool {
+            std::error_code iec;
+            llvm::raw_fd_ostream inc(path, iec, llvm::sys::fs::OF_None);
+            if (iec)
+                return false;
+            auto renamed = [&](const std::string &name) {
+                // only the routing() definition: the translation also emits XAie_*
+                // prototypes, which the Enable->Disable macros must not rewrite
+                std::string body = routingCpp;
+                size_t at = body.find("void routing(");
+                if (at == std::string::npos)
+                    return std::string();
+                size_t end = body.find("\n}\n", at);
+                body = body.substr(at, end == std::string::npos ? std::string::npos : end + 3 - at);
+                body.replace(0, std::string("void routing(").size(), "void " + name + "(");
+                return body;
+            };
+            inc << "// generated by aiehlc (TilingLinalgPipeline phase 5) -- do not edit\n";
+            if (withFwd)
+                inc << renamed(fwd) << "\n";
+            inc << "#define XAie_StrmConnCctEnable(d, l, s, si, m, mi) XAie_StrmConnCctDisable(d, l, s, si, m, mi)\n"
+                   "#define XAie_StrmPktSwMstrPortEnable(d, l, m, mi, dh, ar, ms) XAie_StrmPktSwMstrPortDisable(d, l, m, mi)\n"
+                   "#define XAie_StrmPktSwSlavePortEnable(d, l, s, si) XAie_StrmPktSwSlavePortDisable(d, l, s, si)\n"
+                   "#define XAie_StrmPktSwSlaveSlotEnable(d, l, s, si, sl, p, mk, ms, ar) "
+                   "XAie_StrmPktSwSlaveSlotDisable(d, l, s, si, sl)\n"
+                   "#define XAie_EnableShimDmaToAieStrmPort(d, l, p) ((void)(d), XAIE_OK)\n"
+                   "#define XAie_EnableAieToShimDmaStrmPort(d, l, p) ((void)(d), XAIE_OK)\n";
+            inc << renamed(inv) << "\n";
+            inc << "#undef XAie_StrmConnCctEnable\n#undef XAie_StrmPktSwMstrPortEnable\n"
+                   "#undef XAie_StrmPktSwSlavePortEnable\n#undef XAie_StrmPktSwSlaveSlotEnable\n"
+                   "#undef XAie_EnableShimDmaToAieStrmPort\n#undef XAie_EnableAieToShimDmaStrmPort\n";
+            return true;
+        };
+        if (!hostFuncSuffix.empty() && routingCpp.find("void routing(") != std::string::npos) {
+            writeRoutingInc(outputDir + "/routing_" + hostFuncSuffix + ".inc", "routing_" + hostFuncSuffix,
+                            "unrouting_" + hostFuncSuffix, true);
+            writeRoutingInc(outputDir + "/unrouting.inc", "", "unrouting", false);
+            stream << "\n// per-kernel routing (multi-kernel mode)\n#include \"unrouting.inc\"\n";
+            std::error_code dec;
+            std::vector<std::string> incs;
+            for (llvm::sys::fs::directory_iterator it(outputDir, dec), end; it != end && !dec; it.increment(dec)) {
+                std::string fn = llvm::sys::path::filename(it->path()).str();
+                if (fn.rfind("routing_", 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".inc")
+                    incs.push_back(fn);
+            }
+            std::sort(incs.begin(), incs.end());
+            for (auto &fn : incs)
+                stream << "#include \"" << fn << "\"\n";
         }
         stream.close();
         std::cout << "Routing code written to " << routingPath << std::endl;

@@ -148,6 +148,7 @@ typedef struct {
     uint8_t spine_top;          /* highest row with a pass-through hop (0 => none) */
     uint8_t rows[ACR_MAX_ROWS]; /* rows already configured (for idempotence) */
     uint8_t nrows;
+    uint8_t lane; /* RT_RES_LANE_*: side of the spine the configured chains are on (valid when nrows > 0) */
 } acr_state;
 
 /* Pure planner API (defined in aie_runtime_control_plan.c). No XAie dependency. */
@@ -170,7 +171,11 @@ acr_rc acr_plan_chain(acr_oplist *o, acr_portbook *b, uint8_t row, uint8_t col_l
  * (acr_plan_return_chain), assigning @row the next add-order index (id[1:0]).
  * Pass-through spine rows below @row get both a forward (SOUTH->NORTH) and a
  * return (NORTH->SOUTH) circuit hop. Idempotent per row; caps at
- * ACR_MAX_ROW_IDX+1 configured rows. */
+ * ACR_MAX_ROW_IDX+1 configured rows.
+ * A chain WEST of the spine (@col_hi < @shim_col) is the mirror image: the head on the spine column forwards
+ * WEST, the responses merge EAST, and the spine is lane RT_RES_LANE_WEST (vertical port index 1, the heads'
+ * arbiters + RT_RES_LANE_ARB_STEP), so a chain east of the same spine column can belong to another fabric. All
+ * chains of one fabric are on one side; a chain that contains the spine column on its inside is refused. */
 acr_rc acr_plan_row_add(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t shim_col, uint8_t row, uint8_t col_lo,
                         uint8_t col_hi, uint8_t ctrl_id, int is_top);
 
@@ -188,6 +193,10 @@ acr_rc acr_plan_row_add(acr_state *s, acr_oplist *o, acr_portbook *b, uint8_t sh
  * RET_NORTH slot and drives SOUTH->VRET with {local, transit} only (nothing
  * descends from above the top head). */
 acr_rc acr_plan_return_chain(acr_oplist *o, acr_portbook *b, uint8_t row, uint8_t col_lo, uint8_t col_hi, int is_top);
+
+/* The lane of a chain [col_lo..col_hi] on spine column @shim_col: RT_RES_LANE_EAST / RT_RES_LANE_WEST, -1 when the
+ * spine column is inside the chain (col_lo < shim_col <= col_hi). */
+int acr_chain_lane(uint8_t shim_col, uint8_t col_lo, uint8_t col_hi);
 
 #define ACR_SHIMROW_SLOT_OWN 0
 #define ACR_SHIMROW_SLOT_FWD 1

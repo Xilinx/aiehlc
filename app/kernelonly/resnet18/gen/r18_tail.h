@@ -30,9 +30,11 @@
 #endif
 #define R18T_PLANE (R18T_ROWS * R18T_PITCH)
 
-/* 512 int8 features from the P8 image */
-__attribute__((optimize("O3"))) static inline void r18_tail_features(const int8_t *p8, int8_t *feat) {
-    for (int b = 0; b < R18T_FEAT / 8; b++) {
+/* int8 features 8 b0 .. 8 b1 - 1 of the 512 from the P8 image (a slice, so a program can run it in the gaps of its
+ * waits) */
+__attribute__((optimize("O3"))) static inline void r18_tail_features_range(const int8_t *p8, int8_t *feat, int b0,
+                                                                           int b1) {
+    for (int b = b0; b < b1; b++) {
         uint8_t loc[7][64] __attribute__((aligned(16))); /* the plane's interior rows as u8 (value + 128) */
         for (int h = 0; h < 7; h++) {
             const int8_t *row = p8 + (long)b * R18T_PLANE + (h + 1) * R18T_PITCH + 8;
@@ -57,6 +59,11 @@ __attribute__((optimize("O3"))) static inline void r18_tail_features(const int8_
             feat[b * 8 + i] = (int8_t)((v > 0 ? v : 0) - 128);
         }
     }
+}
+
+/* 512 int8 features from the P8 image */
+static inline void r18_tail_features(const int8_t *p8, int8_t *feat) {
+    r18_tail_features_range(p8, feat, 0, R18T_FEAT / 8);
 }
 
 static inline int32_t r18_tail_dot(const int8_t *f, const int8_t *w) {

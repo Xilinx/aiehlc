@@ -11,6 +11,9 @@
 
 namespace aiegraph {
 
+using mlir::Block;
+using mlir::Operation;
+
 // Config fields are stored as little-endian uint16 pairs, NOT single bytes:
 // one byte caps every dimension at 255, which real ResNet-18 exceeds (512
 // channels, 1000 classes). Must stay in lock-step with model.CONFIG_FIELD_BYTES
@@ -37,9 +40,9 @@ static int64_t fcParamSz(int64_t channels, int64_t num_classes) {
 /// Build per-op launch descriptors from one verified aiegraph.func body, in
 /// program order. Mirrors _compiler._tensor_specs exactly so the emitted launch
 /// dirs are byte-for-byte the same as the direct-Python path.
-static void collectLaunches(FuncOp fn, std::vector<AiegraphLaunch> &out) {
-    int idx = 0;
-    for (Operation &opRef : fn.getBody().front()) {
+void collectBlockLaunches(Block &block, std::vector<AiegraphLaunch> &out, std::vector<Operation *> *ops) {
+    int idx = (int)out.size();
+    for (Operation &opRef : block) {
         Operation *op = &opRef;
         AiegraphLaunch L;
         L.index = idx;
@@ -85,6 +88,8 @@ static void collectLaunches(FuncOp fn, std::vector<AiegraphLaunch> &out) {
 
         L.funcName = L.op + "_" + std::to_string(idx);
         out.push_back(std::move(L));
+        if (ops)
+            ops->push_back(op);
         ++idx;
     }
 }
@@ -97,7 +102,8 @@ std::vector<AiegraphLaunch> AiegraphLowerDriver::lower(mlir::ModuleOp module, bo
     if (mlir::failed(mlir::verify(module)))
         return launches;
 
-    module.walk([&](FuncOp fn) { collectLaunches(fn, launches); });
+    module.walk([&](FuncOp fn) { collectBlockLaunches(fn.getBody().front(), launches, nullptr); });
+    module.walk([&](ProgramOp p) { collectBlockLaunches(p.getBody().front(), launches, nullptr); });
     ok = true;
     return launches;
 }

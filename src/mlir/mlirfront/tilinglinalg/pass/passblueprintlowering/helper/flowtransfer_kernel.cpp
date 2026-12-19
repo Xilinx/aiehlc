@@ -12,10 +12,31 @@
 
 #include "flowtransfer_internal.h"
 #include "dataflowplan/dataflowplan.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace blueprint_sched {
 
 using namespace mlir;
+
+int64_t plannedHaloInputBlockBytes(const routing::TensorRoutingInfoMap &info, int funcArgIdx) {
+    // per kernel: #pragma halo_input_window (the tensor's `halo_window`); AIEHLC_HALO_INPUT_WINDOW=1 gives it
+    // to every kernel of the build (a single-kernel switch: a program of several kernels uses the pragma)
+    static const bool everyKernel = [] {
+        const char *e = std::getenv("AIEHLC_HALO_INPUT_WINDOW");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    const routing::TensorRoutingInfo *ti = routing::lookupTensorRoutingInfo(info, funcArgIdx);
+    if (!(everyKernel || (ti && ti->haloWindow)) || routing::lookupWindowBytes(info, funcArgIdx) > 0)
+        return 0;
+    if (!dfplan::activePlan().present || !dfplan::activePlan().replaces(funcArgIdx))
+        return 0;
+    int64_t block = 0;
+    for (const dfplan::PlanStream &ps : dfplan::activePlan().streams)
+        if (ps.arg == funcArgIdx)
+            block = std::max(block, ps.chunkBytes());
+    return block;
+}
 using namespace dfscheblueprint;
 using namespace dfschedule;
 
@@ -53,23 +74,33 @@ LogicalResult emitCoreTileConfigs(FlowLoweringCtx &c, const CoreTileEmitDeps &d)
     // This ensures the host lock IDs match the kernel's window ordering.
     c.isInput = c.shimIsSender;
     c.funcArgIdx = traceFlowConfigToFuncArgIndex(c.shimFlowConfig);
+    // The kernel's numbering (kernelPortRank): an input is window_in_<rank among the inputs>, an output
+    // window_out_<rank among the outputs>, both by function argument. The former numbering -- an input by its
+    // argument index, an output by lowering order -- matched only when every input precedes every output (an input
+    // after an output got buf_in_ping_<arg> in the bcf and buf_in_ping_<input rank> in kernel.cc: an unpinned buffer).
+    int rank = -1, numIn = -1;
+    const bool ranked = kernelPortRank(c.shimFlowConfig, c.isInput, rank, numIn);
     if (c.isInput) {
         auto it = (*d.dataIdToInputIdx).find(c.dataId);
         if (it != (*d.dataIdToInputIdx).end()) {
             c.dirIdx = it->second;
         } else {
-            c.dirIdx = (c.funcArgIdx >= 0) ? c.funcArgIdx : (*d.nextInputIdx);
+            c.dirIdx = ranked ? rank : (c.funcArgIdx >= 0) ? c.funcArgIdx : (*d.nextInputIdx);
             (*d.dataIdToInputIdx)[c.dataId] = c.dirIdx;
-            (*d.nextInputIdx) = std::max((*d.nextInputIdx), c.dirIdx + 1);
+            (*d.nextInputIdx) = std::max((*d.nextInputIdx), ranked ? numIn : c.dirIdx + 1);
         }
     } else {
         auto it = (*d.dataIdToOutputIdx).find(c.dataId);
         if (it != (*d.dataIdToOutputIdx).end()) {
             c.dirIdx = it->second;
         } else {
-            c.dirIdx = (*d.nextOutputIdx)++;
+            c.dirIdx = ranked ? rank : (*d.nextOutputIdx)++;
+            if (ranked)
+                (*d.nextOutputIdx) = std::max((*d.nextOutputIdx), rank + 1);
             (*d.dataIdToOutputIdx)[c.dataId] = c.dirIdx;
         }
+        if (ranked) // the input count, exact (the lock / BD base of the outputs below)
+            (*d.nextInputIdx) = std::max((*d.nextInputIdx), numIn);
     }
 
     // Collect tile config dictionaries for kernel_config
@@ -258,27 +289,39 @@ LogicalResult emitCoreTileParams(FlowLoweringCtx &c, CoreTileCtx &t, const CoreT
     // c.kb is resolved by applyKernelBlockShim, which only the host's shim side
     // runs. Under KERNELCONFIGOFFLOAD the core DMA is emitted on the kernel
     // clone, where it was never resolved: follow read false and a {.resident}
-    // input got the flow's default two buffers (a 43 KB B became 2 x 43 KB).
+    // input got the flow's default two buffers (a 43 KB B became 2 x 43 KB; magika's
+    // 40 KB weight slab: CoreMemAllocator out of memory for buf_in_pong_1).
     if (c.isInput && !c.kb.check && d.passState && t.elementSizeBytes > 0)
         c.kb = resolveKernelBlock(d.passState->tensorInfo, c.funcArgIdx, true,
                                   isFullConnectAuto(c.op->getParentOfType<ModuleOp>()), t.elementSizeBytes);
-    // Kernel-only input that follows its traced blocks: one window per kernel
+    // Kernel-only port that follows its traced blocks: one window per kernel
     // block, one DMA round per block (the shim side does the same, see
-    // applyKernelBlockShim). Must run after computeCoreIterations so the GEMM
-    // model's clamp / K-round scaling do not touch it.
-    if (c.kb.follow && c.isInput) {
+    // applyKernelBlockShim / applyKernelBlockGather). Must run after
+    // computeCoreIterations so the GEMM model's clamp / K-round scaling do not
+    // touch it.
+    if (c.kb.follow) {
         t.pingPongBufferSize = c.kb.blockElems;
         t.perCorePerKRound = c.kb.blockElems;
         // The port's own buffer count ({.resident} / {.depth}); the input
         // FlowConfig does not carry it.
         const routing::TensorRoutingInfo *ti = routing::lookupTensorRoutingInfo(d.passState->tensorInfo, c.funcArgIdx);
-        if (ti && ti->ppDepth && *ti->ppDepth >= 1)
+        if (c.isInput && ti && ti->ppDepth && *ti->ppDepth >= 1)
             t.ppDepth = static_cast<int>(*ti->ppDepth);
     }
     if (failed(computeCoreIterations(c, t, d)))
         return failure();
-    if (c.kb.follow && c.isInput)
+    if (c.kb.follow)
         t.numIterations = c.kb.rounds;
+    // A checked input that does not follow keeps the GEMM model's window. The
+    // kernel lowering checks only its own window, so check this one too: a block
+    // bigger than the model's strip (lut<128,128,16>: W {32,64} next to A {16,64})
+    // would get a half-size core BD and a BCF slot the kernel's array overruns.
+    if (c.isInput && c.kb.check && !c.kb.follow && t.pingPongBufferSize != c.kb.blockElems) {
+        c.op->emitError() << "input " << c.funcArgIdx << ": the host core window is " << t.pingPongBufferSize
+                          << " elements, but the kernel's blocks (#routing.kernel_block) are " << c.kb.blockElems
+                          << " -- the core DMA and the kernel's buffer would disagree";
+        return failure();
+    }
 
     // Compute lock IDs from dirIdx to match the kernel's window ordering.
     // The kernel allocates locks sequentially per sorted window:
@@ -291,8 +334,10 @@ LogicalResult emitCoreTileParams(FlowLoweringCtx &c, CoreTileCtx &t, const CoreT
         t.releaseLockId = c.dirIdx * 2 + 1;
     } else {
         // Output locks start after all input locks.
-        // (*d.nextInputIdx) tracks the highest input dirIdx+1 seen so far.
-        int outputLockBase = (*d.nextInputIdx) * 2;
+        // (*d.nextInputIdx) tracks the highest input dirIdx+1 seen so far -- an estimate that is short when an
+        // output flow is lowered before the last input (p8_cv_kernel.cc: z before w). Inputs are numbered by
+        // their func arg and the outputs follow them, so funcArgIdx - dirIdx is the input count too.
+        int outputLockBase = std::max(*d.nextInputIdx, c.funcArgIdx - c.dirIdx) * 2;
         t.acquireLockId = outputLockBase + c.dirIdx * 2;
         t.releaseLockId = outputLockBase + c.dirIdx * 2 + 1;
     }
@@ -308,7 +353,7 @@ LogicalResult computeCoreIterations(FlowLoweringCtx &c, CoreTileCtx &t, const Co
     // Clamp to d.maxPingPongBytes to prevent exceeding core tile memory.
     // Skip the clamp for the spatial-halo IFM slab (must stay contiguous) and
     // for the K-split per-round slab (must match the shim per-round len exactly).
-    if (!t.hostSpatialHaloPort && !t.kSplitSlabPort && !(c.kb.follow && c.isInput) && d.maxPingPongBytes > 0 &&
+    if (!t.hostSpatialHaloPort && !t.kSplitSlabPort && !c.kb.follow && d.maxPingPongBytes > 0 &&
         t.elementSizeBytes > 0) {
         int64_t maxElements = d.maxPingPongBytes / t.elementSizeBytes;
         if (maxElements > 0 && t.pingPongBufferSize > maxElements)
@@ -317,7 +362,9 @@ LogicalResult computeCoreIterations(FlowLoweringCtx &c, CoreTileCtx &t, const Co
     // Per-port window cap (trace-routed kernel-only ports): the traced block.
     // Lockstep with the kernel pass (passblueprinttoschedulekernel.cpp).
     if (!t.hostSpatialHaloPort && !t.kSplitSlabPort && t.elementSizeBytes > 0) {
-        const int64_t capBytes = routing::lookupWindowBytes(d.passState->tensorInfo, c.funcArgIdx);
+        int64_t capBytes = routing::lookupWindowBytes(d.passState->tensorInfo, c.funcArgIdx);
+        if (capBytes <= 0 && c.isInput)
+            capBytes = plannedHaloInputBlockBytes(d.passState->tensorInfo, c.funcArgIdx);
         const int64_t capElements = capBytes / t.elementSizeBytes;
         if (capElements > 0 && t.pingPongBufferSize > capElements)
             t.pingPongBufferSize = capElements;
@@ -332,7 +379,7 @@ LogicalResult computeCoreIterations(FlowLoweringCtx &c, CoreTileCtx &t, const Co
     // the DMA fires exactly once. If the kernel needs multiple
     // rounds (numIterations > 1), the DMA cannot re-arm and the
     // kernel will deadlock on the second acquire_window call.
-    if (t.ppDepth == 1 && t.numIterations > 1 && !(c.kb.follow && c.isInput)) {
+    if (t.ppDepth == 1 && t.numIterations > 1 && !c.kb.follow) {
         op.emitError("pp_depth=1 (single buffer) incompatible with "
                      "numIterations=")
             << t.numIterations << " (buffer_size=" << t.pingPongBufferSize
@@ -375,6 +422,38 @@ LogicalResult computeCoreIterations(FlowLoweringCtx &c, CoreTileCtx &t, const Co
         }
     }
 
+    return success();
+}
+
+// The shim S2MM BD(s) an output core's MM2S BDs name (out_of_order_bd_id): the ping BD's and, with one shim BD
+// per block (FlowLoweringCtx::blockBds), the pong BD's. Host clone: the shim allocation of this walk; kernel
+// clone: the plan the host published (see the provenance note at the call).
+static LogicalResult resolveCoreOooBdIds(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDeps &d) {
+    t.coreOooBdId = -1;
+    t.corePongOooBdId = -1;
+    if (t.isOutputFlow) {
+        if (!c.shimPerTileBdIds.empty()) {
+            size_t idx = static_cast<size_t>(c.tileIndex);
+            if (idx < c.shimPerTileBdIds.size())
+                t.coreOooBdId = c.shimPerTileBdIds[idx];
+            // one shim BD per block (layoutBlockBdCount): ping = block 0, pong = block 1
+            if (idx < c.shimBlockBdIds.size() && c.shimBlockBdIds[idx].size() == 2)
+                t.corePongOooBdId = c.shimBlockBdIds[idx][1];
+        } else if (d.resourceMgr) {
+            for (const auto &e : d.resourceMgr->coreOffloadPlan()) {
+                if (e.col == t.col && e.row == t.row && e.isOutput && e.flowIndex == c.flowIndex) {
+                    t.coreOooBdId = e.oooBdId;
+                    t.corePongOooBdId = e.pongOooBdId;
+                    break;
+                }
+            }
+        }
+        if (t.corePongOooBdId >= 0 && t.ppDepth != 2) {
+            c.op->emitError() << "output flow " << c.flowIndex << ": one shim BD per block needs the "
+                              << "core's 2-BD ring (pp_depth 2), the core has " << t.ppDepth;
+            return failure();
+        }
+    }
     return success();
 }
 
@@ -479,6 +558,13 @@ LogicalResult emitCoreBufferDma(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTi
                     for (size_t i = 0; tileInBounds && i < pShape.size(); i++) {
                         if (ShapedType::isDynamic(pShape[i]))
                             continue;
+                        // An empty partition (a stand-in flow a dataflow plan replaces: a 1-row tensor split over
+                        // the mesh rows gives 0 rows) has nothing to address; MLIR (LLVM 24) rejects any offset
+                        // into a 0 extent, so no per-tile subview (its value is discarded at codegen anyway).
+                        if (pShape[i] <= 0 || perTileSizes[i] <= 0) {
+                            tileInBounds = false;
+                            break;
+                        }
                         const int64_t span = (perTileSizes[i] - 1) * perTileStrides[i];
                         if (span >= pShape[i]) {
                             tileInBounds = false;
@@ -592,21 +678,8 @@ LogicalResult emitCoreBufferDma(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTi
                 // The host already published the real value per (col,row,MM2S,flow)
                 // into the ResourceMgr SINGLETON — the one channel that survives the
                 // clone — so read it back rather than leaving the op wrong.
-                t.coreOooBdId = -1;
-                if (t.isOutputFlow) {
-                    if (!c.shimPerTileBdIds.empty()) {
-                        size_t idx = static_cast<size_t>(c.tileIndex);
-                        if (idx < c.shimPerTileBdIds.size())
-                            t.coreOooBdId = c.shimPerTileBdIds[idx];
-                    } else if (d.resourceMgr) {
-                        for (const auto &e : d.resourceMgr->coreOffloadPlan()) {
-                            if (e.col == t.col && e.row == t.row && e.isOutput && e.flowIndex == c.flowIndex) {
-                                t.coreOooBdId = e.oooBdId;
-                                break;
-                            }
-                        }
-                    }
-                }
+                if (failed(resolveCoreOooBdIds(c, t, d)))
+                    return failure();
 
                 // (KERNELCONFIGOFFLOAD plan is published below, after
                 // reserveOffloadedCoreBds has claimed this tile's BD ids — the plan
@@ -662,6 +735,7 @@ LogicalResult emitCoreBufferDma(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTi
                     cfg.packetId = t.coreBdPacketId;
                     cfg.enablePacket = t.coreBdEnablePacket;
                     cfg.oooBdId = t.coreOooBdId;
+                    cfg.pongOooBdId = t.corePongOooBdId;
                     cfg.bdLenBytes = (int)t.coreBdLen;
                     cfg.ppDepth = (int)t.ppDepth;
                     cfg.flowIndex = c.flowIndex;
@@ -777,18 +851,34 @@ void emitCoreBufferAlloc(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitD
         int bufCount = t.ppDepth == 1 ? 1 : 2;
         if (c.isInput && t.elementSizeBytes > 0 && d.passState && dfplan::activePlan().present &&
             dfplan::activePlan().replaces(c.funcArgIdx)) {
-            const int64_t block = routing::lookupWindowBytes(d.passState->tensorInfo, c.funcArgIdx);
+            int64_t block = routing::lookupWindowBytes(d.passState->tensorInfo, c.funcArgIdx);
             int slots = 0;
             for (const dfplan::PlanStream &ps : dfplan::activePlan().streams)
-                if (ps.arg == c.funcArgIdx)
+                if (ps.arg == c.funcArgIdx) {
                     slots = std::max(slots, ps.slots);
+                    if (dfplan::isRider(ps)) // a rider's slot holds the union of its column's blocks
+                        block = std::max(block, ps.chunkBytes());
+                }
+            // AIEHLC_HALO_INPUT_WINDOW=1: a halo input's core buffers are its plan block, not the global cap
+            if (c.isInput) {
+                const int64_t planBlock = plannedHaloInputBlockBytes(d.passState->tensorInfo, c.funcArgIdx);
+                if (planBlock > 0) {
+                    block = std::max(block, planBlock);
+                    kernelBufElements = (planBlock + t.elementSizeBytes - 1) / t.elementSizeBytes;
+                }
+            }
             // the buffers as the allocator places them: each 4-byte rounded, 32-byte aligned -- the last one
             // ends at its size, not at the next 32-byte boundary (a 3-way split gave 2 x 8188 B = a 16380 B
             // span, counted as 16384, so a 2 x 8192 B copy was refused later in assignCopyCores)
             const int64_t sz = (kernelBufElements * t.elementSizeBytes + 3) & ~(int64_t)3;
             const int64_t have = (int64_t)(bufCount - 1) * ((sz + 31) / 32 * 32) + sz;
             const int64_t need = slots > 0 ? (int64_t)(slots - 1) * ((block + 31) / 32 * 32) + block : 0;
-            if (block > 0 && have < need) {
+            if (block > 0 && have < need && slots > 2) {
+                // {.depth = 3 | 4}: ONE buffer spanning every slot (assignCopyCores places them in it at the
+                // aligned block stride); two buffers need not be adjacent
+                kernelBufElements = (need + t.elementSizeBytes - 1) / t.elementSizeBytes;
+                bufCount = 1;
+            } else if (block > 0 && have < need) {
                 kernelBufElements = std::max<int64_t>(kernelBufElements, block / t.elementSizeBytes);
                 bufCount = slots == 1 ? 1 : bufCount;
             } else if (block > 0 && slots == 1 && kernelBufElements * t.elementSizeBytes >= block) {
@@ -898,6 +988,12 @@ void reserveOffloadedCoreBds(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileE
         }
         llvm::errs() << "[KernelConfigOffload] reserve core BD id=" << *bd << " tile=(" << t.col << "," << t.row
                      << ") flowIdx=" << c.flowIndex << " (self-programmed by kernel.cc)\n";
+    }    // The ids the KERNEL programs: window w at 2 w / 2 w + 1, inputs first (analyzeKernelParams). The first-free
+    // ids taken above equal them when the inputs are lowered first; when an output comes before the last input
+    // they do not, and the record (CoreOffloadTileConfig -> the dataflow plan's used BDs) must name the real ones.
+    if (t.offloadPingBdId >= 0 && t.offloadPongBdId >= 0) {
+        const int win = c.isInput ? c.dirIdx : std::max(*d.nextInputIdx, c.funcArgIdx - c.dirIdx) + c.dirIdx;
+        t.offloadPingBdId = 2 * win, t.offloadPongBdId = 2 * win + 1;
     }
 }
 
@@ -993,8 +1089,9 @@ void emitCorePingPongBd(FlowLoweringCtx &c, CoreTileCtx &t, const CoreTileEmitDe
     // ping and pong BDs; one constant each per BD keeps the operand wiring local.
     auto pongPktConst =
         rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(t.coreBdPacketId));
-    auto pongOooConst =
-        rewriter.create<arith::ConstantOp>(loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(t.coreOooBdId));
+    auto pongOooConst = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getI32Type(),
+        rewriter.getI32IntegerAttr(t.corePongOooBdId >= 0 ? t.corePongOooBdId : t.coreOooBdId));
     auto pongBdOp = rewriter.create<dfschedule::ConfigDmaBdOp>(
         loc, dfschedule::BdHandleType::get(rewriter.getContext()), pongL1.getBuffer(), t.coreTileOp.getTile(),
         pongBdIdConst.getResult(),

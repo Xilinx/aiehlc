@@ -58,6 +58,27 @@ def dfschedule_AccumAttr : dfscheduleattr<"Accum"> {
 }
 
 
+// A hardware resource an external operation holds (dfschedule.extern_decl). The compiler's own allocation must
+// not use it; DfscheduleExternPass checks every claim against the plan's BDs, locks, channels and against every
+// dfschedule.reg.* op. kind: "bd" | "lock" | "mm2s" | "s2mm" (channels) | "reg" (register byte offsets) |
+// "core_dm" | "shim_dm" (memory byte offsets) | "uc" (the shim microcontroller) | "runtime" (host-side state only).
+// col / row: partition-relative tile, -1 = every tile of the launch's mesh. [lo, hi): ids or byte offsets,
+// -1 = not a range (e.g. a linker-placed symbol, named in `what`).
+def dfschedule_ClaimAttr : dfscheduleattr<"Claim"> {
+  let summary = "A hardware resource held by an external operation";
+  let mnemonic = "claim";
+  let cppNamespace = "dfschedule";
+  let parameters = (ins
+    StringRefParameter<"resource kind">:$kind,
+    "int64_t":$col,
+    "int64_t":$row,
+    "int64_t":$lo,
+    "int64_t":$hi,
+    StringRefParameter<"what it is (symbol, purpose)">:$what
+  );
+  let assemblyFormat = "`<` struct(params) `>`"; // named fields (rule S1)
+}
+
 def DMAP_MM2S : I32EnumAttrCase<"DMAP_MM2S", 0, "DMAP_MM2S">;
 def DMAP_S2MM : I32EnumAttrCase<"DMAP_S2MM", 1, "DMAP_S2MM">;
 def dsdirection_enum : I32EnumAttr<"dsdirection", "dsdirection direction", [

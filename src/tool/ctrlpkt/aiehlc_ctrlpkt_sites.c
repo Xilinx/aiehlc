@@ -46,6 +46,7 @@ typedef struct {
     s_write writes[S_MAX_WRITES];
     int core_enable, core_line;
     int has_window, ncalls, batch, nbufs;
+    int dropped; /* call lines past S_MAX_CALLS (not encoded) */
     s_call calls[S_MAX_CALLS];
 } s_sites;
 
@@ -183,7 +184,9 @@ static int parse_sites(const char *path, s_sites *s) {
         } else if (!strcmp(tok[0], "shim_bd") && nt >= 3 && !strcmp(tok[1], "batch")) {
             s->batch = 1;
             s->nbufs = I(2);
-        } else if (!strcmp(tok[0], "call") && nt >= 4 && s->ncalls < S_MAX_CALLS) {
+        } else if (!strcmp(tok[0], "call") && nt >= 4 && s->ncalls >= S_MAX_CALLS) {
+            s->dropped++;
+        } else if (!strcmp(tok[0], "call") && nt >= 4) {
             s_call *c = &s->calls[s->ncalls];
             memset(c, 0, sizeof(*c));
             c->col = I(2), c->row = I(3);
@@ -1153,6 +1156,58 @@ static void dump_sites(const char *dir, const s_sites *s) {
         cpd_index(dir, "-", 0U, "shim-BD window: not precomputed, runs JIT (see the aiehlc_ctrlpkt build log)");
 }
 
+/* AIEHLC_CTRLPKT_REC=<file>: the register writes aie-rt records for every window call (the same backend that
+ * builds the segments), for checkers that decode the packets back. BD calls are recorded at the address
+ *   0x0001000800000000 + (host arg << 36) + byte offset
+ * and also print rt_seq_shim_bd_addr_fields() of it (the 3 fields the runtime ORs in at the call's patch words).
+ *   rec <call> <kind> <col> <row> <addr> fld <f0> <f1> <f2> n <k> <reg>=<val> ...  (reg = tile register offset) */
+static uint64_t rec_addr(const s_call *c) {
+    return 0x0001000800000000ULL + ((uint64_t)(c->argidx < 0 ? 0 : c->argidx) << 36) + (uint64_t)c->off;
+}
+
+static int dump_rec(const char *path, const s_sites *s) {
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    for (int i = 0; i < g_ncalls; i++) {
+        const s_call *c = &s->calls[g_call_src[i]];
+        XAie_LocType t = XAie_TileLoc((u8)c->col, (u8)c->row);
+        uint64_t addr = 0U;
+        uint32_t fld[3] = {0U, 0U, 0U};
+        AieRC rc;
+        g_nrec = 0U;
+        g_bad = 0;
+        if (c->kind == RT_AOT_CALL_BD || c->kind == RT_AOT_CALL_BD_OOO) {
+            addr = rec_addr(c);
+            rc = record_bd(c, addr) == 0 ? XAIE_OK : XAIE_ERR;
+            if (rc == XAIE_OK)
+                rc = rt_seq_shim_bd_addr_fields(&g_dev, t, addr, fld);
+        } else if (c->kind == RT_AOT_CALL_CH_OOO) {
+            XAie_DmaChannelDesc cd;
+            rc = rt_seq_channel_ooo_desc(&g_dev, t, &cd);
+            if (rc == XAIE_OK)
+                rc = XAie_DmaWriteChannel(&g_dev, &cd, t, (u8)c->ch, (XAie_DmaDirection)c->dir);
+        } else {
+            rc = rt_seq_start_queue(&g_dev, t, (uint8_t)c->ch, (XAie_DmaDirection)c->dir, (uint8_t)c->bd, c->repeat);
+        }
+        if (rc != XAIE_OK || g_bad) {
+            fclose(f);
+            return -1;
+        }
+        fprintf(f, "rec %d %d %d %d 0x%016llx fld 0x%08x 0x%08x 0x%08x n %u", i, c->kind, c->col, c->row,
+                (unsigned long long)addr, (unsigned)fld[0], (unsigned)fld[1], (unsigned)fld[2], (unsigned)g_nrec);
+        for (uint32_t r = 0U; r < g_nrec; r++) {
+            int col = 0, row = 0;
+            uint32_t off = 0U;
+            decode(g_rec[r].regoff, &col, &row, &off);
+            fprintf(f, " %d:%d:0x%05x=0x%08x", col, row, (unsigned)off, (unsigned)g_rec[r].val);
+        }
+        fprintf(f, "\n");
+    }
+    fclose(f);
+    return 0;
+}
+
 int ctrlpkt_emit_sites(const char *sites_path, const char *host_cc, const char *out_hdr, const char *debug_dir) {
     static s_sites s;
     if (parse_sites(sites_path, &s) != 0) {
@@ -1196,7 +1251,15 @@ int ctrlpkt_emit_sites(const char *sites_path, const char *host_cc, const char *
     fclose(f);
     if (debug_dir)
         dump_sites(debug_dir, &s);
-    fprintf(stderr, "aiehlc_ctrlpkt: %s plan_ret=%u writes=%d shim_bd_calls=%d\n", out_hdr, (unsigned)g_plan_n,
-            g_nwout, g_window_ok ? g_ncalls : 0);
+    const char *rec = getenv("AIEHLC_CTRLPKT_REC");
+    if (rec && *rec && g_window_ok && dump_rec(rec, &s) != 0) {
+        fprintf(stderr, "aiehlc_ctrlpkt: AIEHLC_CTRLPKT_REC %s: a call could not be re-recorded\n", rec);
+        return 1;
+    }
+    if (s.dropped)
+        fprintf(stderr, "aiehlc_ctrlpkt: WARNING %d call lines past %d per window were dropped\n", s.dropped,
+                S_MAX_CALLS);
+    fprintf(stderr, "aiehlc_ctrlpkt: %s plan_ret=%u writes=%d shim_bd_calls=%d dropped=%d\n", out_hdr,
+            (unsigned)g_plan_n, g_nwout, g_window_ok ? g_ncalls : 0, s.dropped);
     return 0;
 }

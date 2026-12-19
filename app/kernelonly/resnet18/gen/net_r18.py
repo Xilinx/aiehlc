@@ -80,7 +80,7 @@ def npz_dir():
 
 def plan_env():
     """The environment knobs recipes() depends on (the description file records them as plan.env)."""
-    return {"R18_FUSE_DS": "1" if fuse_ds() else "0"}
+    return {"R18_FUSE_DS": "1" if fuse_ds() else "0", "R18_C3W": ",".join(str(n) for n in sorted(c3w_layers())) or "none"}
 
 
 def _layer_files(npz):
@@ -344,11 +344,40 @@ def write_buffers(out_dir, deploy=None):
 
 # ---- the net_desc contract -------------------------------------------------------------------------------------
 
+WS_KERNEL = "r18_c3w_kernel.cc"  # the weight-resident form of an r18_c3 member (R18_C3W)
+
+
+def c3w_layers():
+    """The r18_c3 layers that take the weight-resident kernel r18_c3w_kernel.cc (2 output planes per mesh column; a
+    128-channel layer as two members of 64, c3w_parts): R18_C3W=<comma list> | none; default the stride-1 3x3 convs
+    of stages 1 and 2 (board-checked in the whole network, 2026-12-12)."""
+    v = os.environ.get("R18_C3W", "2,3,4,5,8,9,10")
+    return set() if v in ("", "none", "0") else {int(x) for x in v.split(",")}
+
+
+def c3w_parts(layer, npz_dir):
+    """Output-channel parts of an r18_c3w layer: 64 channels (2 planes per mesh column) each; 1 for any other layer
+    (net_r18_chain gives net_split.c3_parts this value for the c3w layers)."""
+    if layer not in c3w_layers():
+        return 1
+    with np.load(os.path.join(npz_dir, "layer%03d.npz" % layer)) as z:
+        if str(z["kind"]) != "conv" or int(z["k"]) != 3 or int(z["s"]) != 1:
+            return 1
+        return z["weight"].shape[0] // 64
+
+
 def _knobs(u):
     """INST3_* knobs of a 3x3 stride-1 layer (x86-proven; no board run yet): streamed weights, the largest output
-    block that divides the core's rows, two static band rows where the row is whole 8-px tiles and the add rides."""
+    block that divides the core's rows, two static band rows where the row is whole 8-px tiles and the add rides.
+    A layer of c3w_layers(): resident weights in the r18_c3w block layout (INST3_WS 1), no band rows."""
     ho, w = u["out"].shape[1], u["out"].shape[2]
     nrow = ho // MESH
+    if u["layer_index"] in c3w_layers() and u["W"].shape[0] // 8 in (2 * MESH, 4 * MESH):
+        # 128 output channels: two members (parts) of 64 (c3w_parts)
+        k = {"INST3_WSTREAM": 0, "INST3_WS": 1, "INST3_ROWB": max(r for r in (7, 5, 4, 2, 1) if nrow % r == 0)}
+        if u["add"]:
+            k.update(INST3_ADD=1, INST3_BAND2=0)
+        return k
     k = {"INST3_WSTREAM": 1, "INST3_ROWB": max(r for r in (7, 5, 4, 2, 1) if nrow % r == 0)}
     if u["add"]:
         k["INST3_ADD"] = 1
@@ -397,17 +426,27 @@ def gen_single(g2, layer, out, npz_dir, root, n, leg, form):
         r = CHAIN.gen_member(g2, layer, out, npz_dir, root, n, leg, form)
         if r is not None:
             return r
-    r = c3x.gen_single(g2, layer, out, npz_dir, root, n, leg, form)
-    if r is not None:
-        return r
-    r = stx.gen_single(g2, layer, out, npz_dir, root, n, leg, form)
-    if r is not None:
-        return r
-    if g2.entry(layer, leg).get("family") == s2x.FAMILY and g2.entry(layer, leg).get("status") == "pass":
-        return s2x.gen_single(g2, layer, out, npz_dir, root, n, g2.entry(layer, leg))
-    rec = g2.entry(layer, leg)
+    # an output-channel part of an r18_c3w layer (c3w_parts; the other families' generators know no such leg)
+    part = leg is not None and re.fullmatch(r"h\d+", leg) is not None and c3w_parts(layer, npz_dir) > 1
+    if not part:
+        r = c3x.gen_single(g2, layer, out, npz_dir, root, n, leg, form)
+        if r is not None:
+            return r
+        r = stx.gen_single(g2, layer, out, npz_dir, root, n, leg, form)
+        if r is not None:
+            return r
+    rec = g2.entry(layer, None if part else leg)
+    if rec.get("family") == s2x.FAMILY and rec.get("status") == "pass":
+        return s2x.gen_single(g2, layer, out, npz_dir, root, n, rec)
     if rec.get("family") != "r18_c3" or rec.get("status") != "pass":
         return None
+    if part:  # the part's layer file: its output, addend and per-channel rows (net_r18_chain.write_part_npz)
+        import net_r18_chain
+        k = c3w_parts(layer, npz_dir)
+        if k < 2 or int(leg[1:]) >= k:
+            g2.die(f"layer {layer} has {k} output-channel part(s); no {leg!r}")
+        npz_dir = os.path.dirname(net_r18_chain.write_part_npz(layer, npz_dir, int(leg[1:]), k,
+                                                               os.path.join(os.path.abspath(out), "_part_npz")))
     F = g2.FAMILIES["r18_c3"]
     gen = engine_paths.finder(root)
     out = os.path.abspath(out)
@@ -424,12 +463,27 @@ def gen_single(g2, layer, out, npz_dir, root, n, leg, form):
     defs = {k: int(v) for k, v in re.findall(r"--define\s+(\w+)=(-?\d+)", dtext)}
     assert defs.pop("INST3_N") == nimg
     derived = os.path.join(tmp, "derived_" + F["kernel"])
-    open(derived, "w").write(g2.run([sys.executable, "-I", gen(F["derive"]), gen(F["kernel"])]))
+    ws = str(rec["explicit"].get("INST3_WS", 0)) == "1"
+    if ws:  # the weight-resident form: its own kernel text under the family's file name (same ports and macros)
+        shutil.copyfile(gen(WS_KERNEL), derived)
+        wrf = defs["INST3_CB"] // 8  # the weights in blocks of 8 input-channel blocks (9.2 KB), all held (r18_c3w)
+        defs.update(INST3_IPX2=defs["INST3_PITCH"], INST3_WRF=wrf, INST3_WCF=defs["INST3_CB"] * 9 * 16 * defs["INST3_CO"] // wrf)
+    else:
+        open(derived, "w").write(g2.run([sys.executable, "-I", gen(F["derive"]), gen(F["kernel"])]))
     src = {F["kernel"]: derived, F["test"]: gen(F["test"])}
     for name in (F["kernel"], F["test"]):
         text = open(src[name]).read()
         if rec["add"] == "no":
             text = g2.run([sys.executable, "-I", gen("inst_c3_strip_add.py"), src[name]])
+        if ws and name == F["test"]:  # r18_c3w_kernel.cc: the padded row is the whole P8 row; the weights are port 0
+            for old, new in (("INST3_IPX2 != 8 * (INST3_W + 2)", "INST3_IPX2 != INST3_PITCH"),
+                             ("aiehlc_plan_arrange(1, inst_w, g_w);", "aiehlc_plan_arrange(0, inst_w, g_w);"),
+                             ("layer_inst3<<<mesh>>>(x, g_w, ", "layer_inst3<<<mesh>>>(g_w, x, "),
+                             ("#if INST3_CB != INST3_CO\n", "#if 0 /* r18_c3w: a part (net_r18.c3w_parts) writes CB / k planes */\n")):
+                if text.count(old) not in (1, 2) or (text.count(old) == 2 and "<<<" not in old):
+                    g2.die(f"{F['test']}: expected `{old}` once (the launch: once per INST3_ADD branch) (r18_c3w); "
+                           f"the test changed")
+                text = text.replace(old, new)
         open(os.path.join(tmp, name), "w").write(text)
     zrows = int(np.load(os.path.join(npz_dir, "layer%03d.npz" % layer))["out_p8"].shape[1])
     if zrows != defs["INST3_NR"] + 2:  # the network layout gives the OUTPUT taller planes (layer 10: 33 rows)
@@ -448,6 +502,8 @@ def gen_single(g2, layer, out, npz_dir, root, n, leg, form):
               "--single-plan"])
     shutil.rmtree(tmp, ignore_errors=True)
     env_b = dict(g2.C3_BUILD_ENV)
+    if ws:  # the addend rider of a 16-round launch in parts (planriderstream: AIEHLC_PLAN_RIDE_PARTS; board 73 -> 64 us)
+        env_b["AIEHLC_PLAN_RIDE_PARTS"] = "1"
     with open(os.path.join(out, "build.env"), "w") as f:
         f.write(f"TEST {prefix + F['test']}\nFAMILY r18_c3\nLAYER {layer}\nN {nimg}\n")
         if zrows != defs["INST3_NR"] + 2:

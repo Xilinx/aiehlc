@@ -387,6 +387,8 @@ static void attachCoreOffloadPlan(ConversionPatternRewriter &rewriter, dfschedul
         d.append("packet_id", rewriter.getI32IntegerAttr(e.packetId));
         d.append("enable_packet", rewriter.getBoolAttr(e.enablePacket));
         d.append("ooo_bd_id", rewriter.getI32IntegerAttr(e.oooBdId));
+        if (e.pongOooBdId >= 0) // one shim BD per block: the pong BD names its own (absent otherwise)
+            d.append("pong_ooo_bd_id", rewriter.getI32IntegerAttr(e.pongOooBdId));
         d.append("bd_len_bytes", rewriter.getI32IntegerAttr(e.bdLenBytes));
         d.append("pp_depth", rewriter.getI32IntegerAttr(e.ppDepth));
         entries.push_back(rewriter.getDictionaryAttr(d));
@@ -886,11 +888,12 @@ analyzeKernelParams(Operation *rootOp, KernelResourceManager &resourceMgr, Type 
         bool isInput = false;
         bool isValidParam = false;
 
-        if (fromType && *fromType == "shim" && toType && *toType == "core") {
+        auto isDmaEndK = [](std::optional<StringRef> t) { return t && (*t == "shim" || *t == "mem"); };
+        if (isDmaEndK(fromType) && toType && *toType == "core") {
             // shim -> core: Input parameter (MM2S - data flows into kernel)
             isInput = true;
             isValidParam = true;
-        } else if (fromType && *fromType == "core" && toType && *toType == "shim") {
+        } else if (fromType && *fromType == "core" && isDmaEndK(toType)) {
             // core -> shim: Output parameter (S2MM - data flows out of kernel)
             isInput = false;
             isValidParam = true;
@@ -1004,7 +1007,14 @@ analyzeKernelParams(Operation *rootOp, KernelResourceManager &resourceMgr, Type 
                             // B's view is its tile_cols x K block, sent whole in every m-round: dividing
                             // it gave a window of tile_cols*effK/mRounds (24 elements instead of 512 for
                             // the P4bk c013 kernel) and a core/shim mismatch.
-                            if (viewRows <= 0 || viewRows == tileRows)
+                            // Tell them apart by size, as the host does (flowtransfer_kernel.cpp): A's
+                            // per-k-round data is tile_rows x effK. The view's first dim is no proof:
+                            // B's view is [full_k / mesh cols, N], which equals tile_rows whenever
+                            // full_k == M (gemm_q<256,64,192,64,16>: B's window came out 256, not 1024).
+                            const int64_t effK = tiling.effectiveK;
+                            const bool mSide = effK > 0 ? perCoreSizeForBuf == tileRows * effK
+                                                        : (viewRows <= 0 || viewRows == tileRows);
+                            if (mSide)
                                 perCoreSizeForBuf = perCoreSizeForBuf / mRounds;
                         }
                     }
@@ -1086,7 +1096,9 @@ analyzeKernelParams(Operation *rootOp, KernelResourceManager &resourceMgr, Type 
                 // acquires block-sized windows per round -> silent lock deadlock.
                 // Must stay in lockstep with computeCoreIterations (host side).
                 if (!isSpatialHaloPort && !isKSplitHaloPort) {
-                    const int64_t capBytes = routing::lookupWindowBytes(tensorInfo, paramInfo.funcArgIndex);
+                    int64_t capBytes = routing::lookupWindowBytes(tensorInfo, paramInfo.funcArgIndex);
+                    if (capBytes <= 0 && paramInfo.isInput)
+                        capBytes = blueprint_sched::plannedHaloInputBlockBytes(tensorInfo, paramInfo.funcArgIndex);
                     int64_t elemBytes =
                         paramInfo.elementType.isIntOrFloat() ? paramInfo.elementType.getIntOrFloatBitWidth() / 8 : 1;
                     if (capBytes > 0 && elemBytes > 0) {
@@ -1378,10 +1390,12 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
         auto fromType = fromFlowConfig.getType();
         auto toType = toFlowConfig.getType();
 
-        if (fromType && *fromType == "shim") {
+        // mtchain: "mem" (MemTile-ended, resident_mt) lowers like "shim".
+        auto isDmaEndK = [](std::optional<StringRef> t) { return t && (*t == "shim" || *t == "mem"); };
+        if (isDmaEndK(fromType)) {
             shimFlowConfig = fromFlowConfig;
             coreFlowConfig = toFlowConfig;
-        } else if (toType && *toType == "shim") {
+        } else if (isDmaEndK(toType)) {
             shimFlowConfig = toFlowConfig;
             coreFlowConfig = fromFlowConfig;
         } else {
@@ -1467,7 +1481,8 @@ struct FlowTransferConversion : public OpConversionPattern<dfscheblueprint::Flow
                 blueprint_sched::FlowLoweringCtx fc(rewriter, loc, op);
                 fc.shimFlowConfig = shimFlowConfig;
                 fc.coreFlowConfig = coreFlowConfig;
-                fc.shimIsSender = (fromType && *fromType == "shim");
+                fc.shimIsSender = isDmaEndK(fromType);
+                fc.memTileEnd = (fromType && *fromType == "mem") || (toType && *toType == "mem");
                 fc.shimTileGroup = shimTileGroup;
                 fc.coreTileGroup = coreTileGroup;
                 fc.basePacketId = basePacketId;

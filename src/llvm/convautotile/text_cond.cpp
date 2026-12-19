@@ -1,6 +1,9 @@
 /******************************************************************************
  * Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Text pre-pass that resolves the decidable preprocessor conditionals (see
+ * text_cond.h for the contract).
  ******************************************************************************/
 #include "text_cond.h"
 
@@ -14,6 +17,9 @@
 namespace convautotile {
 namespace {
 
+// ---------------------------------------------------------------------------
+// Comments and lines
+// ---------------------------------------------------------------------------
 std::string blankImpl(const std::string &s) {
     std::string o = s;
     const size_t n = s.size();
@@ -82,11 +88,12 @@ std::string trimWs(const std::string &s) {
     return s.substr(b, e - b + 1);
 }
 
+// A logical line: physical lines [first, last] joined by backslash-newline.
 struct Logical {
     size_t first = 0, last = 0;
     bool directive = false;
-    std::string name;
-    std::string arg;
+    std::string name; // directive name ("" for the null directive)
+    std::string arg;  // directive argument, trimmed, comments blanked
 };
 
 Logical parseLogical(const std::vector<std::string> &bl, size_t first, size_t &next) {
@@ -124,6 +131,7 @@ Logical parseLogical(const std::vector<std::string> &bl, size_t first, size_t &n
 bool isIdStart(char c) { return std::isalpha((unsigned char)c) || c == '_'; }
 bool isIdChar(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
 
+// The identifier at the start of s, or "".
 std::string leadingId(const std::string &s) {
     if (s.empty() || !isIdStart(s[0]))
         return "";
@@ -133,10 +141,13 @@ std::string leadingId(const std::string &s) {
     return s.substr(0, q);
 }
 
+// ---------------------------------------------------------------------------
+// Constant expressions over the macro table
+// ---------------------------------------------------------------------------
 struct Tok {
     bool num = false;
     long long v = 0;
-    std::string s;
+    std::string s; // identifier or operator text
 };
 
 bool tokenize(const std::string &e, std::vector<Tok> &out) {
@@ -196,11 +207,12 @@ bool tokenize(const std::string &e, std::vector<Tok> &out) {
             i++;
             continue;
         }
-        return false;
+        return false; // '.', ',', '[', literals, ...: not a decidable form
     }
     return true;
 }
 
+// Names the text front end must never decide: compiler / flag macros.
 bool isEnvName(const std::string &n) {
     static const std::set<std::string> fixed = {"AIE_GEN", "AIE_API_X86EMU_H", "NDEBUG"};
     if (n.size() >= 2 && n[0] == '_' && n[1] == '_')
@@ -209,8 +221,8 @@ bool isEnvName(const std::string &n) {
 }
 
 struct MacroEnv {
-    std::map<std::string, std::string> macros;
-    std::set<std::string> poisoned;
+    std::map<std::string, std::string> macros; // object-like, live, decided
+    std::set<std::string> poisoned;            // value unknown to the text pass
 };
 
 bool expandTokens(const std::vector<Tok> &in, const MacroEnv &env, int depth, std::vector<Tok> &out) {
@@ -225,7 +237,7 @@ bool expandTokens(const std::vector<Tok> &in, const MacroEnv &env, int depth, st
             return false;
         auto it = env.macros.find(t.s);
         if (it == env.macros.end())
-            return false;
+            return false; // not in the text: unknown value
         std::vector<Tok> body;
         if (!tokenize(it->second, body))
             return false;
@@ -235,6 +247,7 @@ bool expandTokens(const std::vector<Tok> &in, const MacroEnv &env, int depth, st
     return true;
 }
 
+// Replace defined(X) / defined X by 1 or 0 (before any expansion).
 bool resolveDefined(const std::vector<Tok> &in, const MacroEnv &env, std::vector<Tok> &out) {
     for (size_t i = 0; i < in.size(); i++) {
         if (in[i].num || in[i].s != "defined") {
@@ -265,6 +278,7 @@ bool resolveDefined(const std::vector<Tok> &in, const MacroEnv &env, std::vector
     return true;
 }
 
+// Recursive-descent evaluator of the C integer constant expression grammar.
 struct Eval {
     const std::vector<Tok> &t;
     size_t p = 0;
@@ -436,6 +450,7 @@ struct Eval {
     }
 };
 
+// Decide one #if / #elif condition (text). Returns false when undecidable.
 bool decideCond(const std::string &cond, const MacroEnv &env, bool &value) {
     std::vector<Tok> raw, dfd, full;
     if (!tokenize(cond, raw) || raw.empty())
@@ -452,6 +467,9 @@ bool decideCond(const std::string &cond, const MacroEnv &env, bool &value) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Group lookahead and the main walk
+// ---------------------------------------------------------------------------
 struct Branch {
     bool isElse = false;
     std::string cond;
@@ -465,6 +483,7 @@ std::string ifdefCond(const Logical &L) {
     return L.arg;
 }
 
+// Branches of the group opened at logical index `open`; `end` = its #endif (or -1).
 std::vector<Branch> groupBranches(const std::vector<Logical> &ls, size_t open, long &end) {
     std::vector<Branch> br;
     br.push_back({false, ifdefCond(ls[open])});
@@ -491,6 +510,7 @@ std::vector<Branch> groupBranches(const std::vector<Logical> &ls, size_t open, l
     return br;
 }
 
+// Decide a group: taken branch index, -1 for none, or -2 when undecidable.
 int decideGroup(const std::vector<Branch> &br, const MacroEnv &env) {
     for (size_t i = 0; i < br.size(); i++) {
         if (br[i].isElse)
@@ -520,6 +540,12 @@ struct Walker {
     std::vector<Frame> frames;
     int decided = 0;
     std::string out;
+    // resolveConditionalsRange: inside the physical lines [dropFirst, dropLast] the directive lines of a decided
+    // group are emitted empty too, and an undecided group opening there is counted.
+    long dropFirst = -1, dropLast = -1;
+    int undecidedInRange = 0;
+
+    bool inDrop(const Logical &L) const { return dropFirst >= 0 && (long)L.first >= dropFirst && (long)L.last <= dropLast; }
 
     Walker(const std::vector<std::string> &o, const std::vector<std::string> &b) : orig(o), bl(b) {}
 
@@ -534,7 +560,7 @@ struct Walker {
         for (size_t i = a; i <= b; i++)
             out += keep ? orig[i] : (orig[i].empty() || orig[i].back() != '\n' ? "" : "\n");
     }
-
+    // A define / undef in live text: keep the value table exact, or poison the name.
     void define(const Logical &L) {
         std::string name = leadingId(L.arg);
         if (name.empty())
@@ -584,6 +610,8 @@ struct Walker {
             f.branchEmit = true;
             frames.push_back(f);
             emitRange(L.first, L.last, true);
+            if (inDrop(L))
+                undecidedInRange++;
             return;
         }
         decided++;
@@ -591,7 +619,7 @@ struct Walker {
         f.branch = 0;
         f.branchEmit = (taken == 0);
         frames.push_back(f);
-        emitRange(L.first, L.last, true);
+        emitRange(L.first, L.last, !inDrop(L)); // directives of a decided group stay as written
     }
     void branchDirective(const Logical &L) {
         if (frames.empty()) {
@@ -605,7 +633,7 @@ struct Walker {
             emitRange(L.first, L.last, f.parentEmit);
         } else {
             f.branchEmit = f.parentEmit && f.branch == f.taken;
-            emitRange(L.first, L.last, f.parentEmit);
+            emitRange(L.first, L.last, f.parentEmit && !inDrop(L));
         }
     }
     void endif(const Logical &L) {
@@ -615,7 +643,7 @@ struct Walker {
         }
         Frame f = frames.back();
         frames.pop_back();
-        emitRange(L.first, L.last, f.parentEmit);
+        emitRange(L.first, L.last, f.parentEmit && (f.undecided || !inDrop(L)));
     }
     void run() {
         size_t i = 0;
@@ -659,10 +687,31 @@ std::string blankComments(const std::string &src) { return blankImpl(src); }
 std::string resolveConditionalsText(const std::string &src, int *decided) {
     std::vector<std::string> orig = splitLines(src);
     std::vector<std::string> bl = splitLines(blankImpl(src));
-    if (orig.size() != bl.size())
+    if (orig.size() != bl.size()) // cannot happen: blanking keeps every newline
         return src;
     Walker w(orig, bl);
     w.run();
+    if (decided)
+        *decided = w.decided;
+    return w.out;
+}
+
+std::string resolveConditionalsRange(const std::string &src, long firstLine, long lastLine, int *undecided,
+                                     int *decided) {
+    std::vector<std::string> orig = splitLines(src);
+    std::vector<std::string> bl = splitLines(blankImpl(src));
+    if (undecided)
+        *undecided = 0;
+    if (decided)
+        *decided = 0;
+    if (orig.size() != bl.size()) // cannot happen: blanking keeps every newline
+        return src;
+    Walker w(orig, bl);
+    w.dropFirst = firstLine;
+    w.dropLast = lastLine;
+    w.run();
+    if (undecided)
+        *undecided = w.undecidedInRange;
     if (decided)
         *decided = w.decided;
     return w.out;

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 
 namespace convautotile {
@@ -647,6 +648,44 @@ std::vector<std::string> splitTopArgs(const std::string &args) {
     return out;
 }
 
+// ROWS, COLS of a mesh declaration `call` (for messages), as integers over the source's macros.
+static MeshShape evalMeshDims(const std::string &call, const std::vector<std::string> &dims,
+                              const std::map<std::string, std::string> &macros) {
+    MeshShape ms;
+    long v[2];
+    for (int i = 0; i < 2; i++) {
+        const std::string &e = dims[i];
+        Parser ps(e, macros);
+        if (ps.parseExprOnly(v[i]))
+            continue;
+        ms.why = call + ": " + (i ? "COLS" : "ROWS") + " `" + e + "` is not an integer constant expression";
+        bool ident = !e.empty() && !std::isdigit((unsigned char)e[0]) &&
+                     std::all_of(e.begin(), e.end(), [](char c) { return isIdent(c); });
+        if (ident && !macros.count(e))
+            ms.why += " -- no `#define " + e +
+                      "` in the source or in a header #included from the source's directory "
+                      "(macros are read from those files only)";
+        return ms;
+    }
+    ms.rows = (int)v[0];
+    ms.cols = (int)v[1];
+    return ms;
+}
+
+// The mesh of the arguments of a `partition(` call: `{...}, ROWS, COLS` or `ROWS, COLS`.
+static MeshShape partitionMesh(const std::string &args, const std::map<std::string, std::string> &macros) {
+    MeshShape ms;
+    const std::string call = "device.partition(" + args + ")";
+    auto parts = splitTopArgs(args);
+    if (!parts.empty() && !parts[0].empty() && parts[0][0] == '{')
+        parts.erase(parts.begin()); // the {...} partition
+    if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) {
+        ms.why = call + " has no ROWS, COLS arguments after the {...} partition";
+        return ms;
+    }
+    return evalMeshDims(call, {parts[parts.size() - 2], parts[parts.size() - 1]}, macros);
+}
+
 // The launch mesh shape, from either declaration form:
 //   `<obj>.partition({...}, ROWS, COLS)` / `<obj>.partition(ROWS, COLS)`
 //   `aieArray <name>(ROWS, COLS)`  (= partition(ROWS, COLS); launched as `k<<<name>>>`)
@@ -713,23 +752,148 @@ MeshShape findMeshShape(const std::string &blank, const std::map<std::string, st
             return ms;
         }
     }
-    long v[2];
-    for (int i = 0; i < 2; i++) {
-        const std::string &e = dims[i];
-        Parser ps(e, macros);
-        if (ps.parseExprOnly(v[i]))
+    return evalMeshDims(call, dims, macros);
+}
+
+// The text of a mesh expression `e` (the `M` of `k<<<M>>>`, or a mesh variable's initializer), found at
+// offset `at` of the comment-blanked source: a `.partition(...)` call, an `aieDim(R, C)` / `aieArray(R, C)`
+// construction, or the name of a mesh variable declared before `at` (the nearest declaration in front of
+// the use: `aieMesh m = device.partition({...}, R, C);`, `aieDim m(R, C);`, `aieMesh m2 = m;` ...).
+static MeshShape meshOfExpr(const std::string &blank, const std::map<std::string, std::string> &macros,
+                            const std::string &e, size_t at, int depth) {
+    MeshShape ms;
+    auto trimmed = [](const std::string &x) {
+        size_t a = x.find_first_not_of(" \t\r\n"), b = x.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : x.substr(a, b - a + 1);
+    };
+    const std::string x = trimmed(e);
+    if (size_t p = x.find(".partition("); p != std::string::npos) {
+        size_t open = p + 10, close = matchClose(x, open, '(', ')');
+        if (close == std::string::npos) {
+            ms.why = "the partition( call of `" + x + "` has no closing ')'";
+            return ms;
+        }
+        return partitionMesh(x.substr(open + 1, close - open - 1), macros);
+    }
+    for (const char *type : {"aieDim", "aieArray"}) {
+        const size_t n = std::string(type).size();
+        if (x.compare(0, n, type) != 0 || x.size() <= n)
             continue;
-        ms.why = call + ": " + (i ? "COLS" : "ROWS") + " `" + e + "` is not an integer constant expression";
-        bool ident = !e.empty() && !std::isdigit((unsigned char)e[0]) &&
-                     std::all_of(e.begin(), e.end(), [](char c) { return isIdent(c); });
-        if (ident && !macros.count(e))
-            ms.why += " -- no `#define " + e +
-                      "` in the source or in a header #included from the source's directory "
-                      "(macros are read from those files only)";
+        size_t i = x.find_first_not_of(" \t\r\n", n);
+        if (i == std::string::npos || (x[i] != '(' && x[i] != '{'))
+            continue;
+        size_t close = matchClose(x, i, x[i], x[i] == '(' ? ')' : '}');
+        if (close == std::string::npos)
+            continue;
+        auto parts = splitTopArgs(x.substr(i + 1, close - i - 1));
+        if (parts.size() < 2) {
+            ms.why = x + " needs (ROWS, COLS)";
+            return ms;
+        }
+        return evalMeshDims(x, {parts[0], parts[1]}, macros);
+    }
+    const bool ident = !x.empty() && !std::isdigit((unsigned char)x[0]) &&
+                       std::all_of(x.begin(), x.end(), [](char c) { return isIdent(c); });
+    if (!ident || depth > 4) {
+        ms.why = "`" + x + "` is not a mesh variable, a partition(...) call or an aieDim(ROWS, COLS)";
         return ms;
     }
-    ms.rows = (int)v[0];
-    ms.cols = (int)v[1];
+    // the nearest declaration of the variable in front of the use: `<type> x = init;`, `<type> x(args);`,
+    // `<type> x{args};`
+    size_t decl = std::string::npos, declType = 0;
+    for (size_t t = findToken(blank, x, 0); t != std::string::npos && t < at; t = findToken(blank, x, t + 1)) {
+        size_t b = t;
+        while (b > 0 && std::isspace((unsigned char)blank[b - 1]))
+            b--;
+        size_t tb = b;
+        while (tb > 0 && isIdent(blank[tb - 1]))
+            tb--;
+        const std::string type = blank.substr(tb, b - tb);
+        if (type == "aieMesh" || type == "aieDim" || type == "aieArray" || type == "auto")
+            decl = t, declType = tb;
+    }
+    if (decl == std::string::npos) {
+        ms.why = "no declaration of the mesh `" + x + "` (aieMesh / aieDim / aieArray) in front of its launch";
+        return ms;
+    }
+    const std::string type = blank.substr(declType, blank.find_first_of(" \t\r\n", declType) - declType);
+    size_t i = blank.find_first_not_of(" \t\r\n", decl + x.size());
+    if (i == std::string::npos) {
+        ms.why = "the declaration of the mesh `" + x + "` is not complete";
+        return ms;
+    }
+    if (blank[i] == '=') {
+        size_t semi = blank.find(';', i);
+        if (semi == std::string::npos) {
+            ms.why = "the declaration of the mesh `" + x + "` has no ';'";
+            return ms;
+        }
+        return meshOfExpr(blank, macros, blank.substr(i + 1, semi - i - 1), decl, depth + 1);
+    }
+    if (blank[i] == '(' || blank[i] == '{') {
+        size_t close = matchClose(blank, i, blank[i], blank[i] == '(' ? ')' : '}');
+        if (close == std::string::npos) {
+            ms.why = "the declaration of the mesh `" + x + "` has no closing bracket";
+            return ms;
+        }
+        const std::string args = blank.substr(i + 1, close - i - 1);
+        if (type == "aieDim" || type == "aieArray") {
+            auto parts = splitTopArgs(args);
+            if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) {
+                ms.why = type + " " + x + "(" + args + ") needs (ROWS, COLS)";
+                return ms;
+            }
+            return evalMeshDims(type + " " + x + "(" + args + ")", {parts[0], parts[1]}, macros);
+        }
+        return meshOfExpr(blank, macros, args, decl, depth + 1); // aieMesh m(device.partition(...)) / m(other)
+    }
+    ms.why = "the mesh `" + x + "` is declared without a shape (" + type + " " + x + ";)";
+    return ms;
+}
+
+// The mesh the kernel `kernel` is launched on: the `M` of its `kernel[<...>]<<<M>>>(...)` launches, resolved
+// by meshOfExpr. 0x0 with `why` when the kernel has no launch in the source, a launch mesh is not resolved,
+// or its launches name meshes of different shapes.
+MeshShape findKernelMeshShape(const std::string &blank, const std::map<std::string, std::string> &macros,
+                              const std::string &kernel) {
+    MeshShape ms;
+    int launches = 0;
+    for (size_t t = findToken(blank, kernel, 0); t != std::string::npos; t = findToken(blank, kernel, t + 1)) {
+        size_t q = blank.find_first_not_of(" \t\r\n", t + kernel.size());
+        if (q == std::string::npos)
+            break;
+        if (blank[q] == '<' && blank.compare(q, 3, "<<<") != 0) { // kernel<template args><<<
+            size_t close = matchClose(blank, q, '<', '>');
+            if (close == std::string::npos)
+                continue;
+            q = blank.find_first_not_of(" \t\r\n", close + 1);
+            if (q == std::string::npos)
+                break;
+        }
+        if (blank.compare(q, 3, "<<<") != 0)
+            continue;
+        size_t end = blank.find(">>>", q + 3);
+        if (end == std::string::npos)
+            continue;
+        MeshShape one = meshOfExpr(blank, macros, blank.substr(q + 3, end - q - 3), t, 0);
+        if (one.rows <= 0 || one.cols <= 0) {
+            one.rows = one.cols = 0;
+            if (one.why.empty())
+                one.why = "the launch mesh of " + kernel + " is not a positive ROWS x COLS";
+            return one;
+        }
+        if (launches && (one.rows != ms.rows || one.cols != ms.cols)) {
+            MeshShape bad;
+            bad.why = kernel + " is launched on a " + std::to_string(ms.rows) + "x" + std::to_string(ms.cols) +
+                      " mesh and on a " + std::to_string(one.rows) + "x" + std::to_string(one.cols) +
+                      " mesh: one mesh shape per kernel";
+            return bad;
+        }
+        ms = one;
+        launches++;
+    }
+    if (!launches)
+        ms.why = "no launch " + kernel + "<<<mesh>>>(...) in the source";
     return ms;
 }
 
@@ -1094,17 +1258,121 @@ DesugarResult desugarConvMapping(std::string &src, const std::string &srcDir, co
 std::string sourceBlankComments(const std::string &s) { return blankComments(s); }
 size_t sourceMatchClose(const std::string &s, size_t open, char o, char c) { return matchClose(s, open, o, c); }
 size_t sourceFindToken(const std::string &s, const std::string &word, size_t from) { return findToken(s, word, from); }
+// AIEHLC_SOURCE_MEMO=1 (off by default): the macros and the comment-blanked text of the LAST source asked for are
+// kept. The per-kernel loops of the kernel analysis (inferKernelOnly, verifySpaceKernels: sourceKernelLaunchMesh
+// per kernel) ask for both once per kernel with the same whole-program text: 4.9 s per kernel on the 17 MB text
+// of a 465-kernel program, 38 minutes on one thread -- the largest part of that front end. Same results: the memo
+// is keyed on the complete text and the directory; headers are assumed not to change while one aiehlc runs.
+bool sourceMemoEnabled() {
+    const char *e = std::getenv("AIEHLC_SOURCE_MEMO");
+    return e && *e && std::string(e) != "0";
+}
 std::map<std::string, std::string> sourceMacros(const std::string &src, const std::string &srcDir) {
+    static std::mutex mu;
+    static std::string memoSrc, memoDir;
+    static std::map<std::string, std::string> memo;
+    static bool memoValid = false;
+    const bool on = sourceMemoEnabled();
+    if (on) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (memoValid && memoDir == srcDir && memoSrc == src)
+            return memo;
+    }
     std::map<std::string, std::string> m;
     collectMacros(src, srcDir, m, 0);
+    // the compiler's own constants a kernel's shapes may use (aiehlc_plan_api.h / aie_block_io.h define them for the
+    // compilers; the source's own #define wins)
+    m.emplace("AIE_LAUNCH_HEADER_REGION", "1024");
+    if (on) {
+        std::lock_guard<std::mutex> lock(mu);
+        memoSrc = src, memoDir = srcDir, memo = m, memoValid = true;
+    }
     return m;
+}
+// blankComments(src), kept for the last source when AIEHLC_SOURCE_MEMO=1.
+std::string sourceBlankMemo(const std::string &src) {
+    if (!sourceMemoEnabled())
+        return blankComments(src);
+    static std::mutex mu;
+    static std::string memoSrc, memoBlank;
+    static bool memoValid = false;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!memoValid || memoSrc != src)
+        memoSrc = src, memoBlank = blankComments(src), memoValid = true;
+    return memoBlank;
+}
+// blankComments(s) by pointer, for the memo below: the same automaton (a quote runs to the same quote, a backslash
+// skips a character, `//` to the end of the line, `/*` to the next `*/` or the end) without a std::string::compare
+// per character. unitest/test_trace_routing.cpp testBlankPrefixMemo compares it with blankComments on random text.
+static std::string blankCommentsFast(const std::string &s) {
+    std::string r = s;
+    const size_t n = s.size();
+    const char *p = s.data();
+    size_t i = 0;
+    while (i < n) {
+        const char c = p[i];
+        if (c == '"' || c == '\'') {
+            i++;
+            while (i < n && p[i] != c) {
+                if (p[i] == '\\')
+                    i++;
+                i++;
+            }
+            i++;
+        } else if (c == '/' && i + 1 < n && p[i + 1] == '/') {
+            while (i < n && p[i] != '\n')
+                r[i++] = ' ';
+        } else if (c == '/' && i + 1 < n && p[i + 1] == '*') {
+            size_t e = s.find("*/", i + 2);
+            e = (e == std::string::npos) ? n : e + 2;
+            for (; i < e; i++)
+                if (r[i] != '\n')
+                    r[i] = ' ';
+        } else {
+            i++;
+        }
+    }
+    return r;
+}
+// The first `end` characters of blankComments(s) (at least: the whole of it without AIEHLC_SOURCE_MEMO=1). The serial
+// loop of the kernel analysis asks per kernel for the blanked parameter list (portDeclLine) and the blanked body
+// (staticBlockBounds) of a kernel in a whole-program text: two passes over 17 MB per kernel of a 465-kernel program,
+// 410 s on one thread. With the memo, the blanked text of the last source is kept, and it also answers for a
+// source that only shares a PREFIX with it: the loop rewrites one kernel after each analysis, last kernel first,
+// so the text in front of the next kernel is still the memo's. Character i of the blanked text depends on
+// s[0 .. i + 1] only (the automaton reads left to right and looks one character ahead for `//`, `/*`), so with L
+// common leading characters the first L - 1 blanked characters are the same.
+std::string sourceBlankCommentsPrefix(const std::string &s, size_t end) {
+    if (!sourceMemoEnabled())
+        return blankComments(s);
+    static std::mutex mu;
+    static std::string memoSrc, memoBlank;
+    static bool memoValid = false;
+    end = std::min(end, s.size());
+    std::lock_guard<std::mutex> lock(mu);
+    if (memoValid) {
+        const size_t m = std::min(s.size(), memoSrc.size());
+        const size_t common = std::mismatch(s.begin(), s.begin() + m, memoSrc.begin()).first - s.begin();
+        const size_t valid = (common == s.size() && common == memoSrc.size()) ? common : (common ? common - 1 : 0);
+        if (end <= valid)
+            return memoBlank.substr(0, end);
+    }
+    memoSrc = s, memoBlank = blankCommentsFast(s), memoValid = true;
+    return memoBlank.substr(0, end);
 }
 bool sourceEvalInt(const std::string &expr, const std::map<std::string, std::string> &macros, long &v) {
     Parser ps(expr, macros);
     return ps.parseExprOnly(v);
 }
 std::pair<int, int> sourceLaunchMesh(const std::string &src, const std::string &srcDir, std::string *why) {
-    MeshShape ms = findMeshShape(blankComments(src), sourceMacros(src, srcDir));
+    MeshShape ms = findMeshShape(sourceBlankMemo(src), sourceMacros(src, srcDir));
+    if (why)
+        *why = ms.why;
+    return {ms.rows, ms.cols};
+}
+std::pair<int, int> sourceKernelLaunchMesh(const std::string &src, const std::string &srcDir, const std::string &kernel,
+                                           std::string *why) {
+    MeshShape ms = findKernelMeshShape(sourceBlankMemo(src), sourceMacros(src, srcDir), kernel);
     if (why)
         *why = ms.why;
     return {ms.rows, ms.cols};

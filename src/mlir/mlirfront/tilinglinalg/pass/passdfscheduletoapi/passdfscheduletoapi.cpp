@@ -5,6 +5,8 @@
 
 #include "passdfscheduletoapi.h"
 #include "aie_runtime_resource.h"
+#include "hw/ResourceManager.h"
+#include "../dataflowplan/planresident.h"
 #include "../dataflowplan/plantarget.h"
 #include "mlir/Conversion/SCFToEmitC/SCFToEmitC.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -15,16 +17,22 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Target/Cpp/CppEmitter.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
+#include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -113,6 +121,699 @@ static int64_t constBdId(dfschedule::ConfigDmaBdOp op) {
     return -2;
 }
 
+// megak M1.4.3.2.2.1 Pb (GAP-3c197b): AIE-ML MemTile BD numbering per (tile, channel). aie-rt
+// _XAieMl_MemTileDmaCheckBdChValidity accepts BDs 0..23 on the even MemTile channels and 24..47 on the odd ones, but
+// the BD ids reaching this pass are numbered per tile only: conv1's OOO t8 write (S2MM ch1) got BDs 2..5 (palmyra213
+// "Invalid BdNum, ChNum combination. BdNum: 2 ChNum: 1"), and the c1-view staging hop used BD 2 on S2MM ch0 as well.
+// Before lowering, every MemTile (row 1) dma_bd whose channel is known -- the create_io it feeds, its linked_bd /
+// next_bd chain, or (OOO S2MM channel) the core BD whose out_of_order_bd_id + packet_id select it -- is renumbered:
+// even channels keep 0..23, odd channels move to 24..47 (old id + 24), with the next_bd attribute, the staging hop's
+// S2MM BD (mt_stage field 7) and every core / shim out_of_order_bd_id that points at a moved BD. An id outside its
+// channel's range (more BDs on one channel parity than the 24 the hardware has) is an error. Core and shim BD ids are
+// not touched (a module without MemTile BDs lowers byte-identically). AIEHLC_MEMTILE_BD_SPAN=N (1..24) narrows the
+// per-parity range to N BDs (regression neg case only).
+static bool renumberMemTileBds(ModuleOp moduleOp) {
+    int span = 24;
+    if (const char *e = std::getenv("AIEHLC_MEMTILE_BD_SPAN")) {
+        int v = std::atoi(e);
+        if (v >= 1 && v <= 24)
+            span = v;
+    }
+    auto constI = [](Value v) -> int64_t {
+        if (v)
+            if (auto c = v.getDefiningOp<arith::ConstantOp>())
+                if (auto a = mlir::dyn_cast<IntegerAttr>(c.getValue()))
+                    return a.getInt();
+        return INT64_MIN;
+    };
+    auto tileOf = [](Value t) -> std::pair<int32_t, int32_t> {
+        if (auto d = t.getDefiningOp<dfschedule::DeclareTileOp>())
+            return {d.getCol(), d.getRow()};
+        return {-1, -1};
+    };
+    auto scopeOf = [&](Operation *o) {
+        while (o->getParentOp() && o->getParentOp() != moduleOp.getOperation())
+            o = o->getParentOp();
+        return o;
+    };
+    using TileKey = std::tuple<Operation *, int32_t, int32_t>; // scope, col, row
+    SmallVector<dfschedule::ConfigDmaBdOp> mtBds, otherBds;
+    moduleOp.walk([&](dfschedule::ConfigDmaBdOp bd) {
+        (tileOf(bd.getTile()).second == 1 ? mtBds : otherBds).push_back(bd);
+    });
+    if (mtBds.empty())
+        return true;
+    DenseMap<Operation *, int32_t> chOf;
+    bool ok = true;
+    std::map<TileKey, std::set<int32_t>> oooCh;          // MemTile OOO-enabled S2MM channels
+    std::map<std::tuple<Operation *, int64_t, int64_t>, int> shimOooTarget; // (scope, bd, pkt) of shim OOO BDs
+    std::set<std::tuple<Operation *, int32_t, int32_t>> shimOooCh;
+    moduleOp.walk([&](dfschedule::ConfigCreateIoOp io) {
+        auto [col, row] = tileOf(io.getTile());
+        auto bd = io.getBdConfig().getDefiningOp<dfschedule::ConfigDmaBdOp>();
+        int32_t ch = static_cast<int32_t>(io.getChannel());
+        if (row == 0 && io.getEnableOutOfOrder() && io.getDirection() == "S2MM")
+            shimOooCh.insert({scopeOf(io), col, ch});
+        if (row != 1 || !bd)
+            return;
+        auto it = chOf.find(bd.getOperation());
+        if (it != chOf.end() && (it->second & 1) != (ch & 1)) {
+            io.emitError("MemTile BD feeds create_io on channels ") << it->second << " and " << ch
+                                                                     << " of different parity";
+            ok = false;
+        }
+        chOf[bd.getOperation()] = ch;
+        if (io.getEnableOutOfOrder() && io.getDirection() == "S2MM")
+            oooCh[{scopeOf(io), col, row}].insert(ch);
+    });
+    for (auto bd : otherBds) {
+        auto [col, row] = tileOf(bd.getTile());
+        if (row == 0 && constBdId(bd) >= 0)
+            for (auto &k : shimOooCh)
+                if (std::get<0>(k) == scopeOf(bd) && std::get<1>(k) == col)
+                    shimOooTarget[{scopeOf(bd), constBdId(bd), constI(bd.getPacketId())}]++;
+    }
+    // (scope, col, row, id) -> MemTile BD ops, for next_bd lookups
+    std::map<std::tuple<Operation *, int32_t, int32_t, int64_t>, SmallVector<Operation *, 2>> byId;
+    for (auto bd : mtBds) {
+        auto [col, row] = tileOf(bd.getTile());
+        byId[{scopeOf(bd), col, row, constBdId(bd)}].push_back(bd.getOperation());
+    }
+    // OOO targets: an unbound MemTile BD on a tile with one OOO S2MM channel whose (id, packet) a core / shim BD's
+    // out_of_order_bd_id + packet_id names
+    std::set<std::tuple<Operation *, int64_t, int64_t>> oooRefs;
+    for (auto bd : otherBds) {
+        int64_t y = constI(bd.getOutOfOrderBdId());
+        if (y >= 0)
+            oooRefs.insert({scopeOf(bd), y, constI(bd.getPacketId())});
+    }
+    for (auto bd : mtBds) {
+        if (chOf.count(bd.getOperation()) || bd->hasAttr("mt_stage"))
+            continue;
+        auto [col, row] = tileOf(bd.getTile());
+        auto it = oooCh.find({scopeOf(bd), col, row});
+        if (it == oooCh.end() || it->second.size() != 1)
+            continue;
+        if (oooRefs.count({scopeOf(bd), constBdId(bd), constI(bd.getPacketId())}))
+            chOf[bd.getOperation()] = *it->second.begin();
+    }
+    // propagate along linked_bd and next_bd (same scope, same MemTile)
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto bd : mtBds) {
+            auto it = chOf.find(bd.getOperation());
+            if (it == chOf.end())
+                continue;
+            int32_t ch = it->second;
+            SmallVector<Operation *, 4> nexts;
+            if (Value l = bd.getLinkedBd())
+                if (auto lb = l.getDefiningOp<dfschedule::ConfigDmaBdOp>())
+                    nexts.push_back(lb.getOperation());
+            int32_t nb = static_cast<int32_t>(bd.getNextBd());
+            if (nb >= 0 && nb != constBdId(bd)) {
+                auto [col, row] = tileOf(bd.getTile());
+                auto f = byId.find({scopeOf(bd), col, row, nb});
+                if (f != byId.end())
+                    for (Operation *o : f->second)
+                        if (!chOf.count(o) || (chOf[o] & 1) == (ch & 1))
+                            nexts.push_back(o);
+            }
+            for (Operation *o : nexts)
+                if (!chOf.count(o)) {
+                    chOf[o] = ch;
+                    changed = true;
+                }
+        }
+    }
+    auto i32c = [](OpBuilder &b, Location loc, int64_t v) {
+        return b.create<arith::ConstantOp>(loc, b.getI32Type(), b.getI32IntegerAttr(v)).getResult();
+    };
+    auto newId = [&](int32_t ch, int64_t old) -> int64_t { return (ch & 1) && old < 24 ? old + 24 : old; };
+    auto inRange = [&](int32_t ch, int64_t id) {
+        int64_t base = (ch & 1) ? 24 : 0;
+        return id >= base && id < base + span;
+    };
+    int moved = 0, kept = 0;
+    std::set<std::tuple<Operation *, int64_t, int64_t>> movedOoo; // (scope, old id, pkt) of moved OOO targets
+    for (auto bd : mtBds) {
+        auto it = chOf.find(bd.getOperation());
+        int64_t old = constBdId(bd);
+        if (it == chOf.end() || old < 0)
+            continue;
+        int32_t ch = it->second;
+        auto [col, row] = tileOf(bd.getTile());
+        int64_t nid = newId(ch, old);
+        if (!inRange(ch, nid)) {
+            bd.emitError("MemTile BD id ") << nid << " (tile (" << col << "," << row << ") channel " << ch
+                                           << ") is outside the MemTile BD range ["
+                                           << ((ch & 1) ? 24 : 0) << "," << ((ch & 1) ? 24 : 0) + span
+                                           << ") of its channel parity: more BDs on one channel parity than the "
+                                              "AIE-ML MemTile DMA has";
+            llvm::errs() << "[MemTileBd] error: tile (" << col << "," << row << ") ch=" << ch << " bd " << old
+                         << " -> " << nid << " outside the MemTile BD range of its channel parity (span " << span
+                         << ")\n";
+            ok = false;
+            continue;
+        }
+        if (nid == old) {
+            kept++;
+            continue;
+        }
+        OpBuilder b(bd);
+        bd.getBdIdMutable().assign(i32c(b, bd.getLoc(), nid));
+        int32_t nb = static_cast<int32_t>(bd.getNextBd());
+        if (nb >= 0)
+            bd->setAttr("next_bd", b.getI32IntegerAttr(static_cast<int32_t>(newId(ch, nb))));
+        if (oooCh.count({scopeOf(bd), col, row}))
+            movedOoo.insert({scopeOf(bd), old, constI(bd.getPacketId())});
+        llvm::errs() << "[MemTileBd] tile (" << col << "," << row << ") ch=" << ch << " bd " << old << " -> " << nid
+                     << "\n";
+        moved++;
+    }
+    // the staging hop's MemTile S2MM BD (mt_stage "src_off:bytes:dst:shim_col:shim_ch:shim_bd:s2mm_ch:s2mm_bd:port")
+    for (auto bd : mtBds) {
+        auto ms = bd->getAttrOfType<StringAttr>("mt_stage");
+        if (!ms)
+            continue;
+        SmallVector<StringRef, 9> f;
+        ms.getValue().split(f, ':');
+        if (f.size() != 9)
+            continue; // reported by the lowering
+        int32_t ch = 0, sbd = 0;
+        if (f[6].getAsInteger(10, ch) || f[7].getAsInteger(10, sbd))
+            continue;
+        int64_t nid = newId(ch, sbd);
+        if (!inRange(ch, nid)) {
+            bd.emitError("MemTile BD id ") << nid << " of the staging hop (S2MM channel " << ch
+                                           << ") is outside the MemTile BD range of its channel parity";
+            ok = false;
+            continue;
+        }
+        if (nid != sbd) {
+            std::string out;
+            for (size_t i = 0; i < f.size(); ++i)
+                out += (i ? ":" : "") + (i == 7 ? std::to_string(nid) : f[i].str());
+            bd->setAttr("mt_stage", StringAttr::get(bd.getContext(), out));
+            moved++;
+        }
+    }
+    // core / shim BDs whose out_of_order_bd_id selects a moved MemTile OOO BD
+    int oooFixed = 0;
+    for (auto bd : otherBds) {
+        int64_t y = constI(bd.getOutOfOrderBdId()), pkt = constI(bd.getPacketId());
+        if (y < 0 || !movedOoo.count({scopeOf(bd), y, pkt}))
+            continue;
+        if (shimOooTarget.count({scopeOf(bd), y, pkt})) {
+            bd.emitError("out_of_order_bd_id ") << y << " (packet " << pkt
+                                                << ") names both a shim and a MemTile OOO BD";
+            ok = false;
+            continue;
+        }
+        OpBuilder b(bd);
+        bd.getOutOfOrderBdIdMutable().assign(i32c(b, bd.getLoc(), y + 24));
+        oooFixed++;
+    }
+    // megak M1.4.3.2.2.2.1.1.1 Pf (CAUSE STREAM_BALANCE ooo_bd_header_mismatch, r1c1v R18 hang): under
+    // KERNELCONFIGOFFLOAD the core MM2S BDs are not in this module -- the core self-programs them from the
+    // ResourceMgr core_offload_plan (kernel.cc _kt rows), which the kernel path reads AFTER this pass. The loop above
+    // only fixes host-configured core BDs, so the c1-view affpp cores kept packet-header ooo_bd 2..5 while their
+    // MemTile S2MM1 OOO BDs moved to 26..29 (memtile err_bd_invalid -> back-pressure hang at launch 50). Apply the
+    // same +24 to every output plan entry whose (ooo_bd_id, packet_id) names a moved MemTile OOO BD.
+    // AIEHLC_KCO_OOO_REMAP=0 keeps the old behaviour (plan untouched; regression neg case only).
+    int kcoOooFixed = 0;
+    const char *kr = std::getenv("AIEHLC_KCO_OOO_REMAP");
+    if (!movedOoo.empty() && !(kr && std::string(kr) == "0")) {
+        std::set<std::pair<int64_t, int64_t>> movedIds, shimIds;
+        for (auto &k : movedOoo)
+            movedIds.insert({std::get<1>(k), std::get<2>(k)});
+        for (auto &k : shimOooTarget)
+            shimIds.insert({std::get<1>(k.first), std::get<2>(k.first)});
+        try {
+            for (auto &e : ResourceMgr::instance()->coreOffloadPlan()) {
+                if (!e.isOutput || e.oooBdId < 0 || e.oooBdId >= 24 || !movedIds.count({e.oooBdId, e.packetId}))
+                    continue;
+                if (shimIds.count({e.oooBdId, e.packetId})) {
+                    llvm::errs() << "[MemTileBd] error: core_offload_plan tile (" << e.col << "," << e.row
+                                 << ") ooo_bd_id " << e.oooBdId << " (packet " << e.packetId
+                                 << ") names both a shim and a MemTile OOO BD\n";
+                    ok = false;
+                    continue;
+                }
+                e.oooBdId += 24;
+                kcoOooFixed++;
+            }
+        } catch (...) {
+            // ResourceMgr not initialised (standalone unit tests): no plan to fix
+        }
+    }
+    llvm::errs() << "[MemTileBd] span=" << span << " memtile_bds=" << mtBds.size() << " moved=" << moved
+                 << " kept=" << kept << " ooo_ids_fixed=" << oooFixed << " kco_ooo_ids_fixed=" << kcoOooFixed
+                 << (ok ? " ok" : " FAIL") << "\n";
+    return ok;
+}
+
+// M3.3.3.2 cfg-before-launch: every MemTile (row 1) / shim (row 0) dma_bd configured once per launch
+// moves above launch_kernel_group (with the ops it reads: tile handle, bound buffer, constants, its
+// linked next-BD), keeping its relative order; createio / startio / waits stay where they are, core
+// tile BDs are not touched. Same precedent as pendingLockInits (lock inits flushed before the launch).
+// A (tile, bd_id) configured more than once per launch (a re-armed BD), a BD inside a nested region
+// (host loop) or one whose operands cannot move stays after the launch and is counted as late.
+// One line per host module: [cfg-before-launch] hoisted memtile_bds=N shim_bds=M late_memtile_bds=a
+// late_shim_bds=b. AIEHLC_CFG_BEFORE_LAUNCH=0 keeps the old order (all counted late); control-packet
+// shim BDs (shimBdCtrl: written after __Runtime_ctrl_shim_bd_begin) are never hoisted.
+static void hoistCfgBeforeLaunch(ModuleOp moduleOp, bool shimBdCtrl) {
+    const char *env = std::getenv("AIEHLC_CFG_BEFORE_LAUNCH");
+    const bool envOn = !(env && std::string(env) == "0");
+    const bool enabled = envOn && !shimBdCtrl;
+    // megak M1.4.3.1 Ph (jane): with control-packet shim BDs the hoist was off for every launch, so the M1.4.1
+    // Pfix loop->start-repeat below never ran and gemm_kacc_ep_pp deadlocked in the R18 build (ctrlpkt aot-kco):
+    // X loop (576 pushes, wait per iteration) ran before the W loop -> core blocked on W, shim MM2S ch0
+    // stall_stream=1 (palmyra213 STALL_DUMP, tmp/megak/m1443_v2). A launch followed by >= 2 host loops (the
+    // interleaved-port pattern) now hoists its BDs as without control packets: the hoisted BDs are written by
+    // MMIO before the launch (outside __Runtime_ctrl_shim_bd_begin). Single-loop launches keep the old order.
+    // AIEHLC_CFG_CTRL_MULTILOOP=0 restores the old behaviour.
+    const char *cmenv = std::getenv("AIEHLC_CFG_CTRL_MULTILOOP");
+    const bool ctrlMultiLoop = envOn && shimBdCtrl && !(cmenv && std::string(cmenv) == "0");
+    // megak M1.4.3.2.2.2.1.1 Pj (jane): the c1-view affpp chain (conv12_chain -DC12_C1_VIEW, R18 on-chip site) with
+    // control-packet shim BDs kept every BD of its single-loop launches after the launch (r1c1v aiehlc.log: affpp
+    // late_memtile_bds=20 late_shim_bds=8 enabled=0) -- MemTile BDs (views, the __Runtime_mt_stage staging hop carried
+    // by its shim BD op) written after the core starts. A launch followed by a MemTile (row 1) BD now hoists its BDs as
+    // without control packets (MMIO before the launch, like ctrlMultiLoop). Ctrl-only, env-gated:
+    // AIEHLC_CFG_CTRL_MEMTILE=0 restores the old order.
+    const char *cmtenv = std::getenv("AIEHLC_CFG_CTRL_MEMTILE");
+    const bool ctrlMemTile = envOn && shimBdCtrl && !(cmtenv && std::string(cmtenv) == "0");
+    int ctrlMtForced = 0;
+    int ctrlForced = 0;
+    SmallVector<dfschedule::LaunchKernelGroupOp> launches;
+    moduleOp->walk([&](dfschedule::LaunchKernelGroupOp l) { launches.push_back(l); });
+    if (launches.empty())
+        return;
+    int hoisted[2] = {0, 0}, late[2] = {0, 0}; // [0] MemTile, [1] shim
+    int loopHoisted[2] = {0, 0};
+    const char *lenv = std::getenv("AIEHLC_CFG_LOOP_HOIST");
+    const bool loopHoist = !(lenv && std::string(lenv) == "0");
+    auto kindOf = [](dfschedule::ConfigDmaBdOp bd) -> int {
+        auto t = bd.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+        if (!t)
+            return -1;
+        return t.getRow() == 0 ? 1 : t.getRow() == 1 ? 0 : -1;
+    };
+    for (auto launch : launches) {
+        Operation *lop = launch.getOperation();
+        Block *blk = lop->getBlock();
+        int nForsAfter = 0;
+        for (Operation *o = lop->getNextNode(); o; o = o->getNextNode())
+            nForsAfter += isa<scf::ForOp>(o) ? 1 : 0;
+        bool mtAfter = false;
+        if (ctrlMemTile)
+            for (Operation *o = lop->getNextNode(); o && !mtAfter; o = o->getNextNode())
+                o->walk([&](dfschedule::ConfigDmaBdOp bd) {
+                    auto t = bd.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+                    mtAfter |= t && t.getRow() == 1;
+                });
+        const bool cmlEn = ctrlMultiLoop && nForsAfter >= 2;
+        const bool en = enabled || cmlEn || (ctrlMemTile && mtAfter);
+        if (en && !enabled && cmlEn)
+            ctrlForced++;
+        if (en && !enabled && !cmlEn)
+            ctrlMtForced++;
+        std::map<std::tuple<int32_t, int32_t, int64_t>, int> cnt;
+        blk->walk([&](dfschedule::ConfigDmaBdOp bd) {
+            auto t = bd.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+            if (t && kindOf(bd) >= 0)
+                cnt[std::make_tuple(t.getCol(), t.getRow(), constBdId(bd))]++;
+        });
+        auto afterLaunch = [&](Operation *d) {
+            return d->getBlock() == blk && lop->isBeforeInBlock(d);
+        };
+        // ops (in blk, after the launch) to move; memo of BD ops already decided
+        llvm::DenseSet<Operation *> moveSet;
+        llvm::DenseMap<Operation *, bool> bdOk;
+        std::function<bool(Operation *, llvm::DenseSet<Operation *> &)> closure;
+        std::function<bool(dfschedule::ConfigDmaBdOp)> bdHoistable = [&](dfschedule::ConfigDmaBdOp bd) -> bool {
+            auto it = bdOk.find(bd.getOperation());
+            if (it != bdOk.end())
+                return it->second;
+            bdOk[bd.getOperation()] = false; // cycle guard
+            bool ok = false;
+            auto t = bd.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+            if (en && t && kindOf(bd) >= 0 && afterLaunch(bd.getOperation()) && constBdId(bd) >= 0 &&
+                cnt[std::make_tuple(t.getCol(), t.getRow(), constBdId(bd))] == 1) {
+                llvm::DenseSet<Operation *> deps;
+                ok = closure(bd.getOperation(), deps);
+                if (ok)
+                    moveSet.insert(deps.begin(), deps.end());
+            }
+            bdOk[bd.getOperation()] = ok;
+            return ok;
+        };
+        closure = [&](Operation *op, llvm::DenseSet<Operation *> &deps) -> bool {
+            if (!deps.insert(op).second)
+                return true;
+            for (Value v : op->getOperands()) {
+                Operation *d = v.getDefiningOp();
+                if (!d || !afterLaunch(d))
+                    continue; // block argument / defined before the launch / in an enclosing block
+                if (auto lb = dyn_cast<dfschedule::ConfigDmaBdOp>(d)) {
+                    if (!bdHoistable(lb))
+                        return false;
+                    continue;
+                }
+                if (!(isa<dfschedule::DeclareTileOp, dfschedule::BindCoreBufferOp, arith::ConstantOp>(d) ||
+                      (d->getNumRegions() == 0 && isMemoryEffectFree(d))))
+                    return false;
+                if (!closure(d, deps))
+                    return false;
+            }
+            return true;
+        };
+        SmallVector<dfschedule::ConfigDmaBdOp> bds;
+        for (Operation *o = lop->getNextNode(); o; o = o->getNextNode())
+            o->walk([&](dfschedule::ConfigDmaBdOp bd) { bds.push_back(bd); });
+        for (auto bd : bds) {
+            int k = kindOf(bd);
+            if (k < 0)
+                continue;
+            if (bdHoistable(bd))
+                hoisted[k]++;
+            else {
+                late[k]++;
+                if (en && !enabled && !cmlEn) { // a ctrl_memtile launch keeps this BD after the launch
+                    auto t = bd.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+                    llvm::errs() << "[cfg-before-launch] ctrl_memtile late BD tile(" << (t ? t.getCol() : -1) << ","
+                                 << (t ? t.getRow() : -1) << ") bd=" << constBdId(bd)
+                                 << (bd->hasAttr("mt_stage") ? " (mt_stage)" : "") << "\n";
+                }
+            }
+        }
+        // an extern_call right before a moved BD that takes the BD's tile and id (the PLIO mover registration,
+        // plandma.cpp aiehlc_plan_pl_at) belongs to that BD: it moves with it
+        for (Operation *o = lop->getNextNode(); o; o = o->getNextNode()) {
+            auto call = dyn_cast<dfschedule::ExternCallOp>(o);
+            auto bd = call ? dyn_cast_or_null<dfschedule::ConfigDmaBdOp>(o->getNextNode()) : nullptr;
+            if (bd && moveSet.count(bd) && call.getOperandsIn().size() == 2 &&
+                call.getOperandsIn()[0] == bd.getTile() && call.getOperandsIn()[1] == bd.getBdId())
+                moveSet.insert(o);
+        }
+        SmallVector<Operation *> order;
+        for (Operation *o = lop->getNextNode(); o; o = o->getNextNode())
+            if (moveSet.count(o))
+                order.push_back(o);
+        for (Operation *o : order)
+            o->moveBefore(lop);
+        // megak M1.3.2.2.1.1 Pfix: host-loop shim / MemTile BDs. A BD written in every iteration of a
+        // constant-trip scf.for (directly after the launch) whose address is loop invariant, or advances
+        // by a constant number of bytes per iteration (offset = iv * C), is written ONCE before the launch:
+        // invariant -> the same BD is pushed again each iteration (startio only enqueues it); affine -> the
+        // BD's iteration dimension (step C*step, wrap trip; d3 of __Runtime_dma_bd_config_multidim) walks
+        // the offsets, iteration_current advancing once per push. The loop keeps createio / startio / wait.
+        if (!en || !loopHoist)
+            continue;
+        SmallVector<scf::ForOp> fors;
+        for (Operation *o = lop->getNextNode(); o; o = o->getNextNode())
+            if (auto f = dyn_cast<scf::ForOp>(o))
+                fors.push_back(f);
+        for (auto forOp : fors) {
+            auto lbC = getConstantIntValue(forOp.getLowerBound());
+            auto ubC = getConstantIntValue(forOp.getUpperBound());
+            auto stC = getConstantIntValue(forOp.getStep());
+            if (!lbC || !ubC || !stC || *stC <= 0 || *ubC <= *lbC)
+                continue;
+            const int64_t trip = (*ubC - *lbC + *stC - 1) / *stC;
+            Value iv = forOp.getInductionVar();
+            auto inLoop = [&](Value v) {
+                Operation *d = v.getDefiningOp();
+                return d ? forOp->isAncestor(d) : (v.getParentBlock() && forOp->isAncestor(v.getParentBlock()->getParentOp()));
+            };
+            auto isIv = [&](Value v) {
+                if (v == iv)
+                    return true;
+                if (auto c = v.getDefiningOp<arith::IndexCastOp>())
+                    return c.getIn() == iv;
+                if (auto c = v.getDefiningOp<arith::IndexCastUIOp>())
+                    return c.getIn() == iv;
+                return false;
+            };
+            auto peel = [&](Value v) -> Value { // an index cast of an in-loop product: look through it
+                if (auto c = v.getDefiningOp<arith::IndexCastOp>(); c && c.getIn().getDefiningOp<arith::MulIOp>())
+                    return c.getIn();
+                return v;
+            };
+            SmallVector<dfschedule::ConfigDmaBdOp> inner;
+            for (Operation &o : *forOp.getBody())
+                if (auto bd = dyn_cast<dfschedule::ConfigDmaBdOp>(o))
+                    inner.push_back(bd);
+            for (auto bd : inner) {
+                const int k = kindOf(bd);
+                auto t = bd.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+                if (k < 0 || !t || inLoop(bd.getTile()) || constBdId(bd) < 0 ||
+                    cnt[std::make_tuple(t.getCol(), t.getRow(), constBdId(bd))] != 1 || bd.getLinkedBd() ||
+                    bd->hasAttr("mt_loop_lock") || bd->hasAttr("mt_resident") || bd->hasAttr("mt_view") ||
+                    bd.getIterWrap() > 1)
+                    continue;
+                bool chained = false;
+                for (Operation *u : bd.getResult().getUsers())
+                    chained |= isa<dfschedule::ConfigDmaBdOp>(u);
+                if (chained || inLoop(bd.getBuffer()))
+                    continue;
+                // operands other than offset: outside the loop, or an arith.constant (cloned)
+                bool ok = true;
+                for (Value v : {bd.getBdId(), bd.getPacketId(), bd.getOutOfOrderBdId()})
+                    if (inLoop(v) && !v.getDefiningOp<arith::ConstantOp>())
+                        ok = false;
+                if (!ok)
+                    continue;
+                const int64_t bdIdV = constBdId(bd);
+                Value off = bd.getOffset();
+                int64_t base = 0, stepB = 0, modP = 0; // modP > 0: offset = (iv % modP) * stepB (megak M1.3.4 Pk)
+                bool affine = false;
+                // megak M1.3.4 Pk: offset = (iv % P) * C (a block walk repeated trip / P times, e.g. gemm_kacc_ep_pp's
+                // X slot windows re-read once per c window): the BD iteration dimension wraps at P by itself
+                // (iteration_current returns to 0 after P pushes), so it is the same single BD with iter_wrap P.
+                auto stripCasts = [&](Value v) {
+                    while (Operation *d = v.getDefiningOp()) {
+                        if (!isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(d))
+                            break;
+                        v = d->getOperand(0);
+                    }
+                    return v;
+                };
+                auto modOf = [&](Value v) -> int64_t { // (iv % P) with constant P -> P, else 0
+                    Operation *d = stripCasts(v).getDefiningOp();
+                    if (!d || !isa<arith::RemSIOp, arith::RemUIOp>(d) || stripCasts(d->getOperand(0)) != iv)
+                        return 0;
+                    auto pc = getConstantIntValue(d->getOperand(1));
+                    return pc ? *pc : 0;
+                };
+                if (!inLoop(off) || off.getDefiningOp<arith::ConstantOp>()) {
+                    // loop invariant (outside the loop or a constant)
+                } else if (auto mul = stripCasts(off).getDefiningOp<arith::MulIOp>();
+                           mul && *lbC == 0 && *stC == 1 &&
+                           ((modOf(mul.getLhs()) && getConstantIntValue(mul.getRhs())) ||
+                            (modOf(mul.getRhs()) && getConstantIntValue(mul.getLhs())))) {
+                    const bool l = modOf(mul.getLhs()) != 0;
+                    modP = modOf(l ? mul.getLhs() : mul.getRhs());
+                    stepB = *getConstantIntValue(l ? mul.getRhs() : mul.getLhs());
+                    if (modP < 2 || modP > 64 || trip % modP != 0)
+                        continue;
+                    affine = true, base = 0;
+                } else if (auto mul = peel(off).getDefiningOp<arith::MulIOp>()) {
+                    Value a = mul.getLhs(), b = mul.getRhs();
+                    auto cb = getConstantIntValue(b), ca = getConstantIntValue(a);
+                    if (isIv(a) && cb) {
+                        affine = true, base = *lbC * *cb, stepB = *stC * *cb;
+                    } else if (isIv(b) && ca) {
+                        affine = true, base = *lbC * *ca, stepB = *stC * *ca;
+                    } else
+                        continue;
+                } else if (isIv(peel(off))) {
+                    affine = true, base = *lbC, stepB = *stC;
+                } else
+                    continue;
+                SmallVector<int32_t> strides, wraps;
+                const int64_t iterWrap = modP ? modP : trip;
+                if (affine) {
+                    if (iterWrap < 2 || iterWrap > 64 || stepB % 4 != 0 || stepB <= 0)
+                        continue;
+                    const int64_t len = bd.getLen();
+                    auto ds = bd.getDimStrides();
+                    auto dw = bd.getDimWraps();
+                    if (ds && dw && !ds->empty()) {
+                        if (ds->size() > 3 || ds->size() != dw->size())
+                            continue;
+                        for (size_t i = 0; i < ds->size(); i++) {
+                            strides.push_back(mlir::cast<IntegerAttr>((*ds)[i]).getInt());
+                            wraps.push_back(mlir::cast<IntegerAttr>((*dw)[i]).getInt());
+                        }
+                    } else {
+                        // linear len bytes as d0 x d1 contiguous words (each wrap <= 1023)
+                        if (len % 4 != 0)
+                            continue;
+                        const int64_t words = len / 4;
+                        int64_t w0 = 0;
+                        for (int64_t c = std::min<int64_t>(words, 1023); c >= 1; c--)
+                            if (words % c == 0 && words / c <= 1023) {
+                                w0 = c;
+                                break;
+                            }
+                        if (!w0)
+                            continue;
+                        strides = {4, (int32_t)(4 * w0)};
+                        wraps = {(int32_t)w0, (int32_t)(words / w0)};
+                    }
+                    while (strides.size() < 3)
+                        strides.push_back(4), wraps.push_back(1);
+                    strides.push_back((int32_t)stepB), wraps.push_back((int32_t)iterWrap);
+                }
+                // clone before the launch: in-loop constants first, then the BD with offset = base
+                OpBuilder b(lop);
+                IRMapping map;
+                for (Value v : {bd.getBdId(), bd.getPacketId(), bd.getOutOfOrderBdId()})
+                    if (inLoop(v))
+                        map.map(v, b.clone(*v.getDefiningOp())->getResult(0));
+                if (affine) {
+                    map.map(off, b.create<arith::ConstantOp>(bd.getLoc(), b.getI32IntegerAttr((int32_t)base)).getResult());
+                } else if (inLoop(off)) {
+                    map.map(off, b.clone(*off.getDefiningOp())->getResult(0));
+                }
+                Operation *nb = b.clone(*bd.getOperation(), map);
+                if (affine) {
+                    nb->setAttr("dim_strides", b.getI32ArrayAttr(strides));
+                    nb->setAttr("dim_wraps", b.getI32ArrayAttr(wraps));
+                }
+                nb->setAttr("host_loop_hoisted", b.getUnitAttr());
+                bd.getResult().replaceAllUsesWith(nb->getResult(0));
+                bd->erase();
+                // drop the now-dead in-loop offset arithmetic (cast / mul / cast chain)
+                SmallVector<Operation *> dead;
+                if (Operation *d = off.getDefiningOp(); d && forOp->isAncestor(d))
+                    dead.push_back(d);
+                while (!dead.empty()) {
+                    Operation *d = dead.pop_back_val();
+                    if (!d->use_empty() || !isMemoryEffectFree(d) || d->getNumRegions())
+                        continue;
+                    SmallVector<Operation *> ins;
+                    for (Value v : d->getOperands())
+                        if (Operation *e = v.getDefiningOp(); e && forOp->isAncestor(e))
+                            ins.push_back(e);
+                    d->erase();
+                    dead.append(ins.begin(), ins.end());
+                }
+                loopHoisted[k]++;
+                late[k]--;
+                llvm::errs() << "[cfg-before-launch] host-loop BD tile(" << t.getCol() << "," << t.getRow()
+                             << ") bd=" << bdIdV
+                             << " trip=" << trip << (affine ? " iteration step=" + std::to_string(stepB) : std::string(" invariant"))
+                             << (modP ? " modulo=" + std::to_string(modP) : std::string())
+                             << " -> before launch\n";
+            }
+        }
+        // megak M1.4.1 Pfix: host loops run one after another, each blocking on its own wait per iteration. Two
+        // ports fed by two host loops deadlock when the kernel consumes them interleaved: gemm_kacc_ep_pp takes W
+        // window t, then 36 X windows, but the X loop (576 pushes) ran to completion before the W loop (16) pushed
+        // anything -> the core blocked on W, X stalled at its 3rd window (palmyra213 STALL_DUMP shim(0,0) MM2S ch0
+        // stall_stream=1 Iter curr=3/36). A loop that only pushes hoisted BDs (body = getbdid / create_io / start_io
+        // repeat 1 / wait / constants, trip <= 256 = the start-queue repeat limit) is the same DMA as ONE start_io
+        // with repeat_count = trip (the BD iteration dimension advances once per execution either way): its pushes
+        // go before the first host loop, its waits after the last one. Only with >= 2 host loops after the launch;
+        // AIEHLC_CFG_LOOP_REPEAT=0 keeps the loops.
+        const char *renv = std::getenv("AIEHLC_CFG_LOOP_REPEAT");
+        SmallVector<scf::ForOp> liveFors;
+        for (Operation *o = lop->getNextNode(); o; o = o->getNextNode())
+            if (auto f = dyn_cast<scf::ForOp>(o))
+                liveFors.push_back(f);
+        if ((renv && std::string(renv) == "0") || liveFors.size() < 2)
+            continue;
+        SmallVector<scf::ForOp> conv;
+        for (auto forOp : liveFors) {
+            auto lbC = getConstantIntValue(forOp.getLowerBound());
+            auto ubC = getConstantIntValue(forOp.getUpperBound());
+            auto stC = getConstantIntValue(forOp.getStep());
+            if (!lbC || !ubC || !stC || *stC <= 0 || *ubC <= *lbC || forOp.getNumResults() != 0)
+                continue;
+            const int64_t trip = (*ubC - *lbC + *stC - 1) / *stC;
+            if (trip < 2 || trip > 256)
+                continue;
+            bool ok = true;
+            int nstart = 0;
+            for (Operation &o : *forOp.getBody()) {
+                if (isa<scf::YieldOp, arith::ConstantOp, dfschedule::GetBdIdOp>(o))
+                    continue;
+                if (auto cio = dyn_cast<dfschedule::ConfigCreateIoOp>(o)) {
+                    for (Value v : o.getOperands()) {
+                        Operation *d = v.getDefiningOp();
+                        if (d && forOp->isAncestor(d)) {
+                            ok = false;
+                            break;
+                        }
+                        if (auto bd = dyn_cast_or_null<dfschedule::ConfigDmaBdOp>(d); bd && !bd->hasAttr("host_loop_hoisted"))
+                            ok = false;
+                    }
+                    continue;
+                }
+                if (auto st = dyn_cast<dfschedule::StartIoOp>(o)) {
+                    if (st.getRepeatCount() != 1 || !st->getOperand(0).getDefiningOp<dfschedule::ConfigCreateIoOp>() ||
+                        !forOp->isAncestor(st->getOperand(0).getDefiningOp()))
+                        ok = false;
+                    nstart++;
+                    continue;
+                }
+                if (auto w = dyn_cast<dfschedule::ScheduleWaitOp>(o)) {
+                    for (Value e : w.getEvents()) {
+                        Operation *d = e.getDefiningOp();
+                        if (!d || !isa<dfschedule::StartIoOp>(d) || !forOp->isAncestor(d))
+                            ok = false;
+                    }
+                    continue;
+                }
+                ok = false;
+            }
+            if (ok && nstart > 0)
+                conv.push_back(forOp);
+        }
+        if (conv.empty())
+            continue;
+        Operation *front = liveFors.front().getOperation();
+        Operation *tail = liveFors.back()->getNextNode(); // after the last host loop
+        for (auto forOp : conv) {
+            const int64_t trip = (*getConstantIntValue(forOp.getUpperBound()) - *getConstantIntValue(forOp.getLowerBound()) +
+                                  *getConstantIntValue(forOp.getStep()) - 1) / *getConstantIntValue(forOp.getStep());
+            SmallVector<Operation *> ops;
+            for (Operation &o : *forOp.getBody())
+                if (!isa<scf::YieldOp>(o))
+                    ops.push_back(&o);
+            int nst = 0;
+            for (Operation *o : ops) {
+                if (isa<dfschedule::ScheduleWaitOp>(o)) {
+                    if (tail)
+                        o->moveBefore(tail);
+                    else
+                        o->moveAfter(liveFors.back().getOperation());
+                    continue;
+                }
+                if (auto st = dyn_cast<dfschedule::StartIoOp>(o)) {
+                    st.setRepeatCountAttr(OpBuilder(st).getI32IntegerAttr((int32_t)trip));
+                    nst++;
+                }
+                o->moveBefore(front);
+            }
+            llvm::errs() << "[cfg-before-launch] host loop trip=" << trip << " start_io=" << nst
+                         << " -> start repeat=" << trip << " before the host loops, waits after them\n";
+        }
+        for (auto forOp : conv)
+            if (forOp.getOperation() != front)
+                forOp->erase();
+        if (llvm::is_contained(conv, liveFors.front()))
+            front->erase();
+    }
+    llvm::errs() << "\n[cfg-before-launch] hoisted memtile_bds=" << hoisted[0] << " shim_bds=" << hoisted[1]
+                 << " late_memtile_bds=" << late[0] << " late_shim_bds=" << late[1]
+                 << " enabled=" << (enabled ? 1 : 0) << (shimBdCtrl ? " (control-packet shim BDs)" : "")
+                 << " ctrl_multiloop_launches=" << ctrlForced << " ctrl_memtile_launches=" << ctrlMtForced << "\n";
+    llvm::errs() << "[cfg-before-launch] host_loop_hoisted memtile_bds=" << loopHoisted[0]
+                 << " shim_bds=" << loopHoisted[1] << " loop_hoist=" << (loopHoist ? 1 : 0) << "\n";
+}
+
 static int64_t getElemSize(Type elemType) {
     if (elemType.isInteger(8)) return 1;
     if (elemType.isInteger(16)) return 2;
@@ -184,6 +885,7 @@ struct ConversionState {
     bool controlKernelOps = false;
     std::string controlKernelFabric;
     int32_t controlMm2sCh = 0;
+    int32_t controlBdLo = RT_RES_CTRL_BD_LO; // first send BD of the control lane (routing.control_plan_lane)
     bool controlExclusive = false;
     bool shimBdCtrl = false;
     bool shimBdCommitted = false;
@@ -1324,6 +2026,8 @@ struct ConfigDmaBdInnerPattern : public OpConversionPattern<dfschedule::ConfigDm
         int32_t iterStepSize = op.getIterStepSize();
         int32_t iterWrap = op.getIterWrap();
         bool useOooIter = useMultiDim && iterWrap > 1;
+        // M1.3.2.1.2: a MemTileView BD -- 4 MemTile address dims + the iteration dim (__Runtime_dma_bd_config_mtview)
+        const bool mtViewBd = useMultiDim && op->hasAttr("mt_view");
 
         // Create comment (includes multi-dim per-dim stride/wrap + iteration when present).
         std::string comment =
@@ -1404,19 +2108,136 @@ struct ConfigDmaBdInnerPattern : public OpConversionPattern<dfschedule::ConfigDm
 
         auto acquireLockIdConst =
             rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(acquireLockId));
-        auto acquireLockValConst =
+        Value acquireLockValConst =
             rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(acquireLockVal));
         auto releaseLockIdConst =
             rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(releaseLockId));
-        auto releaseLockValConst =
+        Value releaseLockValConst =
             rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(releaseLockVal));
+        // mtchain (M1.3.1): a resident MemTile BD inside a host loop whose lock groups span
+        // several iterations (assignMemTileLocks, attr mt_loop_lock): the acquire / release
+        // values of this execution e = iteration * nb + j are computed by the host:
+        //   acquire -span iff e % per == 0, release +span iff e % per == per - 1.
+        if (auto ll = op->getAttrOfType<DictionaryAttr>("mt_loop_lock")) {
+            if (auto forOp = op->getParentOfType<scf::ForOp>()) {
+                auto ci = [&](const char *k) {
+                    return rewriter
+                        .create<emitc::ConstantOp>(loc, i32Type,
+                                                   rewriter.getI32IntegerAttr(ll.getAs<IntegerAttr>(k).getInt()))
+                        .getResult();
+                };
+                // i32 casts: an index-typed constant operand would be folded (RoutingConstantFold) into an
+                // index attribute, which emitc.call_opaque reads as an operand reference.
+                Value iv = rewriter.create<emitc::CastOp>(loc, i32Type, forOp.getInductionVar()).getResult();
+                Value lb = rewriter.create<emitc::CastOp>(loc, i32Type, forOp.getLowerBound()).getResult();
+                Value st = rewriter.create<emitc::CastOp>(loc, i32Type, forOp.getStep()).getResult();
+                Value nbV = ci("nb"), jV = ci("j"), perV = ci("per"), spanV = ci("span");
+                auto zero = rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(0));
+                auto one = rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(1));
+                acquireLockValConst = rewriter
+                                          .create<emitc::CallOpaqueOp>(loc, i32Type, "__Runtime_mt_loop_lock", nullptr,
+                                                                       nullptr,
+                                                                       ValueRange{iv, lb, st, nbV, jV, perV, spanV,
+                                                                                  zero.getResult()})
+                                          .getResult(0);
+                releaseLockValConst = rewriter
+                                          .create<emitc::CallOpaqueOp>(loc, i32Type, "__Runtime_mt_loop_lock", nullptr,
+                                                                       nullptr,
+                                                                       ValueRange{iv, lb, st, nbV, jV, perV, spanV,
+                                                                                  one.getResult()})
+                                          .getResult(0);
+            }
+        }
         Value oooIdVal = adaptor.getOutOfOrderBdId(); // operand: pass through (see packetIdVal)
 
         // dimStrides, dimWraps, useMultiDim, iterStepSize, iterWrap and useOooIter
         // were read above (before the provenance comment) and are reused here.
+        // PLIO (doc/plan/qwen_plio.md): the mover registration of a PL-fed shim BD is a declared external call
+        // before the BD (dfschedule.extern_call @aiehlc_plan_pl_at, plandma.cpp); the old BD attribute is refused
+        // rather than dropped, so an edited dump that still carries it does not silently lose its mover
+        if (op->hasAttr("dfplan.pl_ch"))
+            return op.emitError("dfplan.pl_ch is replaced by dfschedule.extern_call @aiehlc_plan_pl_at(%tile, %bd) "
+                                "{args = [<PL channel>]} before the BD (plan H11)");
         emitc::CallOpaqueOp configCall;
 
-        if (useOooIter) {
+        if (op->hasAttr("mt_stage")) {
+            // megak M1.4.3.2.2.1 Pv: a staged view -- the staging hop first (aie_runtime.c __Runtime_mt_stage:
+            // shim MM2S of the view's DDR source [src_off, +bytes) -> MemTile S2MM at local dst, BD s2mm_bd on
+            // channel s2mm_ch, acquire EMPTY -tokens / release FULL +tokens; locks set to FULL 0 / EMPTY tokens),
+            // the route is aiehlc's (DmaphopToRoutinghw); then the view BD below (acquire FULL / release EMPTY).
+            std::string ms = op->getAttrOfType<StringAttr>("mt_stage").getValue().str();
+            SmallVector<int32_t, 8> f;
+            for (size_t p = 0; p <= ms.size();) {
+                size_t q = ms.find(':', p);
+                f.push_back((int32_t)std::strtol(ms.substr(p, q == std::string::npos ? std::string::npos : q - p).c_str(),
+                                                 nullptr, 10));
+                if (q == std::string::npos)
+                    break;
+                p = q + 1;
+            }
+            if (f.size() != 9) {
+                op->emitError("mt_stage: expected 9 fields, got ") << ms;
+                return failure();
+            }
+            auto c32s = [&](int32_t v) {
+                return rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(v)).getResult();
+            };
+            if (f.size() != 9 || !op->hasAttr("mt_stage_tokens") || !op->hasAttr("mt_stage_col")) {
+                op->emitError("mt_stage: incomplete staging hop ") << ms;
+                return failure();
+            }
+            const int32_t tokens = (int32_t)op->getAttrOfType<IntegerAttr>("mt_stage_tokens").getInt();
+            const int32_t full = (int32_t)op->getAttrOfType<IntegerAttr>("mt_stage_full").getInt();
+            const int32_t empty = (int32_t)op->getAttrOfType<IntegerAttr>("mt_stage_empty").getInt();
+            auto locType = emitc::OpaqueType::get(rewriter.getContext(), "XAie_LocType");
+            Value mtLoc = rewriter
+                              .create<emitc::CallOpaqueOp>(loc, TypeRange{locType}, "XAie_TileLoc", nullptr, nullptr,
+                                                           ValueRange{c32s((int32_t)op->getAttrOfType<IntegerAttr>(
+                                                                                "mt_stage_col").getInt()),
+                                                                      c32s((int32_t)op->getAttrOfType<IntegerAttr>(
+                                                                                "mt_stage_row").getInt())})
+                              .getResult(0);
+            SmallVector<Value> sArgs = {state.devInstRef, mtLoc,      bufferVoidPtr, c32s(f[0]), c32s(f[1]), c32s(f[2]),
+                                        c32s(f[3]),       c32s(f[4]), c32s(f[5]),    c32s(f[6]), c32s(f[7]), c32s(f[8]),
+                                        c32s(full), c32s(empty), c32s(tokens)};
+            rewriter.create<emitc::CallOpaqueOp>(loc, TypeRange{i32Type}, "__Runtime_mt_stage", nullptr, nullptr, sArgs);
+            llvm::errs() << "  ✓ Created MemTile staging hop (__Runtime_mt_stage " << ms << " tokens=" << tokens << ")\n";
+            if (op->use_empty()) {
+                rewriter.eraseOp(op);
+                return success();
+            }
+            op->emitError("mt_stage: the staging hop's shim BD has users");
+            return failure();
+        }
+        if (mtViewBd) {
+            int32_t strides[4] = {0, 0, 0, 0}, wraps4[4] = {1, 1, 1, 1};
+            int32_t numDims = std::min<int32_t>(4, (int32_t)dimStrides->size());
+            for (int32_t i = 0; i < numDims; i++) {
+                strides[i] = mlir::cast<IntegerAttr>((*dimStrides)[i]).getInt();
+                wraps4[i] = mlir::cast<IntegerAttr>((*dimWraps)[i]).getInt();
+            }
+            auto c32 = [&](int32_t v) {
+                return rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(v)).getResult();
+            };
+            // __Runtime_dma_bd_config_multidim's argument order (the codegen audits parse both alike) + iteration
+            SmallVector<Value> allArgs = {state.devInstRef,           tile,
+                                          bufferVoidPtr,              bdId,
+                                          lenConst.getResult(),       nextBdConst.getResult(),
+                                          c32(enablePacket ? 1 : 0),  packetIdVal,
+                                          acquireLockIdConst.getResult(), acquireLockValConst,
+                                          releaseLockIdConst.getResult(), releaseLockValConst,
+                                          oooIdVal,                   c32(numDims)};
+            for (int d = 0; d < 4; d++) {
+                allArgs.push_back(c32(strides[d]));
+                allArgs.push_back(c32(wraps4[d]));
+            }
+            allArgs.push_back(c32(iterStepSize));
+            allArgs.push_back(c32(iterWrap));
+            configCall = rewriter.create<emitc::CallOpaqueOp>(loc, dmaDescType, "__Runtime_dma_bd_config_mtview",
+                                                              nullptr, nullptr, allArgs);
+            llvm::errs() << "  ✓ Created MemTileView BD (num_dims=" << numDims << " iter_step=" << iterStepSize
+                         << " iter_wrap=" << iterWrap << ")\n";
+        } else if (useOooIter) {
             // OOO iteration path: __Runtime_dma_bd_config_multidim_ooo
             // Uses only D0-D2 address dims + separate iter_step_size/iter_wrap
             int32_t strides[3] = {0, 0, 0};
@@ -1456,9 +2277,9 @@ struct ConfigDmaBdInnerPattern : public OpConversionPattern<dfschedule::ConfigDm
                     .getResult(),                // enable_packet
                 packetIdVal,                     // packet_id
                 acquireLockIdConst.getResult(),  // acquire_lock_id
-                acquireLockValConst.getResult(), // acquire_lock_val
+                acquireLockValConst,              // acquire_lock_val
                 releaseLockIdConst.getResult(),  // release_lock_id
-                releaseLockValConst.getResult(), // release_lock_val
+                releaseLockValConst,              // release_lock_val
                 oooIdVal,                        // out_of_order_bd_id
                 numDimsConst.getResult(),        // num_dims
             };
@@ -1500,9 +2321,9 @@ struct ConfigDmaBdInnerPattern : public OpConversionPattern<dfschedule::ConfigDm
                     .getResult(),                // enable_packet
                 packetIdVal,                     // packet_id
                 acquireLockIdConst.getResult(),  // acquire_lock_id
-                acquireLockValConst.getResult(), // acquire_lock_val
+                acquireLockValConst,              // acquire_lock_val
                 releaseLockIdConst.getResult(),  // release_lock_id
-                releaseLockValConst.getResult(), // release_lock_val
+                releaseLockValConst,              // release_lock_val
                 oooIdVal,                        // out_of_order_bd_id
                 numDimsConst.getResult(),        // num_dims
             };
@@ -1525,9 +2346,9 @@ struct ConfigDmaBdInnerPattern : public OpConversionPattern<dfschedule::ConfigDm
                         .getResult(),                // enable_packet
                     packetIdVal,                     // packet_id
                     acquireLockIdConst.getResult(),  // acquire_lock_id
-                    acquireLockValConst.getResult(), // acquire_lock_val
+                    acquireLockValConst,              // acquire_lock_val
                     releaseLockIdConst.getResult(),  // release_lock_id
-                    releaseLockValConst.getResult(), // release_lock_val
+                    releaseLockValConst,              // release_lock_val
                     oooIdVal                         // out_of_order_bd_id
                 });
             llvm::errs() << "  ✓ Created DMA BD config with full AIE API parameters\n";
@@ -1541,7 +2362,11 @@ struct ConfigDmaBdInnerPattern : public OpConversionPattern<dfschedule::ConfigDm
         // N = 1 for single-buffer (pp_depth=1), N = 2 for ping-pong (pp_depth>=2).
         // Only emitted once per (tile, lock_id) to avoid duplicate calls.
         // Gate on acquireLockVal != 0 to exclude shim BDs (which don't use locks).
-        if (acquireLockId >= 0 && acquireLockVal != 0) {
+        // mtchain: MemTile BD of a resident_mt flow. Its locks are the MemTile
+        // FULL/EMPTY pair (BlueprintToSchedule assignMemTileLocks), initialised by
+        // the lock pre-scan from mt_lock_init -- never by the core-tile rule below.
+        const bool mtResidentBd = op->hasAttr("mt_resident");
+        if (!mtResidentBd && acquireLockId >= 0 && acquireLockVal != 0) {
             int32_t tileCol = -1, tileRow = -1;
             if (auto declareTileOp = op.getTile().getDefiningOp<dfschedule::DeclareTileOp>()) {
                 tileCol = declareTileOp.getCol();
@@ -1909,16 +2734,37 @@ struct StartIoInnerPattern : public OpConversionPattern<dfschedule::StartIoOp> {
         // (plandma.cpp). A walk that cannot be split is a build error -- the runtime would refuse the start
         // ("Invalid Repeat Count") and the launch would hang.
         const dfplan::PlanTarget &T = dfplan::planTarget();
-        if ((int64_t)repeatCount > T.chMaxRepeat) {
-            int n = 2;
-            while (n <= T.chStartQueue && (repeatCount % n || repeatCount / n > (uint32_t)T.chMaxRepeat))
+        // the start policy as IR (H13): `ahead = n` -> __Runtime_plan_ahead(n) in front of the start; `queued = n`
+        // -> n equal queued starts, checked against the device below (an edit that does not fit is refused with
+        // the op's line)
+        if (auto ahead = op->getAttrOfType<IntegerAttr>("ahead")) {
+            if (ahead.getInt() < 1 || ahead.getInt() > 32)
+                return op.emitError() << "start_io ahead = " << ahead.getInt()
+                                      << ": the run time prepares 1 to 32 launches ahead (__Runtime_plan_ahead)";
+            rewriter.create<emitc::VerbatimOp>(loc, "__Runtime_plan_ahead(" + std::to_string(ahead.getInt()) +
+                                                        "); /* [schedule.start_io ahead] */");
+        }
+        if (auto queued = op->getAttrOfType<IntegerAttr>("queued")) {
+            const int64_t n = queued.getInt();
+            if (n < 1 || n > T.chStartQueue || repeatCount % n || repeatCount / n > (uint32_t)T.chMaxRepeat)
+                return op.emitError() << "start_io queued = " << n << " with repeat_count " << repeatCount
+                                      << ": n equal starts need 1 <= n <= " << T.chStartQueue
+                                      << " (the task queue), repeat_count % n == 0 and repeat_count / n <= "
+                                      << T.chMaxRepeat << " (MaxRepeatCount)";
+        }
+        auto queuedAttr = op->getAttrOfType<IntegerAttr>("queued");
+        const int queuedN = queuedAttr ? (int)queuedAttr.getInt() : 0;
+        if (queuedN > 1 || (!queuedN && (int64_t)repeatCount > T.chMaxRepeat)) {
+            int n = queuedN ? queuedN : 2;
+            while (!queuedN && n <= T.chStartQueue && (repeatCount % n || repeatCount / n > (uint32_t)T.chMaxRepeat))
                 n++;
             if (n > T.chStartQueue)
                 return op.emitError() << "a DMA channel start would repeat " << repeatCount << " times: at most "
                                       << T.chMaxRepeat << " per start and " << T.chStartQueue
                                       << " equal starts in the task queue";
-            llvm::outs() << "[DfscheduleToApi] start_io repeat " << repeatCount << " > " << T.chMaxRepeat << ": " << n
-                         << " queued starts of " << repeatCount / n << "\n";
+            llvm::outs() << "[DfscheduleToApi] start_io repeat " << repeatCount
+                         << (queuedN ? std::string(" (queued = IR)") : " > " + std::to_string(T.chMaxRepeat)) << ": "
+                         << n << " queued starts of " << repeatCount / n << "\n";
             auto part = rewriter.create<emitc::ConstantOp>(loc, rewriter.getI32Type(),
                                                            rewriter.getI32IntegerAttr((int32_t)(repeatCount / n)));
             for (int q = 0; q < n - 1; q++)
@@ -1986,6 +2832,117 @@ struct PlanTileOpsInnerPattern : public ConversionPattern {
                          i32(u32(c.getRepeatCount())), i32(c.getFirstLaunchOnly() ? 1 : 0)});
         }
         rewriter.create<emitc::CallOpaqueOp>(loc, TypeRange{}, fn, nullptr, nullptr, args);
+        rewriter.eraseOp(op);
+        return success();
+    }
+};
+
+/// dfschedule.extern_call -> a call of the declaration's callee: [XAie_DevInst* if `dev`] + operands + literal
+/// `args` (integer -> its value, string -> the C expression as written). `note` becomes a comment line before it.
+struct ExternCallInnerPattern : public OpConversionPattern<dfschedule::ExternCallOp> {
+    ConversionState &state;
+    ExternCallInnerPattern(TypeConverter &tc, MLIRContext *ctx, ConversionState &state)
+        : OpConversionPattern<dfschedule::ExternCallOp>(tc, ctx, /*benefit=*/1), state(state) {}
+    LogicalResult matchAndRewrite(dfschedule::ExternCallOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        auto d = dyn_cast_or_null<dfschedule::ExternDeclOp>(SymbolTable::lookupSymbolIn(op->getParentOfType<ModuleOp>(), op.getDeclAttr()));
+        if (!d)
+            return op.emitError("extern_call @") << op.getDecl() << ": no dfschedule.extern_decl";
+        auto loc = op.getLoc();
+        SmallVector<Value> operands;
+        if (d.getDev())
+            operands.push_back(state.devInstRef);
+        for (Value v : adaptor.getOperandsIn())
+            operands.push_back(v);
+        ArrayAttr args;
+        if (op.getArgs() && !op.getArgs()->empty()) {
+            SmallVector<Attribute> a;
+            for (unsigned i = 0; i < operands.size(); i++)
+                a.push_back(rewriter.getIndexAttr(i));
+            for (Attribute x : op.getArgs()->getValue()) {
+                std::string t;
+                if (auto ia = dyn_cast<IntegerAttr>(x))
+                    t = std::to_string(ia.getValue().getSExtValue());
+                else if (auto sa = dyn_cast<StringAttr>(x))
+                    t = sa.getValue().str();
+                else
+                    return op.emitError("extern_call: an argument that is neither an integer nor a string");
+                a.push_back(emitc::OpaqueAttr::get(rewriter.getContext(), t));
+            }
+            args = rewriter.getArrayAttr(a);
+        }
+        if (auto n = op.getNote())
+            rewriter.create<emitc::VerbatimOp>(loc, "// " + n->str());
+        rewriter.create<emitc::CallOpaqueOp>(loc, TypeRange{}, d.getCallee(), args, nullptr, operands);
+        rewriter.eraseOp(op);
+        return success();
+    }
+};
+
+/// dfschedule.reg.* -> __Runtime_reg_write / _mask_write / _block_write_v / _mask_poll on XAie_TileLoc(col, row)
+struct RegOpsInnerPattern : public ConversionPattern {
+    ConversionState &state;
+    RegOpsInnerPattern(TypeConverter &tc, MLIRContext *ctx, ConversionState &state)
+        : ConversionPattern(tc, MatchAnyOpTypeTag(), /*benefit=*/5, ctx), state(state) {}
+    LogicalResult matchAndRewrite(Operation *op, ArrayRef<Value> operands,
+                                  ConversionPatternRewriter &rewriter) const override {
+        if (!isa<dfschedule::RegWriteOp, dfschedule::RegMaskWriteOp, dfschedule::RegBlockWriteOp,
+                 dfschedule::RegMaskPollOp, dfschedule::HwChannelResetOp, dfschedule::HwChannelWaitOp,
+                 dfschedule::HwCascadeOp, dfschedule::HwCoreResetOp>(op))
+            return failure();
+        auto loc = op->getLoc();
+        auto ctx = rewriter.getContext();
+        auto i8 = rewriter.getI8Type();
+        auto col = op->getAttrOfType<IntegerAttr>("col").getInt(), row = op->getAttrOfType<IntegerAttr>("row").getInt();
+        Value c = rewriter.create<emitc::ConstantOp>(loc, i8, rewriter.getI8IntegerAttr((int8_t)col));
+        Value r = rewriter.create<emitc::ConstantOp>(loc, i8, rewriter.getI8IntegerAttr((int8_t)row));
+        Value tile = rewriter
+                         .create<emitc::CallOpaqueOp>(loc, emitc::OpaqueType::get(ctx, "XAie_LocType"),
+                                                      "XAie_TileLoc", nullptr, nullptr, ValueRange{c, r})
+                         .getResult(0);
+        auto hex = [&](int64_t v) {
+            return emitc::OpaqueAttr::get(ctx, "0x" + llvm::utohexstr((uint32_t)v) + "u");
+        };
+        SmallVector<Attribute> args{rewriter.getIndexAttr(0), rewriter.getIndexAttr(1)};
+        auto opq = [&](const std::string &t) { return emitc::OpaqueAttr::get(ctx, t); };
+        auto dirMm2s = [&](StringRef d) { return opq(d.equals_insensitive("MM2S") ? "1" : "0"); };
+        const char *fn;
+        if (auto o = op->getAttrOfType<IntegerAttr>("offset"))
+            args.push_back(hex(o.getInt()));
+        if (auto cr = dyn_cast<dfschedule::HwChannelResetOp>(op)) {
+            fn = "__Runtime_hw_channel_reset";
+            args.append({opq(std::to_string(cr.getChannel())), dirMm2s(cr.getDirection())});
+        } else if (auto cw = dyn_cast<dfschedule::HwChannelWaitOp>(op)) {
+            fn = "__Runtime_hw_channel_wait";
+            args.append({opq(std::to_string(cw.getChannel())), dirMm2s(cw.getDirection()),
+                         opq(std::to_string((uint32_t)cw.getTimeoutUs()) + "u")});
+        } else if (auto cc = dyn_cast<dfschedule::HwCascadeOp>(op)) {
+            fn = "__Runtime_hw_cascade";
+            args.append({opq(cc.getInput().upper()), opq(cc.getOutput().upper())});
+        } else if (auto rs = dyn_cast<dfschedule::HwCoreResetOp>(op)) {
+            fn = "__Runtime_hw_core_reset";
+            args.push_back(opq(rs.getReset() ? "1" : "0"));
+        } else if (auto w = dyn_cast<dfschedule::RegWriteOp>(op)) {
+            fn = "__Runtime_reg_write";
+            args.push_back(hex(w.getValue()));
+        } else if (auto mw = dyn_cast<dfschedule::RegMaskWriteOp>(op)) {
+            fn = "__Runtime_reg_mask_write";
+            args.append({hex(mw.getMask()), hex(mw.getValue())});
+        } else if (auto bw = dyn_cast<dfschedule::RegBlockWriteOp>(op)) {
+            fn = "__Runtime_reg_block_write_v";
+            args.push_back(emitc::OpaqueAttr::get(ctx, std::to_string(bw.getValues().size()) + "u"));
+            for (int32_t v : bw.getValues())
+                args.push_back(hex(v));
+        } else {
+            auto pw = cast<dfschedule::RegMaskPollOp>(op);
+            fn = "__Runtime_reg_mask_poll";
+            args.append({hex(pw.getMask()), hex(pw.getValue()),
+                         emitc::OpaqueAttr::get(ctx, std::to_string((uint32_t)pw.getTimeoutUs()) + "u")});
+        }
+        if (auto n = op->getAttrOfType<StringAttr>("note"))
+            rewriter.create<emitc::VerbatimOp>(loc, "// " + n.getValue().str());
+        rewriter.create<emitc::CallOpaqueOp>(loc, TypeRange{}, fn, rewriter.getArrayAttr(args), nullptr,
+                                             ValueRange{state.devInstRef, tile});
         rewriter.eraseOp(op);
         return success();
     }
@@ -2094,6 +3051,18 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         // Create comment showing configuration
         std::string comment = "/* Load Kernel Group: " + std::to_string(tiles.size()) + " tile(s) */";
         rewriter.create<emitc::VerbatimOp>(loc, comment);
+        // the load options of this group (H4: lean, skip_bss): set in front of the load, the run time's own
+        // setting again behind it (-1). No option: no call, the text of before.
+        const bool opts = op.getLeanAttr() || op.getSkipBssAttr();
+        auto optVal = [](mlir::IntegerAttr a) { return a ? std::to_string(a.getInt()) : std::string("-1"); };
+        if (opts)
+            rewriter.create<emitc::VerbatimOp>(loc, "__Runtime_kload_opts(" + optVal(op.getLeanAttr()) + ", " +
+                                                        optVal(op.getSkipBssAttr()) +
+                                                        "); /* [config.load_kernel_group lean, skip_bss] */");
+        auto optsDone = [&]() {
+            if (opts)
+                rewriter.create<emitc::VerbatimOp>(loc, "__Runtime_kload_opts(-1, -1);");
+        };
 
         // Define the kernel_group struct type
         auto kernelGroupType = emitc::OpaqueType::get(rewriter.getContext(), "kernel_group");
@@ -2102,7 +3071,7 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         //   <=4  -> _4t (pad to 4)
         //   <=8  -> _8t (pad to 8)
         //   <=16 -> _16t (pad to 16)
-        //   <=32 -> _32t (pad to 32; the runtime holds MAX_KERNEL_TILES = 32)
+        //   <=32 -> _32t (pad to 32), <=64 -> _64t (pad to 64; the runtime holds MAX_KERNEL_TILES = 64)
         size_t numTiles = tiles.size();
         size_t padTo;
         std::string funcName;
@@ -2118,6 +3087,9 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         } else if (numTiles <= 32) {
             padTo = 32;
             funcName = "__Runtime_load_kernel_group_32t";
+        } else if (numTiles <= 64 && !state.controlKernelOps) {
+            padTo = 64;
+            funcName = "__Runtime_load_kernel_group_64t";
         } else if (numTiles <= 144) {
             padTo = 0;
             funcName = "__Runtime_load_kernel_group_va";
@@ -2140,10 +3112,11 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
             funcName += "_ctrl";
         }
         if (padTo == 0) {
+            // varargs: (dev, [fab,] n, [bd_id, mm2s_ch,] tile...)
             callOperands.push_back(numTilesConst.getResult());
             if (state.controlKernelOps) {
                 callOperands.push_back(
-                    rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(RT_RES_CTRL_BD_LO))
+                    rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlBdLo))
                         .getResult());
                 callOperands.push_back(
                     rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlMm2sCh))
@@ -2153,6 +3126,7 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
             auto vaCall =
                 rewriter.create<emitc::CallOpaqueOp>(loc, kernelGroupType, funcName, nullptr, nullptr, callOperands);
             llvm::errs() << "  ✓ Created " << funcName << " call (" << numTiles << " tiles)\n";
+            optsDone();
             rewriter.replaceOp(op, vaCall.getResult(0));
             return success();
         }
@@ -2164,7 +3138,7 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         callOperands.push_back(numTilesConst.getResult());
         if (state.controlKernelOps) {
             callOperands.push_back(
-                rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(RT_RES_CTRL_BD_LO))
+                rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlBdLo))
                     .getResult());
             callOperands.push_back(
                 rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlMm2sCh))
@@ -2174,6 +3148,7 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         auto loadCall =
             rewriter.create<emitc::CallOpaqueOp>(loc, kernelGroupType, funcName, nullptr, nullptr, callOperands);
         llvm::errs() << "  ✓ Created " << funcName << " call (" << numTiles << " tiles)\n";
+        optsDone();
 
         rewriter.replaceOp(op, loadCall.getResult(0));
         return success();
@@ -2235,7 +3210,7 @@ struct LaunchKernelGroupInnerPattern : public OpConversionPattern<dfschedule::La
         if (state.controlKernelOps) {
             auto i32Type = rewriter.getI32Type();
             launchOperands.push_back(
-                rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(RT_RES_CTRL_BD_LO))
+                rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlBdLo))
                     .getResult());
             launchOperands.push_back(
                 rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlMm2sCh))
@@ -2460,6 +3435,8 @@ static void emitKernelLogVerbatim(OpBuilder &rewriter, Location loc, const Conve
     rewriter.create<emitc::VerbatimOp>(loc, "}");
 }
 
+static std::string deviceFactsCall(ModuleOp m); // the IR fact dfschedule.device (below)
+
 /// Outer pattern for dfschedule.host -> emitc.func (simple shell only)
 /// The inner ops are already converted by the host inner pattern phase
 struct HostOpOuterPattern : public ConversionPattern {
@@ -2514,6 +3491,8 @@ struct HostOpOuterPattern : public ConversionPattern {
             // VerbatimOps (XAie_LockSetValue, AieRt_DebugSnapshot, etc.) can reference it
             // by the well-known name "dev" instead of the auto-generated EmitC name (v1).
             rewriter.create<emitc::VerbatimOp>(loc, "XAie_DevInst* dev = v1;");
+            if (std::string facts = deviceFactsCall(op->getParentOfType<ModuleOp>()); !facts.empty())
+                rewriter.create<emitc::VerbatimOp>(loc, facts);
 
             for (Operation &nestedOp : llvm::make_early_inc_range(srcBlock->getOperations())) {
                 if (!nestedOp.hasTrait<OpTrait::IsTerminator>()) {
@@ -3299,6 +4278,54 @@ static void setupTypeConverter(TypeConverter &typeConverter, MLIRContext *ctx) {
 // Pass Implementation - Two-Phase Conversion with Walk + Patterns
 //===----------------------------------------------------------------------===//
 
+// The device facts of a host module as IR (H15): module attribute `dfschedule.device = {shim_axi_burst = b,
+// shim_axi_qos = q}` (each optional; absent: the run time build's values, no call, the text of before). host.cc then
+// calls rt_seq_shim_axi_override(dev, b, q) at the top of the host function: the shim BDs the run time builds from
+// host BD records (rt_seq_bd_desc) take that AXI burst / AxQOS. The legal values come from aie_runtime_device.h
+// through the PlanTarget; the facts the run time build fixes (RT_DEV_FIXED_FACTS) and unknown keys are refused, with
+// the module's line.
+static bool checkDeviceFacts(ModuleOp m) {
+    auto d = m->getAttrOfType<DictionaryAttr>("dfschedule.device");
+    if (!m->hasAttr("dfschedule.device"))
+        return true;
+    if (!d)
+        return m.emitError() << "dfschedule.device is a dictionary {shim_axi_burst, shim_axi_qos}", false;
+    const dfplan::PlanTarget &T = dfplan::planTarget();
+    for (NamedAttribute a : d) {
+        const std::string k = a.getName().str();
+        auto v = dyn_cast<IntegerAttr>(a.getValue());
+        if (k == "shim_axi_burst") {
+            const int64_t b = v ? v.getInt() : -1;
+            if (b != 4 && b != 8 && b != 16 && !(b == 32 && T.shimAxiBurstMax >= 32))
+                return m.emitError() << "dfschedule.device shim_axi_burst = " << a.getValue() << ": a shim BD of "
+                                     << T.name << " takes 4, 8, 16" << (T.shimAxiBurstMax >= 32 ? " or 32" : "")
+                                     << " beats",
+                       false;
+        } else if (k == "shim_axi_qos") {
+            if (!v || v.getInt() < 0 || v.getInt() > (int64_t)RT_DEV_SHIM_AXI_QOS_MAX)
+                return m.emitError() << "dfschedule.device shim_axi_qos = " << a.getValue() << ": AxQOS is 0.."
+                                     << RT_DEV_SHIM_AXI_QOS_MAX,
+                       false;
+        } else {
+            return m.emitError() << "dfschedule.device " << k << ": not a fact the host sets (shim_axi_burst, "
+                                 << "shim_axi_qos); fixed by the run time build: " << RT_DEV_FIXED_FACTS
+                                 << " (aie_runtime_device.h)",
+                   false;
+        }
+    }
+    return true;
+}
+
+// host.cc text of the device facts (checkDeviceFacts took them), "" without any
+static std::string deviceFactsCall(ModuleOp m) {
+    auto d = m ? m->getAttrOfType<DictionaryAttr>("dfschedule.device") : DictionaryAttr();
+    if (!d || d.empty())
+        return "";
+    auto b = d.getAs<IntegerAttr>("shim_axi_burst"), q = d.getAs<IntegerAttr>("shim_axi_qos");
+    return "rt_seq_shim_axi_override(dev, " + std::to_string(b ? b.getInt() : 0) + ", " +
+           std::to_string(q ? q.getInt() : (int64_t)RT_DEV_SHIM_AXI_QOS) + "); /* [dfschedule.device] */";
+}
+
 void DfscheduleToApiPass::runOnOperation() {
     llvm::errs() << "=== DfscheduleToApiPass START ===\n";
     
@@ -3324,6 +4351,12 @@ void DfscheduleToApiPass::runOnOperation() {
             return signalPassFailure();
     }
 
+    // megak M1.4.3.2.2.1 Pb: MemTile BD ids per channel parity (AIE-ML: even 0..23, odd 24..47)
+    if (!renumberMemTileBds(moduleOp))
+        return signalPassFailure();
+    if (!checkDeviceFacts(moduleOp))
+        return signalPassFailure();
+
     // Shared conversion state
     ConversionState state;
     state.enableDebug = enableDebug_;
@@ -3332,6 +4365,8 @@ void DfscheduleToApiPass::runOnOperation() {
         state.controlKernelOps = attr.getInt() != 0;
     if (auto attr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_mm2s_ch"))
         state.controlMm2sCh = static_cast<int32_t>(attr.getInt());
+    if (auto attr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_lane"))
+        state.controlBdLo = RT_RES_CTRL_BD_LO_LANE(static_cast<int>(attr.getInt()));
     if (auto attr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_exclusive"))
         state.controlExclusive = attr.getInt() != 0;
     if (auto attr = moduleOp->getAttrOfType<IntegerAttr>("routing.control_plan_shim_bd_ctrl"))
@@ -3417,6 +4452,20 @@ void DfscheduleToApiPass::runOnOperation() {
         // timerEnd() helpers so the host can measure elapsed kernel time.
         // timerEnd() computes the delta and prints it in milliseconds.
         builder.create<emitc::VerbatimOp>(moduleOp.getLoc(), "#include \"aie_timer.h\"");
+        // MemTile-resident ports (AIEHLC_PLAN_RESIDENT): the runtime side of the calls planresident.cpp places,
+        // and the launch group size it needs (the hook wraps __Runtime_plan_image_group for the program below)
+        if (dfplan::residentEnabled()) {
+            builder.create<emitc::VerbatimOp>(moduleOp.getLoc(), "#define AIEHLC_MEMRES_GROUP_HOOK 1");
+            builder.create<emitc::VerbatimOp>(moduleOp.getLoc(), "#include \"aie_runtime_memres.h\"");
+        }
+        // -O1 chose control packets for the per-launch shim BD writes (planControlColumn): they need the control
+        // plane's high-throughput mode, set before the device is initialized -- which an application asking with
+        // #pragma control_plan_shim_bd_ctrl does itself (conv2dstem_control_plane_init)
+        if (auto opt = moduleOp->getAttrOfType<IntegerAttr>("routing.opt_level");
+            state.shimBdCtrl && opt && opt.getInt() >= 1)
+            builder.create<emitc::VerbatimOp>(
+                moduleOp.getLoc(), "__attribute__((constructor)) static void aiehlc_ctrl_high_throughput_on(void) { "
+                                   "__Runtime_ctrl_high_throughput_enable(1); }");
         builder.create<emitc::VerbatimOp>(moduleOp.getLoc(), "XTime g_xtimer_start;");
         builder.create<emitc::VerbatimOp>(moduleOp.getLoc(), "XTime g_xtimer_end;");
         builder.create<emitc::VerbatimOp>(moduleOp.getLoc(), "static inline void timerStart() {");
@@ -3558,6 +4607,8 @@ void DfscheduleToApiPass::runOnOperation() {
     // ScheduleWaitOp depends on StartIoOp (benefit = 1)
     innerPatterns.add<ScheduleWaitInnerPattern>(typeConverter, ctx, state, /*benefit=*/1);
     innerPatterns.add<PlanTileOpsInnerPattern>(typeConverter, ctx, state);
+    innerPatterns.add<ExternCallInnerPattern>(typeConverter, ctx, state);
+    innerPatterns.add<RegOpsInnerPattern>(typeConverter, ctx, state);
 
     // LoadKernelGroupOp loads and configures kernel groups (benefit = 2)
     innerPatterns.add<LoadKernelGroupInnerPattern>(typeConverter, ctx, state, /*benefit=*/2);
@@ -3615,6 +4666,9 @@ void DfscheduleToApiPass::runOnOperation() {
     innerTarget.addIllegalOp<dfschedule::ConfigTileBdOp, dfschedule::ConfigLockSetOp, dfschedule::ConfigChannelEnableOp,
                              dfschedule::ConfigChannelStartOp>();
     innerTarget.addIllegalOp<dfschedule::CtrlPlanInitOp>();
+    innerTarget.addIllegalOp<dfschedule::ExternCallOp, dfschedule::RegWriteOp, dfschedule::RegMaskWriteOp,
+                             dfschedule::RegBlockWriteOp, dfschedule::RegMaskPollOp, dfschedule::HwChannelResetOp,
+                             dfschedule::HwChannelWaitOp, dfschedule::HwCascadeOp, dfschedule::HwCoreResetOp>();
     innerTarget.addIllegalOp<dfschedule::GroupRegWriteOp>();
 
     innerTarget.addIllegalOp<dfschedule::DeclareTileOp>();
@@ -3680,10 +4734,47 @@ void DfscheduleToApiPass::runOnOperation() {
 
     {
         std::set<std::tuple<int32_t, int32_t, int32_t>> preScannedLocks;
+        std::vector<std::tuple<int32_t, int32_t, int32_t>> partnerLocks;
         moduleOp->walk([&](dfschedule::ConfigDmaBdOp bdOp) {
             int32_t acquireLockId = static_cast<int32_t>(bdOp.getAcquireLockId());
             int32_t acquireLockVal = static_cast<int32_t>(bdOp.getAcquireLockVal());
             int32_t releaseLockId = static_cast<int32_t>(bdOp.getReleaseLockId());
+            // mtchain: MemTile BDs of a resident_mt flow. Only the producer (S2MM)
+            // side initialises the FULL/EMPTY pair (mt_lock_init); the consumer
+            // launch must not reset it (the producer left FULL = pp_depth).
+            if (bdOp->hasAttr("mt_resident")) {
+                auto mtInit = bdOp->getAttrOfType<DictionaryAttr>("mt_lock_init");
+                auto mtTile = bdOp.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
+                if (!mtInit || !mtTile)
+                    return;
+                for (auto [lkName, lvName] : {std::make_pair("full", "full_init"), std::make_pair("empty", "empty_init")}) {
+                    auto lk = mtInit.getAs<IntegerAttr>(lkName);
+                    auto lv = mtInit.getAs<IntegerAttr>(lvName);
+                    if (!lk || !lv)
+                        continue;
+                    int32_t c0 = mtTile.getCol(), r0 = mtTile.getRow();
+                    if (!preScannedLocks.insert(std::make_tuple(c0, r0, (int32_t)lk.getInt())).second)
+                        continue;
+                    std::string comment = "/* MemTile lock init (mtchain resident " + std::string(lkName) +
+                                          "): tile(" + std::to_string(c0) + "," + std::to_string(r0) +
+                                          ") lock=" + std::to_string(lk.getInt()) +
+                                          " init_value=" + std::to_string(lv.getInt()) + " */";
+                    // M1.3.1: through the runtime, which moves the pair to the launch's t8 band
+                    // (lock + 2 * band, __Runtime_mtchain_note_arg); no band -> XAie_LockSetValue as is.
+                    std::string call = "__Runtime_mtchain_lock_init(dev, XAie_TileLoc(" + std::to_string(c0) + ", " +
+                                       std::to_string(r0) + "), " + std::to_string(lk.getInt()) + ", " +
+                                       std::to_string(lv.getInt()) + ");";
+                    state.pendingLockInits.emplace_back(comment, call);
+                    // Register it for the end-of-run check (__Runtime_mtchain_report: lock_end=init
+                    // iff every MemTile lock is back at this value after the last run).
+                    state.pendingLockInits.emplace_back(
+                        "/* mtchain: expect MemTile lock back at its init value after the run */",
+                        "__Runtime_mtchain_expect_lock(XAie_TileLoc(" + std::to_string(c0) + ", " +
+                            std::to_string(r0) + "), " + std::to_string(lk.getInt()) + ", " +
+                            std::to_string(lv.getInt()) + ");");
+                }
+                return;
+            }
             if (acquireLockId < 0 || acquireLockVal == 0)
                 return;
             auto declareTileOp = bdOp.getTile().getDefiningOp<dfschedule::DeclareTileOp>();
@@ -3736,13 +4827,59 @@ void DfscheduleToApiPass::runOnOperation() {
             } else {
                 emitLock(acquireLockId, lockInitValue, "");
             }
+            // megak M1.3.2.2.1.1 Pfix: the partner lock of the pair (the one the DMA releases on an input /
+            // acquires on an output = the kernel side's "data ready" count) starts this launch at 0 as well.
+            // It was never written, so it kept what the PREVIOUS kernel on the tile left: t8_fill never
+            // acquires its dummy {1,16} window, its S2MM leaves that window's FULL lock (3) at 1, and the next
+            // launch's gemm b port (locks 2/3) read its first W window before the shim had sent it (WB_b zeros).
+            const int32_t partner = isOutput ? acquireLockId : releaseLockId;
+            const int32_t owner = isOutput ? releaseLockId : acquireLockId;
+            if (partner >= 0 && partner != owner && !state.foldedLockInits.count(std::make_tuple(tileCol, tileRow, owner)))
+                partnerLocks.emplace_back(tileCol, tileRow, partner);
         });
+        const char *zenv = std::getenv("AIEHLC_LOCK_ZERO_INIT");
+        const bool zeroInit = !(zenv && std::string(zenv) == "0");
+        int nZero = 0;
+        for (auto &k : partnerLocks) {
+            if (!zeroInit || !preScannedLocks.insert(k).second)
+                continue;
+            auto [c0, r0, lk] = k;
+            state.pendingLockInits.emplace_back(
+                "/* Lock init: tile(" + std::to_string(c0) + "," + std::to_string(r0) + ") lock=" +
+                    std::to_string(lk) + " init_value=0 (data-ready side: reset what the previous launch left) */",
+                "XAie_LockSetValue(dev, XAie_TileLoc(" + std::to_string(c0) + ", " + std::to_string(r0) +
+                    "), XAie_LockInit(" + std::to_string(lk) + ", 0));");
+            nZero++;
+        }
+        llvm::errs() << "\n[lock-zero-init] partner_locks=" << nZero << " enabled=" << (zeroInit ? 1 : 0) << "\n";
         llvm::errs() << "[Pass] Pre-scan: collected " << state.pendingLockInits.size()
                      << " lock inits to emit before launch_kernel_group\n";
     }
 
+    hoistCfgBeforeLaunch(moduleOp, state.shimBdCtrl);
+    // extern_call {at = "before_launch"} stays the last thing before its launch: the hoist above moved the
+    // configuration in between (the text-patched host.cc had the call right before the launch call)
+    moduleOp->walk([&](dfschedule::LaunchKernelGroupOp l) {
+        SmallVector<Operation *> mv;
+        for (Operation &o : *l->getBlock()) {
+            if (&o == l.getOperation())
+                break;
+            if (auto c = dyn_cast<dfschedule::ExternCallOp>(o); c && c.getAt() && *c.getAt() == "before_launch")
+                mv.push_back(&o);
+        }
+        for (Operation *o : mv)
+            o->moveBefore(l);
+    });
+
     if (failed(applyPartialConversion(moduleOp, innerTarget, frozenInnerPatterns))) {
         llvm::errs() << "[Pass] Warning: Some inner ops not converted\n";
+    }
+    // the external operations' declarations have served their calls (DfscheduleExternPass checked them)
+    {
+        SmallVector<dfschedule::ExternDeclOp> decls;
+        moduleOp->walk([&](dfschedule::ExternDeclOp d) { decls.push_back(d); });
+        for (auto d : decls)
+            d->erase();
     }
     
     // Debug: Count declare_data operations after conversion

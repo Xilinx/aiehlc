@@ -9,6 +9,9 @@
 #include "kernel_body_emitter.h"
 #include "routing_ir_api.h"
 #include "aiegraphmanager.h"
+#include "AiegraphProgram.h"
+#include <fstream>
+#include "llvm/Support/FileSystem.h"
 #include "lower/AiegraphLowerDriver.h"
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -24,6 +27,30 @@ namespace py = pybind11;
 ///   ddrShape: actual DDR buffer shape (e.g. [H, W, C] for im2col)
 ///   mode:     0 = flat / im2col-by-dims, 1 = spatial_halo
 using DmaSpec = std::tuple<std::vector<std::pair<int, int>>, int, int, std::vector<int64_t>, int>;
+
+// ── the aiegraph program being lowered (plan L1x): begin -> one run_aie_pipeline per op -> finish ──────────
+static struct {
+    bool active = false;
+    aiegraph::LoweredProgram prog;
+    program::LoweredInfo info;
+} g_aiegraphProgram;
+static bool aiegraphProgramHas(const std::string &op) {
+    if (!g_aiegraphProgram.active)
+        return false;
+    for (auto &o : g_aiegraphProgram.prog.app.ops)
+        if (o.name == op)
+            return true;
+    return false;
+}
+static void aiegraphProgramLowered(const std::string &op, unsigned ddrArgs, int meshRows, int meshCols) {
+    program::LoweredOp lo;
+    lo.ddrArgs = ddrArgs;
+    lo.host = "host_canonicalized";
+    g_aiegraphProgram.info.ops[op] = lo;
+    for (auto &o : g_aiegraphProgram.prog.app.ops)
+        if (o.name == op)
+            o.meshRows = meshRows, o.meshCols = meshCols;
+}
 
 static bool run_aie_pipeline(int meshRows, int meshCols,
                              const std::vector<std::tuple<std::vector<int64_t>, int, bool>> &tensorSpecs,
@@ -64,7 +91,19 @@ static bool run_aie_pipeline(int meshRows, int meshCols,
     }
 
     auto module = TilingLinalgPipeline::buildRoutingIR(ctx, meshRows, meshCols, tensors, splitModel);
-    return TilingLinalgPipeline::runPipeline(ctx, module, outputDir, userKernelBody, userKernelFuncName);
+    // an op of the aiegraph program being lowered (aiegraph_program_begin): its facts go into the program
+    const bool inProgram = aiegraphProgramHas(userKernelFuncName);
+    if (!inProgram)
+        return TilingLinalgPipeline::runPipeline(ctx, module, outputDir, userKernelBody, userKernelFuncName);
+    program::Context::get().beginOp(userKernelFuncName);
+    unsigned ddrArgs = 0;
+    const bool ok = TilingLinalgPipeline::runPipeline(ctx, module, outputDir, userKernelBody, userKernelFuncName,
+                                                      /*runtimeDebugLevel=*/-1, /*userRewrittenSource=*/"",
+                                                      /*tensors=*/{}, /*maxPingPongBytes=*/4096, /*aieGen=*/"Gen2",
+                                                      /*hostFuncSuffix=*/"", /*appendMode=*/false, &ddrArgs);
+    program::Context::get().endOp();
+    aiegraphProgramLowered(userKernelFuncName, ddrArgs, meshRows, meshCols);
+    return ok;
 }
 
 /// Multi-kernel variant of run_aie_pipeline. Forwards the already-present
@@ -293,6 +332,92 @@ static py::list lower_aiegraph(const std::string &mlirText) {
     return result;
 }
 
+static py::list launchList(const std::vector<aiegraph::AiegraphLaunch> &launches) {
+    py::list result;
+    for (auto &L : launches) {
+        py::dict d;
+        d["op"] = L.op;
+        d["func_name"] = L.funcName;
+        d["index"] = L.index;
+        d["weights"] = L.weightsSym;
+        py::list specs;
+        for (auto &ts : L.tensorSpecs) {
+            py::list shape;
+            for (auto s : ts.shape)
+                shape.append(s);
+            specs.append(py::make_tuple(shape, ts.elementBitWidth, ts.isInput));
+        }
+        d["tensor_specs"] = specs;
+        result.append(d);
+    }
+    return result;
+}
+
+// aiegraph_program_begin(mlir_text, output_dir, executor, batch, order) -> dict
+//   aiegraph.func / aiegraph.program -> aiegraph.program -> routing.program (both written to output_dir). Every
+//   following run_aie_pipeline of one of its ops reports that op's facts; aiegraph_program_finish closes it.
+static py::dict aiegraph_program_begin(const std::string &mlirText, const std::string &outputDir,
+                                       const std::string &executor, int64_t batch, const std::string &order) {
+    static mlir::MLIRContext ctx; // the program's modules live until finish
+    TilingLinalgPipeline::registerDialects(ctx);
+    aiegraph::ProgramWant want;
+    want.executor = executor;
+    want.batch = batch;
+    want.order = order;
+    g_aiegraphProgram.prog = aiegraph::LoweredProgram();
+    g_aiegraphProgram.info = program::LoweredInfo();
+    std::string err;
+    if (!aiegraph::lowerToRoutingProgram(ctx, mlirText, want, g_aiegraphProgram.prog, err))
+        throw std::runtime_error("aiegraph program: " + err);
+    llvm::sys::fs::create_directories(outputDir);
+    std::ofstream(outputDir + "/program_aiegraph.mlir") << g_aiegraphProgram.prog.aiegraphText;
+    std::ofstream(outputDir + "/program_routing.mlir") << g_aiegraphProgram.prog.routingText;
+    program::Context::get().reset();
+    program::Context::get().setActive(true);
+    g_aiegraphProgram.active = true;
+    py::dict d;
+    d["launches"] = launchList(g_aiegraphProgram.prog.launches);
+    d["aiegraph_program"] = g_aiegraphProgram.prog.aiegraphText;
+    d["routing_program"] = g_aiegraphProgram.prog.routingText;
+    return d;
+}
+
+// aiegraph_program_finish(output_dir) -> dict: the dfschedule.program of the ops lowered since begin (ops that
+// were not sent to the AIE stay declared without facts), its checks (checks.json), ok = no check failed.
+static py::dict aiegraph_program_finish(const std::string &outputDir) {
+    if (!g_aiegraphProgram.active)
+        throw std::runtime_error("aiegraph_program_finish without aiegraph_program_begin");
+    mlir::MLIRContext ctx;
+    TilingLinalgPipeline::registerDialects(ctx);
+    program::Context &pc = program::Context::get();
+    program::AppDesc &app = g_aiegraphProgram.prog.app;
+    for (auto &o : app.ops)
+        if (!g_aiegraphProgram.info.ops.count(o.name))
+            g_aiegraphProgram.info.ops[o.name] = program::LoweredOp();
+    auto routing = program::buildRoutingProgram(ctx, app);
+    auto df = program::lowerToDfschedule(ctx, *routing, app, g_aiegraphProgram.info);
+    const bool ok = program::checkProgram(*df);
+    program::dumpProgram(*df, outputDir + "/program_dfschedule.mlir");
+    pc.writeChecks(outputDir + "/checks.json");
+    unsigned pass = 0, fail = 0, unv = 0;
+    for (auto &c : pc.checks())
+        (c.verdict == "PASS" ? pass : c.verdict == "FAIL" ? fail : unv)++;
+    std::string text;
+    {
+        llvm::raw_string_ostream os(text);
+        df->print(os);
+    }
+    pc.setActive(false);
+    g_aiegraphProgram.active = false;
+    py::dict d;
+    d["ok"] = ok;
+    d["pass"] = pass;
+    d["fail"] = fail;
+    d["unverified"] = unv;
+    d["dfschedule_program"] = text;
+    return d;
+}
+
 PYBIND11_MODULE(_aiebackend, m) {
     bindRoutingIrApi(m);
     m.doc() = "AIE backend: pybind11 bindings to TilingLinalgPipeline (shared by the Triton and TVM frontends)";
@@ -322,6 +447,14 @@ PYBIND11_MODULE(_aiebackend, m) {
           "geometry + per-op quant params); returns the textual aiegraph IR.\n"
           "Dataflow is inferred from list order; residual skip edges use the\n"
           "optional 'skip_index' field. Raises on verification failure.");
+    m.def("aiegraph_program_begin", &aiegraph_program_begin, py::arg("mlir_text"), py::arg("output_dir"),
+          py::arg("executor") = "none", py::arg("batch") = 1, py::arg("order") = "image_major",
+          "aiegraph IR -> aiegraph.program -> routing.program (written to output_dir); returns the launches\n"
+          "(as lower_aiegraph) and both program texts. The following run_aie_pipeline calls of its ops\n"
+          "report their facts into the program.");
+    m.def("aiegraph_program_finish", &aiegraph_program_finish, py::arg("output_dir"),
+          "The dfschedule.program of the ops lowered since aiegraph_program_begin + its checks\n"
+          "(program_dfschedule.mlir, checks.json in output_dir).");
     m.def("lower_aiegraph", &lower_aiegraph, py::arg("mlir_text"),
           "Parse + verify textual aiegraph IR and return one launch descriptor\n"
           "per op: {op, func_name, index, tensor_specs, weights}. tensor_specs\n"

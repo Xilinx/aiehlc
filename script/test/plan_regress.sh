@@ -20,7 +20,7 @@ shift 2
 R=$(cd "$(dirname "$0")/../.." && pwd)
 C=$R/example/tileprogram/ccode
 NONPLAN="simplematmul2 simplegemm_kernel_port simplegemm_dataflow simpleconv2d simpleconv2dkernel_port_less"
-PLAN="simpleeltwise_add_none gemm_plan/gemm_plan gemm_plan/gemm_plan_4x2 gemm_plan/gemm_plan_bring simpleeltwise_add_plan simpleconv2dkernel_port_plan ../../../src/APP/qwen/aie/qwen_gemv_lib"
+PLAN="simpleeltwise_add_none ../../../app/kernelonly/gemm_plan/step7_ring/gemm_plan ../../../app/kernelonly/gemm_plan/step7_ring/gemm_plan_4x2 ../../../app/kernelonly/gemm_plan/step7_ring/gemm_plan_bring simpleeltwise_add_plan simpleconv2dkernel_port_plan"
 SRCS=${*:-$NONPLAN $PLAN}
 FILES="host.cc kernel.cc routing.cc aiehlc_plan.h"
 mkdir -p "$REF"

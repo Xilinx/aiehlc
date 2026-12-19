@@ -1,0 +1,44 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Allow list of script/ci/ir_guard.sh: generated C text that is printed today from NO IR (fixed text of the
+# emitters, runtime calls whose concept has no op yet). A changed line of host.cc / kernel*.cc / routing*.cc /
+# routing*.inc that matches one of the extended regular expressions below may change without a kept IR changing.
+# Every entry names its missing concept (rows of the gap table, plan ir_expressiveness.md section 2 and the
+# phase 0 inventory "C text printed by the program emitters"); the phase that adds the concept as IR removes its
+# entry. Never add a line for text that an IR already carries: change the IR (or add the op) instead.
+
+# provenance comments of an inlined source file (they name paths, not hardware behaviour)
+^// ==== aiehlc: (inlined|end) .* ====$
+
+# H3 tape: recording / replay / segment calls of the launch tapes, fixed text (aie_pp_record, aie_pp_replay,
+# aie_ps_record*, aie_ps_kick / aie_ps_poll, aie_ps_tape_on); the tape content has no build-time IR
+__Runtime_tape_(enable|begin|pass|end|stats|pass_stats|pause|mark|uc_kick_key|uc_wait|settle)\(
+
+# H9 timers and measurements: fixed text around every run, tick, stage
+(^|[^A-Za-z0-9_])aie_pp_now\(
+XTime_GetTime\(
+#include "xiltimer\.h"
+(^|[^A-Za-z0-9_])aie_ps_ms\(
+(^|[^A-Za-z0-9_])aie_prt_(now|ms|ms_since_start)\(
+__aie_pipeline_(print|done_ms|period)_
+
+# H1 DDR region size: a constant, not an attribute of routing.resource kind = "ddr"
+#define AIE_MEM_BYTES 0x
+
+# per-image BD stride and launch-group repeat count (no attribute on config.tile_bd / launch_kernel_group)
+__Runtime_plan_image_(buffer|group)\(
+# core-ELF bookkeeping of a program (the 16 is a constant)
+__aiehlc_note_elf\(|AIEHLC_CORE_ELFS_COUNTED|__aiehlc_elf_seen\[
+# MemTile-chain bookkeeping (runtime only)
+__Runtime_mtchain_note_(arg|launch)\(
+# one-shot aieDim launch: partition init / teardown printed for the overload, always
+__Runtime_explicit_(init|init_partition|teardown)\(
+# stream-switch disables of route deltas / sticky routes: routinghw has connect / enable ops only
+XAie_StrmPktSw(Mstr|Slave)PortDisable\(|XAie_StrmPktSwSlaveSlotDisable\(
+# the sticky route table does not fit: a C++ size check, not IR
+#define rt_sr_prog
+# fixed limits and failure text of the pipeline hosts
+#define AIE_PS_MAX
+2000000000L
+PIPE FAIL

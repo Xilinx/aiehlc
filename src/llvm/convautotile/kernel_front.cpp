@@ -838,4 +838,251 @@ TensorFormResult lowerTensorForm(std::string &src, const std::string &srcDir, co
     return res;
 }
 
+namespace {
+
+// Blank string / char literals too (sourceBlankComments keeps them).
+std::string blankLiterals(const std::string &blank) {
+    std::string r = blank;
+    for (size_t i = 0; i < r.size(); i++) {
+        if (r[i] != '"' && r[i] != '\'')
+            continue;
+        char q = r[i];
+        size_t j = i + 1;
+        for (; j < r.size() && r[j] != q && r[j] != '\n'; j++) {
+            if (r[j] == '\\')
+                j++;
+        }
+        for (size_t k = i + 1; k < j && k < r.size(); k++)
+            r[k] = ' ';
+        i = j;
+    }
+    return r;
+}
+
+int lineAt(const std::string &s, size_t pos) { return 1 + (int)std::count(s.begin(), s.begin() + (long)pos, '\n'); }
+
+std::string lineText(const std::string &src, size_t pos) {
+    size_t b = src.rfind('\n', pos);
+    b = b == std::string::npos ? 0 : b + 1;
+    size_t e = src.find('\n', pos);
+    return trim(src.substr(b, e == std::string::npos ? std::string::npos : e - b));
+}
+
+// Start of the statement containing `pos` (after the previous ; { or }).
+size_t stmtBegin(const std::string &s, size_t pos) {
+    size_t b = s.find_last_of(";{}", pos);
+    return b == std::string::npos ? 0 : b + 1;
+}
+
+// End (the closing brace) of the block that contains `pos`.
+size_t scopeEnd(const std::string &s, size_t pos) {
+    int depth = 0;
+    for (size_t i = pos; i < s.size(); i++) {
+        if (s[i] == '{')
+            depth++;
+        else if (s[i] == '}' && --depth < 0)
+            return i;
+    }
+    return s.size();
+}
+
+} // namespace
+
+MemTileHost scanMemTileHost(const std::string &src, const std::map<std::string, std::string> &macros) {
+    MemTileHost h;
+    const std::string blank = blankLiterals(sourceBlankComments(src));
+    // Launches: <ident>[<...>] <<<...>>> ( args )
+    std::vector<std::pair<size_t, size_t>> launchArgs; // [open, close] of each launch's argument list
+    for (size_t p = 0; (p = blank.find("<<<", p)) != std::string::npos;) {
+        size_t q = blank.find(">>>", p + 3);
+        if (q == std::string::npos)
+            break;
+        size_t ne = p;
+        while (ne > 0 && std::isspace((unsigned char)blank[ne - 1]))
+            ne--;
+        if (ne > 0 && blank[ne - 1] == '>') { // kernel<targs><<<
+            int d = 0;
+            for (size_t i = ne; i-- > 0;) {
+                if (blank[i] == '>')
+                    d++;
+                else if (blank[i] == '<' && --d == 0) {
+                    ne = i;
+                    break;
+                }
+            }
+            while (ne > 0 && std::isspace((unsigned char)blank[ne - 1]))
+                ne--;
+        }
+        size_t nb = ne;
+        while (nb > 0 && isIdent(blank[nb - 1]))
+            nb--;
+        size_t ao = blank.find_first_not_of(" \t\r\n", q + 3);
+        p = q + 3;
+        if (ao == std::string::npos || blank[ao] != '(' || nb == ne)
+            continue;
+        size_t ac = sourceMatchClose(blank, ao, '(', ')');
+        if (ac == std::string::npos)
+            continue;
+        HostLaunch l;
+        l.kernel = blank.substr(nb, ne - nb);
+        l.line = lineAt(src, nb);
+        for (auto &a : splitTop(blank.substr(ao + 1, ac - ao - 1)))
+            l.args.push_back(trim(a));
+        h.launches.push_back(l);
+        launchArgs.push_back({ao, ac});
+    }
+    // Allocations: <var> = (T *)__Runtime_AllocMemTile(bytes)
+    std::vector<std::pair<size_t, size_t>> allocStmts;
+    for (size_t p = 0; (p = sourceFindToken(blank, "__Runtime_AllocMemTile", p)) != std::string::npos;) {
+        size_t at = p;
+        p += 22;
+        size_t ao = blank.find_first_not_of(" \t\r\n", p);
+        if (ao == std::string::npos || blank[ao] != '(')
+            continue;
+        size_t ac = sourceMatchClose(blank, ao, '(', ')');
+        size_t sb = stmtBegin(blank, at);
+        size_t eq = blank.rfind('=', at);
+        if (ac == std::string::npos || eq == std::string::npos || eq < sb)
+            continue; // a prototype, not an allocation
+        size_t ve = eq;
+        while (ve > sb && std::isspace((unsigned char)blank[ve - 1]))
+            ve--;
+        size_t vb = ve;
+        while (vb > sb && isIdent(blank[vb - 1]))
+            vb--;
+        if (vb == ve)
+            continue;
+        MemTileAlloc a;
+        a.var = blank.substr(vb, ve - vb);
+        a.bytesExpr = trim(blank.substr(ao + 1, ac - ao - 1));
+        long v;
+        if (sourceEvalInt(a.bytesExpr, macros, v))
+            a.bytes = v;
+        a.line = lineAt(src, at);
+        {   // the cast in front of the call: (T *)__Runtime_AllocMemTile(...)
+            const std::string cast = blank.substr(eq + 1, at - eq - 1);
+            if (cast.find("int16") != std::string::npos || cast.find("bfloat16") != std::string::npos)
+                a.elem_bytes = 2;
+            else if (cast.find("int32") != std::string::npos || cast.find("float") != std::string::npos)
+                a.elem_bytes = 4;
+            else if (cast.find("int64") != std::string::npos || cast.find("double") != std::string::npos)
+                a.elem_bytes = 8;
+        }
+        size_t se = blank.find(';', ac);
+        allocStmts.push_back({sb, se == std::string::npos ? ac : se});
+        h.allocs.push_back(a);
+        // Every other mention of the variable in its scope is a host access,
+        // except as a launch argument and in __Runtime_FreeMemTile(var).
+        size_t end = scopeEnd(blank, at);
+        for (size_t u = allocStmts.back().second; (u = sourceFindToken(blank, a.var, u)) != std::string::npos && u < end;
+             u += a.var.size()) {
+            bool ok = false;
+            for (auto &la : launchArgs)
+                if (u > la.first && u < la.second) {
+                    // a whole launch argument or a band of it (`t8 + b * 114688`, analyzeMemTileChain
+                    // checks the offset), not another expression over it (t8[0], *t8)
+                    size_t b = blank.find_last_not_of(" \t\r\n", u - 1);
+                    size_t e = blank.find_first_not_of(" \t\r\n", u + a.var.size());
+                    ok = (blank[b] == '(' || blank[b] == ',') && (blank[e] == ')' || blank[e] == ',' || blank[e] == '+');
+                }
+            size_t fb = blank.rfind("__Runtime_FreeMemTile", u);
+            if (fb != std::string::npos && fb >= stmtBegin(blank, u))
+                ok = true;
+            // __Runtime_MemTileSetBands(t8, band_bytes, local_base): placement, not a data access
+            size_t sb2 = blank.rfind("__Runtime_MemTileSetBands", u);
+            if (sb2 != std::string::npos && sb2 >= stmtBegin(blank, u))
+                ok = true;
+            // __Runtime_MemTileView(t8, ...): an affine view of the handle (M1.3.2.1.2), read by the launch it is passed to
+            size_t mv = blank.rfind("__Runtime_MemTileView", u);
+            if (mv != std::string::npos && mv >= stmtBegin(blank, u))
+                ok = true;
+            // __Runtime_IsMemTileHandle(t8): a query on the handle (convchain_p1 under --ddr-control), not a data access
+            size_t ih = blank.rfind("__Runtime_IsMemTileHandle", u);
+            if (ih != std::string::npos && ih >= stmtBegin(blank, u) && blank.find(')', ih) > u)
+                ok = true;
+            if (!ok)
+                h.uses.push_back({a.var, lineText(src, u), lineAt(src, u)});
+        }
+    }
+    // Views: <var> = (T *)__Runtime_MemTileView(t8, eb, off, iter_wrap, iter_step, ndims, w0, s0, ...)
+    for (size_t p = 0; (p = sourceFindToken(blank, "__Runtime_MemTileView", p)) != std::string::npos;) {
+        size_t at = p;
+        p += 21;
+        size_t ao = blank.find_first_not_of(" \t\r\n", p);
+        if (ao == std::string::npos || blank[ao] != '(')
+            continue;
+        size_t ac = sourceMatchClose(blank, ao, '(', ')');
+        size_t sb = stmtBegin(blank, at);
+        size_t eq = blank.rfind('=', at);
+        if (ac == std::string::npos || eq == std::string::npos || eq < sb)
+            continue; // a prototype
+        size_t ve = eq;
+        while (ve > sb && std::isspace((unsigned char)blank[ve - 1]))
+            ve--;
+        size_t vb = ve;
+        while (vb > sb && isIdent(blank[vb - 1]))
+            vb--;
+        if (vb == ve)
+            continue;
+        aiehlc_mtview::View v;
+        v.var = blank.substr(vb, ve - vb);
+        v.line = lineAt(src, at);
+        v.text = lineText(src, at);
+        std::vector<std::string> args = splitTop(blank.substr(ao + 1, ac - ao - 1));
+        std::vector<long> n;
+        std::string bad;
+        for (size_t i = 1; i < args.size(); i++) {
+            long x = 0;
+            if (!sourceEvalInt(args[i], macros, x)) {
+                bad = "argument " + std::to_string(i + 1) + " `" + args[i] + "` is not an integer constant expression";
+                break;
+            }
+            n.push_back(x);
+        }
+        if (args.empty())
+            bad = "no arguments";
+        else
+            v.base = trim(args[0]);
+        if (bad.empty() && n.size() < 5)
+            bad = "needs (handle, elem_bytes, offset, iter_wrap, iter_step, ndims, wrap0, step0, ...)";
+        if (bad.empty() && (n[4] < 0 || (long)n.size() != 5 + 2 * n[4]))
+            bad = "ndims = " + std::to_string(n[4]) + " but " + std::to_string(n.size() - 5) +
+                  " wrap/step values follow (2 per dim)";
+        if (!bad.empty()) {
+            h.view_errors.push_back({v.line, v.var + " = __Runtime_MemTileView(...): " + bad});
+            continue;
+        }
+        v.elem_bytes = n[0];
+        v.offset = n[1];
+        v.iter_wrap = n[2];
+        v.iter_step = n[3];
+        for (long d = 0; d < n[4]; d++)
+            v.dims.push_back({n[5 + 2 * d], n[6 + 2 * d]});
+        h.views.push_back(v);
+        // the view variable: only a whole launch argument (or __Runtime_MemTileViewBytes / IsMemTileHandle)
+        size_t se = blank.find(';', ac);
+        size_t end = scopeEnd(blank, at);
+        for (size_t u = se == std::string::npos ? ac : se; (u = sourceFindToken(blank, v.var, u)) != std::string::npos &&
+                                                           u < end;
+             u += v.var.size()) {
+            bool ok = false;
+            for (auto &la : launchArgs)
+                if (u > la.first && u < la.second) {
+                    size_t b = blank.find_last_not_of(" \t\r\n", u - 1);
+                    size_t e = blank.find_first_not_of(" \t\r\n", u + v.var.size());
+                    ok = (blank[b] == '(' || blank[b] == ',') && (blank[e] == ')' || blank[e] == ',');
+                }
+            for (const char *q : {"__Runtime_MemTileViewBytes", "__Runtime_IsMemTileHandle"}) {
+                size_t qa = blank.rfind(q, u);
+                if (qa != std::string::npos && qa >= stmtBegin(blank, u) && blank.find(')', qa) > u)
+                    ok = true;
+            }
+            if (!ok)
+                h.uses.push_back({v.var, lineText(src, u), lineAt(src, u)});
+        }
+    }
+    h.found = !h.allocs.empty();
+    return h;
+}
+
 } // namespace convautotile

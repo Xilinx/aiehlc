@@ -175,7 +175,7 @@ static void walk_body(const body_sink *k, const rt_cpe_dev *d, const uint32_t *b
         } else {
             if (seg_left == 0U && seg + 1 < nseg) {
                 seg++;
-                seg_left = (segs[seg].filesz + 4U * RT_CPE_CHUNK_WORDS - 1U) / (4U * RT_CPE_CHUNK_WORDS);
+                seg_left = rt_cpe_seg_accesses(segs[seg].tile_addr, segs[seg].filesz);
                 seg_banner(k, i, d, &segs[seg]);
             }
             if (seg_left)
@@ -401,6 +401,18 @@ int main(int argc, char **argv) {
                   : -1;
     if (rc != 0) {
         fprintf(stderr, "aiehlc_ctrlpkt: encode failed rc=%d (npkt=%u cap=%u)\n", rc, npkt, cap);
+        /* which PT_LOAD segment the encoder cannot place (outside PM / the tile's DM window) */
+        const Elf32_Ehdr *eh = (const Elf32_Ehdr *)elf;
+        for (uint32_t i = 0U; i < eh->e_phnum; i++) {
+            const Elf32_Phdr *ph = (const Elf32_Phdr *)(elf + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
+            uint32_t ta = 0U;
+            const uint32_t len = rt_cpe_seg_load_len(elf, ph);
+            const int trc = len ? rt_cpe_target(&dev, CPE_ENC_COL, CPE_ENC_ROW, ph->p_paddr, &ta) : 0;
+            const int inw = rt_cpe_seg_in_window(dev.prog_mem_size, dev.data_mem_size, ph->p_paddr, len);
+            fprintf(stderr, "aiehlc_ctrlpkt:   seg %u type=0x%x paddr=0x%x filesz=0x%x memsz=0x%x load_len=0x%x "
+                            "target_rc=%d tile_addr=0x%x in_window=%d\n",
+                    i, ph->p_type, ph->p_paddr, ph->p_filesz, ph->p_memsz, len, trc, ta, inw);
+        }
         free(elf);
         free(body);
         return 1;

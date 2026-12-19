@@ -251,6 +251,21 @@ static inline uint32_t aie_kc_start_q_val(uint8_t start_bd, uint32_t repeat, int
 
 /* Encode an S2MM channel start-queue write (S2MM_0_START_QUEUE + ch*0x8).
  * Returns 1. */
+/* Reset the core tile's own DMA channels (2 S2MM + 2 MM2S; CTRL = start queue - 4, reset = bit 1), keeping the
+ * other control bits. A kernel program calls it before a member sets its DMA program up again: the previous
+ * member's BD chains may still be queued on the channels. */
+static inline void aie_kc_dma_channels_reset(void) {
+    for (int c = 0; c < 2; c++) {
+        const uint32_t rs = AIE_KC_S2MM0_START_Q - 4u + (uint32_t)c * AIE_KC_DMA_CH_STRIDE;
+        const uint32_t rm = AIE_KC_MM2S0_START_Q - 4u + (uint32_t)c * AIE_KC_DMA_CH_STRIDE;
+        const uint32_t vs = core_reg_read(rs) & ~2u, vm = core_reg_read(rm) & ~2u;
+        core_reg_write(rs, vs | 2u);
+        core_reg_write(rm, vm | 2u);
+        core_reg_write(rs, vs);
+        core_reg_write(rm, vm);
+    }
+}
+
 static inline int aie_kc_encode_s2mm_start(AieKcReg *out, uint8_t ch, uint8_t start_bd, uint32_t repeat, int en_token) {
     out[0].off = AIE_KC_S2MM0_START_Q + (uint32_t)ch * AIE_KC_DMA_CH_STRIDE;
     out[0].val = aie_kc_start_q_val(start_bd, repeat, en_token);

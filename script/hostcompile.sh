@@ -50,175 +50,36 @@ _HOSTCOMPILE_ORIG_PWD="$(pwd)"
 
 OPT_FLAGS="-Os"
 [ "${DEBUG_SYMS:-0}" -eq 1 ] && OPT_FLAGS="${OPT_FLAGS} -g"
-# HOSTCOMPILE_HOST_OPT: optimisation flags for the generated host.cc only (default: OPT_FLAGS).
-# host.cc carries the user's host code (e.g. im2col / scatter glue around the launches); -Os there
-# costs real A78 time, while the runtime .c files and the kernels keep OPT_FLAGS.
-HOST_OPT_FLAGS="${HOSTCOMPILE_HOST_OPT:-${OPT_FLAGS}}"
-[ "${DEBUG_SYMS:-0}" -eq 1 ] && [ -n "${HOSTCOMPILE_HOST_OPT:-}" ] && HOST_OPT_FLAGS="${HOST_OPT_FLAGS} -g"
+# HOSTCOMPILE_HOST_OPT (or AIEHLC_HOST_OPT, aiednn's name): optimisation flags for the generated host.cc only
+# (default: OPT_FLAGS). host.cc carries the user's host code (aiednn's im2col / epilogue / packing loops are
+# spliced into it); -Os there costs real A72 / A78 time, while the runtime .c files and the kernels keep OPT_FLAGS.
+HOST_OPT_FLAGS="${HOSTCOMPILE_HOST_OPT:-${AIEHLC_HOST_OPT:-${OPT_FLAGS}}}"
+[ "${DEBUG_SYMS:-0}" -eq 1 ] && [ -n "${HOSTCOMPILE_HOST_OPT:-}${AIEHLC_HOST_OPT:-}" ] && HOST_OPT_FLAGS="${HOST_OPT_FLAGS} -g"
 
 KERNEL_FUNC_NAME="computekernel"   # default fallback; overridden by auto-detection below
 
-# Hash of everything build/kernel.o is made from: kernel.cc and the worklocal files it
-# #includes "..." (the kernel body lives in an included <func>.cc -- hashing kernel.cc alone
-# reused a stale kernel.o after a body-only edit), the bcf/prx the linker places it with,
-# kc.sh itself, kernel_build_flags.sh (klog on/off), and the knobs that change its output.
+# Hash of everything build/kernel.o is made from: kernel.cc, the bcf/prx the
+# linker places it with, kc.sh itself, kernel_build_flags.sh (klog on/off), and
+# the knobs that change its output.
 kernel_stamp() {
-    local f inc
+    local f
     {
         for f in "${WORKLOCAL_DIR}/kernel.cc" "${WORKLOCAL_DIR}/aieml.bcf" "${WORKLOCAL_DIR}/aieml.prx" \
                  "${AIEHLC_ROOT}/script/kc.sh" "${KERNEL_DIR%/}/kernel_build_flags.sh"; do
             [ -f "$f" ] && sha256sum < "$f"
-        done
-        for inc in $(sed -nE 's/^[[:space:]]*#[[:space:]]*include[[:space:]]+"([^"]+)".*/\1/p' \
-                         "${WORKLOCAL_DIR}/kernel.cc" 2>/dev/null); do
-            [ -f "${WORKLOCAL_DIR}/${inc}" ] && { echo "${inc}"; sha256sum < "${WORKLOCAL_DIR}/${inc}"; }
         done
         echo "$1 ${AIE_VERSION:-5} ${PLATFORM:-baremetal} ${USE_LLVM_AIE:-false} ${DEBUG_SYMS:-0}"
     } | sha256sum | cut -d' ' -f1
 }
 
 # --- F2 (-fast): content-addressed kernel object cache, shared across build dirs ------------------
-# AIEHLC_KOBJ_CACHE=<dir> turns it on (unset/empty = off, behaviour unchanged). The key extends
-# kernel_stamp with what kc.sh reads besides kernel.cc: the bcf the prx names (bridge.cfg), the
-# ctrl-packet sites/manifest and host.cc (aot-kco writes host_ctrlpkt_<f>.h from them), every header
-# on kc.sh's include path that can change per checkout (worklocal *.h minus generated ctrl-packet
-# headers, src/mlir/runtime, include/) and the AIE tool path. An entry stores build/kernel.o, the
-# linked build/kernel ELF, kernel.calltree and the files kc.sh writes into its cwd for this kernel
-# (host_ctrlpkt_<f>.h, kernel_<f>_ctrlpkt.h, ctrlpkt_<f>/). Measured 2026-11-22 on UNet m3121 vs
-# m31223: same key -> loaded sections of all 88 .o identical (only .debug_* differ by path).
-kobj_cache_key() {
-    local fn="$1" f bcfname deps
-    deps="$(mktemp)" || return 1
-    kobj_kernel_deps "$deps" || { rm -f "$deps"; return 1; }
-    {
-        kernel_stamp "$fn"
-        bcfname=$(sed -nE 's/.*id="bridge.cfg" value="([^"]+)".*/\1/p' "${WORKLOCAL_DIR}/aieml.prx" 2>/dev/null | head -1)
-        for f in ${bcfname:+"${WORKLOCAL_DIR}/${bcfname}"} \
-                 "${WORKLOCAL_DIR}/ctrlpkt_sites_${fn}.txt" "${WORKLOCAL_DIR}/ctrlpkt_manifest_${fn}.json" \
-                 "${WORKLOCAL_DIR}/ctrlpkt_sites.txt" "${WORKLOCAL_DIR}/ctrlpkt_manifest.json"; do
-            [ -f "$f" ] && { echo "$(basename "$f")"; sha256sum < "$f"; }
-        done
-        if [ -f "${WORKLOCAL_DIR}/ctrlpkt_sites_${fn}.txt" ] || [ -f "${WORKLOCAL_DIR}/ctrlpkt_sites.txt" ]; then
-            echo host.cc; sha256sum < "${WORKLOCAL_DIR}/host.cc" 2>/dev/null
-        fi
-        for f in "${WORKLOCAL_DIR}"/*.h; do
-            case "$(basename "$f")" in host_ctrlpkt*.h|kernel_*_ctrlpkt.h) continue ;; esac
-            [ -f "$f" ] && { echo "$(basename "$f")"; sha256sum < "$f"; }
-        done
-        find "${AIEHLC_ROOT}/src/mlir/runtime" "${AIEHLC_ROOT}/include" -type f \( -name '*.h' -o -name '*.hpp' \) \
-            2>/dev/null | LC_ALL=C sort | xargs -r sha256sum | sed "s#${AIEHLC_ROOT}/##"
-        for f in "${AIEHLC_ROOT}/script/build_ctrlpkt_tool.sh" "${AIEHLC_ROOT}/script/hostcompile.sh"; do
-            [ -f "$f" ] && sha256sum < "$f"
-        done
-        echo "${XILINX_VITIS_AIETOOLS:-} ${XILINX_VITIS:-} ${LLVM_AIE_PATH:-}"
-        echo "defines=${AIEHLC_KERNEL_DEFINES:-} klog=${AIEHLC_KERNEL_LOG:-}"
-        echo "deps"; cat "$deps"
-    } | sha256sum | cut -d' ' -f1
-    rm -f "$deps"
-}
-
-# kobj_kernel_deps <out>: "<sha256>  <path>" of every file kernel.cc includes, as kc.sh compiles it
-# (same -I list, -include kernel_log.h, the AIE defines, __chess__). kernel.cc #includes the user
-# kernel body (e.g. matmul.cc / conv2d.cc), which can change while the generated kernel.cc stays
-# byte-identical -- hashing only kernel.cc + *.h reused a stale kernel. Host g++ -M -MG lists the
-# includes (~0.4 s; -MG keeps going past headers only the AIE toolchain has). rc 1 = could not list
-# them: the caller then compiles without the cache rather than risk a stale hit.
-kobj_kernel_deps() {
-    local out="$1" xa="${XILINX_VITIS_AIETOOLS:-${XILINX_VITIS:-}/aietools}" arch d f
-    case "${AIE_VERSION:-5}" in 1) arch=10 ;; 2) arch=20 ;; *) arch=22 ;; esac
-    local inc=(-I"${xa}/include" -I"${xa}/include/aie_api")
-    for d in "${AIEHLC_ROOT}/thirdparty/alib/include" "${xa}/include/drivers/aiengine"; do
-        [ -d "$d" ] && inc+=(-I"$d")
-    done
-    inc+=(-I"${AIEHLC_ROOT}/src/mlir/runtime" -I"${AIEHLC_ROOT}/include" -I"${WORKLOCAL_DIR}")
-    # shellcheck disable=SC2086
-    g++ -std=c++20 -M -MG -w -nostdinc -D__chess__ -D__AIENGINE__ -D__AIE_ARCH__=${arch} -D__AIEARCH=${arch} \
-        ${AIEHLC_KERNEL_DEFINES:-} -include "${AIEHLC_ROOT}/src/mlir/runtime/kernel_log.h" "${inc[@]}" \
-        "${WORKLOCAL_DIR}/kernel.cc" -MT k 2>/dev/null > "${out}.mk" || { rm -f "${out}.mk"; return 1; }
-    sed -e 's/^k://' -e 's/\\$//' "${out}.mk" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u |
-    while read -r f; do
-        case "$f" in /*) ;; *) f="${WORKLOCAL_DIR}/$f" ;; esac
-        if [ -f "$f" ]; then sha256sum "$f"; else echo "missing  $f"; fi   # -MG: not on this include path
-    done | sed "s#${WORKLOCAL_DIR}/#<W>/#; s#${AIEHLC_ROOT}/#<R>/#" > "$out"
-    rm -f "${out}.mk"
-    grep -q '<W>/kernel.cc$' "$out"   # sanity: the list must at least name kernel.cc itself
-}
-
-# ON by default: a per-user dir that all build dirs and checkouts share (aiehlc.sh wipes aout/ every
-# run, so the per-dir kernel.stamp reuse above never hits on a plain rerun; xchesscc + xchessmk are
-# ~45 s per kernel). Pruned to AIEHLC_KOBJ_CACHE_MAX_MB (default 4096) after each store.
-# AIEHLC_KOBJ_CACHE=<dir> picks the dir; AIEHLC_KOBJ_CACHE=off (or 0 / none) turns it off;
-# HOSTCOMPILE_KERNEL_REBUILD=1 compiles anyway (an existing entry for the key is kept).
-case "${AIEHLC_KOBJ_CACHE:-}" in
-    off|0|none) AIEHLC_KOBJ_CACHE="" ;;
-    "") AIEHLC_KOBJ_CACHE="${XDG_CACHE_HOME:-${HOME}/.cache}/aiehlc/kobj" ;;
-esac
-
-# kobj_cache_get <fn> <key>: restore an entry into BUILD_DIR / cwd. rc 0 = hit.
-kobj_cache_get() {
-    local fn="$1" e="${AIEHLC_KOBJ_CACHE}/$2" f
-    [ -f "$e/kernel.o" ] && [ -f "$e/DONE" ] || return 1
-    # no -p: restored files must look new to the mtime-based reuse checks and make
-    mkdir -p "${BUILD_DIR}" || return 1   # a fresh aout/ (aiehlc.sh wipes it) has no build/ yet
-    cp "$e/kernel.o" "${BUILD_DIR}/kernel.o" || return 1
-    if [ -d "$e/build" ]; then   # kernel ELF, kernel.lst/.map/.calltree, linemap, kernel_debug, xchessmk.log
-        for f in "$e/build"/*; do cp "$f" "${BUILD_DIR}/" || return 1; done
-    else                         # entries stored before the build/ dir existed
-        for f in kernel kernel.calltree; do [ -f "$e/$f" ] && cp "$e/$f" "${BUILD_DIR}/$f"; done
-    fi
-    if [ -f "$e/bcf.name" ] && [ -f "$e/bcf.after" ]; then
-        # kc.sh shrinks the bcf stack in place when kernel statics overflow DM: replay that edit
-        f="./$(cat "$e/bcf.name")"
-        if ! cmp -s "$e/bcf.after" "$f"; then rm -f "$f"; cp "$e/bcf.after" "$f" || return 1; fi
-    fi
-    if [ -d "$e/cwd" ]; then
-        for f in "$e/cwd"/* ; do
-            [ -e "$f" ] || continue
-            # a concurrent prune may rename the entry away mid-copy: treat as a miss (compile rewrites these)
-            rm -rf "./$(basename "$f")"; cp -r "$f" ./ || return 1
-        done
-    fi
-    touch "$e/DONE"   # LRU hint for a later prune
-    echo "[hostcompile] KOBJ cache hit ${fn} ($2)"
-    return 0
-}
-
-# kobj_cache_put <fn> <key>: store after a good compile (tmp dir + rename = atomic for parallel builds).
-kobj_cache_put() {
-    local fn="$1" e="${AIEHLC_KOBJ_CACHE}/$2" t f
-    [ -f "$e/DONE" ] && return 0
-    mkdir -p "${AIEHLC_KOBJ_CACHE}" || return 0
-    t="$(mktemp -d "${AIEHLC_KOBJ_CACHE}/.tmp.XXXXXX")" || return 0
-    cp -p "${BUILD_DIR}/kernel.o" "$t/" || { rm -rf "$t"; return 0; }
-    mkdir -p "$t/build"
-    for f in "${BUILD_DIR}"/kernel "${BUILD_DIR}"/kernel.* "${BUILD_DIR}"/kernel_* "${BUILD_DIR}/xchessmk.log"; do
-        case "$(basename "$f")" in kernel.o|kernel.stamp|kernel_*.o) continue ;; esac
-        [ -f "$f" ] && cp -p "$f" "$t/build/"
-    done
-    f=$(sed -nE 's/.*id="bridge.cfg" value="([^"]+)".*/\1/p' ./aieml.prx 2>/dev/null | head -1)
-    if [ -n "$f" ] && [ -f "./$f" ]; then echo "$f" > "$t/bcf.name"; cp -L "./$f" "$t/bcf.after"; fi
-    mkdir -p "$t/cwd"
-    # The single-kernel path's kc.sh writes host_ctrlpkt.h / ctrlpkt/ without the _<f> suffix: store
-    # them too, or a hit restores kernel.o but no host_ctrlpkt.h and the host compile fails on its
-    # #include (the key covers host.cc + the sites file whenever they exist, so the copy is valid).
-    for f in "./host_ctrlpkt_${fn}.h" "./kernel_${fn}_ctrlpkt.h" "./ctrlpkt_${fn}" \
-             ${KOBJ_SINGLE_KERNEL:+"./host_ctrlpkt.h" "./ctrlpkt"}; do
-        # -L: in the parallel path these may be links into the worklocal that kc.sh wrote through
-        [ -e "$f" ] && cp -rpL "$f" "$t/cwd/"
-    done
-    echo "${fn}" > "$t/FUNC"
-    touch "$t/DONE"
-    mv -T "$t" "$e" 2>/dev/null || rm -rf "$t"   # lost a race: another build stored the same key
-    echo "[hostcompile] KOBJ cache store ${fn} ($2)"
-    return 0
-}
-
-# sha256 of the control-packet image kc.sh encoded from build/kernel (what a
-# control_plan_op_control_packet build actually loads onto the cores), or "none".
-kernel_ctrlpkt_sha() {
-    local h="${WORKLOCAL_DIR}/kernel_$1_ctrlpkt.h"
-    [ -f "$h" ] && sha256sum < "$h" | cut -d' ' -f1 || echo none
-}
+# Key, get and put live in script/kobj_cache.sh (its header lists the key's inputs); the text of
+# this script is not part of a key (KOBJ_RECIPE_VERSION there is).
+# shellcheck source=script/kobj_cache.sh
+source "${AIEHLC_ROOT}/script/kobj_cache.sh"
+# Where the kernels of a multi-kernel program compile (AIEHLC_KERNEL_DISPATCH=local | lsf | hosts | lsf+hosts):
+# shellcheck source=script/kdispatch.sh
+source "${AIEHLC_ROOT}/script/kdispatch.sh"
 
 # check_kernel_stack <prx>: the BCF stack is [0x70000, buffer area start). CoreMemAllocator
 # shrinks it from the default 32 KB when the port buffers do not fit above 0x78000, so
@@ -230,8 +91,10 @@ check_kernel_stack() {
     bcf="$(dirname "$prx")/${bcfname:-aieml.bcf}"
     ct="${BUILD_DIR}/kernel.calltree"
     [ -f "$bcf" ] || return 0
-    st=$(awk '$1=="_stack"{print strtonum($4); exit}' "$bcf")
+    # (no strtonum: mawk, the awk of some Ubuntu hosts, has none -- the shell reads 0x... itself)
+    st=$(awk '$1=="_stack"{print $4; exit}' "$bcf")
     [ -n "$st" ] || return 0
+    st=$(( st ))
     max=$(sed -nE 's/^Maximum stack size *: *([0-9]+).*/\1/p' "$ct" 2>/dev/null | head -1)
     if [ -z "$max" ] || grep -qiE 'recurs|indirect|unknown callee|function pointer' "$ct" 2>/dev/null; then
         [ "$st" -lt 32768 ] && echo "[hostcompile] WARNING: core stack is ${st} B (buffers moved into the stack area) and the kernel's stack bound is unknown (${ct})"
@@ -244,6 +107,92 @@ check_kernel_stack() {
         return 1
     fi
     return 0
+}
+
+# kpar_private_worklocal <dir> <kernel_<name>.cc> <name>: the private worklocal of one parallel kernel
+# compile -- a link to every entry of the worklocal except build/, kernel.cc -> this kernel's source,
+# aieml.prx -> its prx. One find + ln for all entries (0.35 s for 7007 entries; a shell loop with one
+# ln and two $(basename) per entry took 44 s). Entries that are dangling links are skipped, as before.
+kpar_private_worklocal() {
+    local kd="$1" kf="$2" kname="$3"
+    find "${WORKLOCAL_DIR}" -mindepth 1 -maxdepth 1 ! -name build ! -name '..*' ! -xtype l \
+        -exec ln -s -t "${kd}" {} + || return 1
+    rm -f "${kd}/kernel.cc"
+    ln -s "$kf" "${kd}/kernel.cc" || return 1
+    if [ -f "${WORKLOCAL_DIR}/aieml_${kname}.prx" ]; then
+        rm -f "${kd}/aieml.prx"
+        ln -s "${WORKLOCAL_DIR}/aieml_${kname}.prx" "${kd}/aieml.prx" || return 1
+    fi
+    # the compiled-in tool is shared read-only: copy it in when the serial build left one
+    if [ -x "${BUILD_DIR}/aiehlc_ctrlpkt" ]; then cp -p "${BUILD_DIR}/aiehlc_ctrlpkt" "${kd}/build/" || return 1; fi
+    return 0
+}
+
+# kpar_light_worklocal <dir> <kernel_<name>.cc> <prx>: what a cache hit needs of a private worklocal -- kernel.cc,
+# aieml.prx and the bcf the prx names (kobj_cache_get compares it with the entry's). A kernel that has to
+# compile here after all gets the full directory (kpar_full_worklocal).
+kpar_light_worklocal() {
+    local kd="$1" kf="$2" prx="$3" bcf
+    ln -s "$kf" "${kd}/kernel.cc" || return 1
+    [ -f "$prx" ] || return 0
+    ln -s "$prx" "${kd}/aieml.prx" || return 1
+    bcf=$(sed -nE 's/.*id="bridge.cfg" value="([^"]+)".*/\1/p' "$prx" | head -1)
+    if [ -n "$bcf" ] && [ -f "${WORKLOCAL_DIR}/${bcf}" ]; then ln -s "${WORKLOCAL_DIR}/${bcf}" "${kd}/${bcf}" || return 1; fi
+    return 0
+}
+
+# kpar_full_worklocal <dir> <kernel_<name>.cc> <name>: a light directory completed to the private worklocal of
+# kpar_private_worklocal (the light links go first: ln refuses an existing name).
+kpar_full_worklocal() {
+    find "$1" -mindepth 1 -maxdepth 1 -type l -delete || return 1
+    kpar_private_worklocal "$1" "$2" "$3"
+}
+
+# kdispatch_key_pass (AIEHLC_KERNEL_DISPATCH=lsf / hosts): for every kernel of _KTODO, _KJOBS at once: a light
+# private directory, the cache key, and -- unless the cache already holds the object -- the kernel on the
+# workers' queue. The workers start as soon as the stage copy is there, while this loop still runs; then
+# kdispatch_collect waits for them. Each directory gets kd.state: "hit <key>", "queued <key>" or "local -".
+kdispatch_key_pass() {
+    local kf kname kd started=0 queued=() t0
+    t0=$(date +%s)
+    for kf in "${_KTODO[@]}"; do
+        kname="${kf##*/kernel_}"; kname="${kname%.cc}"
+        kd="${_kpar}/${kname}"
+        mkdir -p "${kd}/build"
+        (
+            # the key without a private worklocal (script/kobj_cache.sh, KOBJ_KERNEL_CC): linking thousands of
+            # entries per kernel costs 2-25 s on a loaded machine and was the pace of the whole key pass
+            kprx="${WORKLOCAL_DIR}/aieml_${kname}.prx"; [ -f "${kprx}" ] || kprx="${WORKLOCAL_DIR}/aieml.prx"
+            key="$(cd "${WORKLOCAL_DIR}" && KOBJ_KERNEL_CC="$kf" KOBJ_KERNEL_PRX="${kprx}" kobj_cache_key "${kname}")" || key=""
+            kpar_light_worklocal "${kd}" "$kf" "${kprx}" || exit 1
+            if [ -z "${key}" ]; then
+                echo "local -" > "${kd}/kd.state"
+            elif [ -f "${AIEHLC_KOBJ_CACHE}/${key}/DONE" ] && [ "${HOSTCOMPILE_KERNEL_REBUILD:-0}" != "1" ]; then
+                echo "hit ${key}" > "${kd}/kd.state"
+            else
+                kdispatch_enqueue "${kname}" "${key}" && echo "queued ${key}" > "${kd}/kd.state"
+            fi
+        ) > "${kd}/key.log" 2>&1 < /dev/null &
+        while [ "$(jobs -rp | wc -l)" -ge "${_KJOBS}" ]; do
+            wait -n 2>/dev/null || sleep 1
+        done
+        if [ "${started}" = 0 ] && { [ -f "${_KD_STAGE}/STAGED" ] || [ -f "${_KD_STAGE}/STAGE_FAILED" ]; }; then
+            started=1
+            kdispatch_start_workers || started=2
+        fi
+    done
+    wait   # (the stage copy and the ssh workers are not jobs of this shell)
+    if [ "${started}" = 0 ]; then
+        kdispatch_start_workers || started=2
+    fi
+    for kf in "${_KTODO[@]}"; do
+        kname="${kf##*/kernel_}"; kname="${kname%.cc}"
+        [ "$(cut -d' ' -f1 "${_kpar}/${kname}/kd.state" 2>/dev/null)" = queued ] && queued+=("${kname}")
+    done
+    echo "[kdispatch] keys of ${#_KTODO[@]} kernels in $(( $(date +%s) - t0 )) s:" \
+         "$(( ${#_KTODO[@]} - ${#queued[@]} )) in the cache or local, ${#queued[@]} for the workers"
+    if [ "${started}" = 2 ] || [ ${#queued[@]} -eq 0 ]; then return 0; fi
+    kdispatch_collect "${queued[@]}"
 }
 
 compile_one_kernel() {
@@ -262,19 +211,15 @@ compile_one_kernel() {
     kstamp="$(kernel_stamp "${kernel_func_name}")"
     if [ "${HOSTCOMPILE_KERNEL_REBUILD:-0}" != "1" ] && [ -f "${BUILD_DIR}/kernel.o" ] &&
         [ "$(cat "${BUILD_DIR}/kernel.stamp" 2>/dev/null)" = "${kstamp}" ]; then
-        # The control-packet image in the worklocal must be the one encoded with this kernel.o:
-        # a worklocal copied from another build keeps that build's image, and the cores would be
-        # loaded with the OTHER kernel (hang). No record = unknown provenance = rebuild.
-        if [ "$(cat "${BUILD_DIR}/kernel.ctrlpkt.sha" 2>/dev/null)" = "$(kernel_ctrlpkt_sha "${kernel_func_name}")" ]; then
-            echo "[hostcompile] Reusing ${BUILD_DIR}/kernel.o (kernel.cc + includes, bcf, prx, kc.sh, ctrlpkt image unchanged)"
-            return 0
-        fi
-        echo "[hostcompile] kernel.o not reused: the worklocal's kernel_${kernel_func_name}_ctrlpkt.h was not encoded from it"
+        echo "[hostcompile] Reusing ${BUILD_DIR}/kernel.o (kernel.cc, bcf, prx, kc.sh unchanged)"
+        return 0
     fi
     rm -f "${BUILD_DIR}/kernel.stamp"
 
     local kobj_key=""
-    if [ -n "${AIEHLC_KOBJ_CACHE:-}" ]; then
+    if [ -n "${AIEHLC_KOBJ_CACHE:-}" ] && [ -n "${HOSTCOMPILE_KOBJ_KEY:-}" ]; then
+        kobj_key="${HOSTCOMPILE_KOBJ_KEY}"   # a remote kernel job stores under the key its build computed
+    elif [ -n "${AIEHLC_KOBJ_CACHE:-}" ]; then
         kobj_key="$(cd "${WORKLOCAL_DIR}" && kobj_cache_key "${kernel_func_name}")" ||
             { kobj_key=""; echo "[hostcompile] KOBJ cache off for ${kernel_func_name}: could not list kernel.cc's includes"; }
     fi
@@ -302,8 +247,14 @@ compile_one_kernel() {
     cd "${WORKLOCAL_DIR}"
 
     local kc_rc=0
-    if [[ "${USE_LLVM_AIE:-false}" == "true" ]] && [[ -n "${LLVM_AIE_PATH:-}" ]] \
-       && [[ -x "${LLVM_AIE_PATH}/bin/clang++" ]]; then
+    # --use-llvm-aie asked for llvm-aie: never fall back to xchesscc silently when it is missing.
+    if [[ "${USE_LLVM_AIE:-false}" == "true" ]] && [[ ! -x "${LLVM_AIE_PATH:-}/bin/clang++" ]]; then
+        echo "[hostcompile] ERROR: --use-llvm-aie, but ${LLVM_AIE_PATH:-<LLVM_AIE_PATH unset>}/bin/clang++" \
+             "is not an executable. Check LLVM_AIE_PATH (a value left in the shell by another checkout's" \
+             "setup.sh wins over release/prebuild/llvm-aie; 'unset LLVM_AIE_PATH')."
+        return 1
+    fi
+    if [[ "${USE_LLVM_AIE:-false}" == "true" ]]; then
         echo "[hostcompile] Using llvm-aie (${LLVM_AIE_PATH})"
         source "${AIEHLC_ROOT}/script/kc.sh" \
             --kernel-cc ./kernel.cc \
@@ -337,9 +288,9 @@ compile_one_kernel() {
     fi
     if [ ${kc_rc} -eq 0 ] && [ -f "${BUILD_DIR}/kernel.o" ]; then
         echo "${kstamp}" > "${BUILD_DIR}/kernel.stamp"
-        kernel_ctrlpkt_sha "${kernel_func_name}" > "${BUILD_DIR}/kernel.ctrlpkt.sha"
         [ -n "${kobj_key}" ] && (cd "${WORKLOCAL_DIR}" && kobj_cache_put "${kernel_func_name}" "${kobj_key}")
-        if [ -n "${kobj_key}" ]; then
+        # (the parallel kernel loop prunes once, after its last kernel: _KOBJ_PRUNE_DEFER)
+        if [ -n "${kobj_key}" ] && [ "${_KOBJ_PRUNE_DEFER:-0}" != "1" ]; then
             bash "${AIEHLC_ROOT}/script/kobj_cache_prune.sh" "${AIEHLC_KOBJ_CACHE}" >/dev/null || true
         fi
     fi
@@ -347,7 +298,16 @@ compile_one_kernel() {
 }
 
 if [ "${KERNEL_ONLY:-0}" = "1" ]; then
-    KOBJ_SINGLE_KERNEL=1 compile_one_kernel "${1:-compute_kernel}"
+    # HOSTCOMPILE_KERNEL_SHARED=<worklocal>: this kernel job runs away from the build (script/kdispatch_worker.sh
+    # on an LSF host or another machine). WORKLOCAL_DIR is its empty private directory; fill it from the shared
+    # worklocal exactly as a job of the parallel loop below does.
+    if [ -n "${HOSTCOMPILE_KERNEL_SHARED:-}" ]; then
+        _kshared_kd="${WORKLOCAL_DIR}"
+        mkdir -p "${_kshared_kd}/build" || exit 1
+        WORKLOCAL_DIR="${HOSTCOMPILE_KERNEL_SHARED}" \
+            kpar_private_worklocal "${_kshared_kd}" "${HOSTCOMPILE_KERNEL_SHARED}/kernel_${1}.cc" "$1" || exit 1
+    fi
+    compile_one_kernel "${1:-compute_kernel}"
     _kret=$?
     cd "${_HOSTCOMPILE_ORIG_PWD}" 2>/dev/null || true
     return $_kret 2>/dev/null || exit $_kret
@@ -366,7 +326,12 @@ if [ ${#MULTI_KERNEL_FILES[@]} -gt 0 ]; then
     # kernel builds in a private worklocal (BUILD_DIR/kpar/<name>: every worklocal entry linked in, kernel.cc /
     # aieml.prx -> this kernel's) so kernel.cc / kernel.o / chesswork never collide; the files kc.sh writes
     # into its cwd (host_ctrlpkt_<f>.h, kernel_<f>_ctrlpkt.h, ctrlpkt_<f>/) are moved back to the worklocal.
-    _KJOBS="${HOSTCOMPILE_KERNEL_JOBS:-8}"
+    # The private worklocal is made by the kernel's own job (kpar_private_worklocal), never by this shell:
+    # a worklocal of a 465-kernel program has 7007 entries, and linking them one `ln` at a time here took
+    # 44 s per kernel -- longer than a kernel compile, so one kernel compiled at a time whatever the job count.
+    # A kernel job is ONE thread (xchesscc and xchessmk run their steps one after the other), so the job count
+    # is the thread budget of the build: AIEHLC_BUILD_THREADS when HOSTCOMPILE_KERNEL_JOBS is not set.
+    _KJOBS="${HOSTCOMPILE_KERNEL_JOBS:-${AIEHLC_BUILD_THREADS:-8}}"
     case "${_KJOBS}" in ''|*[!0-9]*) _KJOBS=8 ;; esac
     _KTODO=()
     _KTODO_N=${#MULTI_KERNEL_FILES[@]}
@@ -391,7 +356,8 @@ if [ ${#MULTI_KERNEL_FILES[@]} -gt 0 ]; then
             KERNEL_OBJ_LIST="${KERNEL_OBJ_LIST} ${BUILD_DIR}/kernel_${kname}.o"
             continue
         fi
-        if [ "${_KJOBS}" -gt 1 ] && [ "${_KTODO_N}" -gt 1 ]; then
+        # (one kernel_<name>.cc too, e.g. an aiehlc --single-elf program: same BUILD_DIR/kpar/<name> layout)
+        if [ "${_KJOBS}" -gt 1 ] && [ "${_KTODO_N}" -ge 1 ]; then
             # parallel path: compiled below, each kernel in a private worklocal
             _KTODO+=("$kf")
             KERNEL_OBJ_LIST="${KERNEL_OBJ_LIST} ${BUILD_DIR}/kernel_${kname}.o"
@@ -428,29 +394,51 @@ if [ ${#MULTI_KERNEL_FILES[@]} -gt 0 ]; then
         rm -rf "${_kpar}"
         mkdir -p "${_kpar}"
         echo "[Multi-kernel] Compiling ${#_KTODO[@]} kernel(s), ${_KJOBS} at a time (HOSTCOMPILE_KERNEL_JOBS)"
+        # once here, exported: the per-kernel shells below would each list the encoder's sources again,
+        # and each read the whole host.cc for the few line numbers its key needs
+        if [ -n "${AIEHLC_KOBJ_CACHE:-}" ]; then
+            kobj_ctrlpkt_tool_sha >/dev/null
+            if kobj_host_index "${BUILD_DIR}/kobj_host.idx"; then export _KOBJ_HOST_IDX="${BUILD_DIR}/kobj_host.idx"; fi
+            export _KOBJ_PRUNE_DEFER=1
+        fi
+        # AIEHLC_KERNEL_DISPATCH (script/kdispatch.sh): local = the loop below compiles; lsf / hosts = the loop
+        # first computes every kernel's key (kdispatch_key_pass: a hit is not dispatched, a miss is queued for
+        # the remote workers), waits for the workers, and then runs as for local -- every kernel is now a
+        # cache hit, or compiles here when the remote side gave up on it.
+        _kd_modes="$(kdispatch_mode)" || exit 1
+        if [ "${_kd_modes}" != "local" ]; then
+            kdispatch_begin "${_kd_modes}" "${#_KTODO[@]}" || exit 1
+            kdispatch_key_pass
+        else
+            echo "[Multi-kernel] kernel dispatch: local, ${_KJOBS} kernels at once"
+        fi
         for kf in "${_KTODO[@]}"; do
             kfname="$(basename "$kf")"
             kname="${kfname#kernel_}"
             kname="${kname%.cc}"
             _kd="${_kpar}/${kname}"
             mkdir -p "${_kd}/build"
-            for f in "${WORKLOCAL_DIR}"/* "${WORKLOCAL_DIR}"/.[!.]*; do
-                [ -e "$f" ] || continue
-                [ "$(basename "$f")" = "build" ] && continue
-                ln -s "$f" "${_kd}/$(basename "$f")"
-            done
-            rm -f "${_kd}/kernel.cc"
-            ln -s "$kf" "${_kd}/kernel.cc"
-            if [ -f "${WORKLOCAL_DIR}/aieml_${kname}.prx" ]; then
-                rm -f "${_kd}/aieml.prx"
-                ln -s "${WORKLOCAL_DIR}/aieml_${kname}.prx" "${_kd}/aieml.prx"
-            fi
-            # the compiled-in tool is shared read-only: copy it in when the serial build left one
-            [ -x "${BUILD_DIR}/aiehlc_ctrlpkt" ] && cp -p "${BUILD_DIR}/aiehlc_ctrlpkt" "${_kd}/build/"
             echo "[Multi-kernel] Compiling kernel: ${kname} (${kfname}) in ${_kd}"
             (
-                WORKLOCAL_DIR="${_kd}"
-                BUILD_DIR="${_kd}/build"
+                if [ -f "${_kd}/kd.state" ]; then   # the key pass made the (light) directory and the key
+                    read -r _kst _kkey < "${_kd}/kd.state"
+                    if [ "${_kst}" = queued ] && kdispatch_import "${_kkey}"; then
+                        HOSTCOMPILE_KERNEL_REBUILD=0   # just compiled, remotely
+                    fi
+                    if [ "${_kkey}" = "-" ] || [ ! -f "${AIEHLC_KOBJ_CACHE}/${_kkey}/DONE" ] ||
+                        [ "${HOSTCOMPILE_KERNEL_REBUILD:-0}" = "1" ]; then
+                        # this kernel compiles here after all: it needs the whole private worklocal
+                        echo "[kdispatch] ${kname}: no remote object (${_kst}); compiling on this machine"
+                        kpar_full_worklocal "${_kd}" "$kf" "${kname}" || { echo 1 > "${_kd}/rc"; exit 1; }
+                    fi
+                    WORKLOCAL_DIR="${_kd}"
+                    BUILD_DIR="${_kd}/build"
+                    [ "${_kkey}" = "-" ] || export HOSTCOMPILE_KOBJ_KEY="${_kkey}"
+                else
+                    kpar_private_worklocal "${_kd}" "$kf" "${kname}" || { echo 1 > "${_kd}/rc"; exit 1; }
+                    WORKLOCAL_DIR="${_kd}"
+                    BUILD_DIR="${_kd}/build"
+                fi
                 compile_one_kernel "${kname}"
                 echo $? > "${_kd}/rc"
             ) > "${_kd}/compile.log" 2>&1 < /dev/null &
@@ -459,6 +447,11 @@ if [ ${#MULTI_KERNEL_FILES[@]} -gt 0 ]; then
             done
         done
         wait
+        [ "${_kd_modes}" = "local" ] || kdispatch_end
+        if [ -n "${AIEHLC_KOBJ_CACHE:-}" ]; then   # once per build, not after each of N stores
+            unset _KOBJ_PRUNE_DEFER
+            bash "${AIEHLC_ROOT}/script/kobj_cache_prune.sh" "${AIEHLC_KOBJ_CACHE}" || true
+        fi
         _kfail=0
         for kf in "${_KTODO[@]}"; do
             kfname="$(basename "$kf")"
@@ -473,13 +466,13 @@ if [ ${#MULTI_KERNEL_FILES[@]} -gt 0 ]; then
                 continue
             fi
             # files kc.sh wrote into its cwd (not the links) go back to the worklocal
-            for f in "${_kd}"/* "${_kd}"/.[!.]*; do
-                [ -e "$f" ] || [ -L "$f" ] || continue
-                [ -L "$f" ] && continue
-                case "$(basename "$f")" in build|rc|compile.log) continue ;; esac
-                rm -rf "${WORKLOCAL_DIR}/$(basename "$f")"
+            # (one find per kernel: a shell loop over the directory's entries tests every link of the private
+            # worklocal -- 5600 entries x 465 kernels of a large program -- to find the 3 files that are not links)
+            while IFS= read -r -d '' f; do
+                rm -rf "${WORKLOCAL_DIR:?}/${f##*/}"
                 mv -f "$f" "${WORKLOCAL_DIR}/"
-            done
+            done < <(find "${_kd}" -mindepth 1 -maxdepth 1 ! -type l ! -name build ! -name rc ! -name compile.log \
+                          ! -name kd.state ! -name key.log -print0)
             mv -f "${_kd}/build/kernel.o" "${BUILD_DIR}/kernel_${kname}.o"
             echo "✓ Compiled kernel: ${BUILD_DIR}/kernel_${kname}.o (func: ${kname})"
         done
@@ -509,13 +502,50 @@ else
         fi
     fi
     pushd ${WORKLOCAL_DIR}
-    KOBJ_SINGLE_KERNEL=1 compile_one_kernel "${KERNEL_FUNC_NAME}"
-    if [ $? -ne 0 ]; then
-        echo "Error: kernel build failed"
-        exit 1
+    # REUSE_KERNEL=1: keep the kernel.o an earlier pass built from the same kernel.cc (a
+    # host-only rebuild, e.g. an instrumented host.cc) instead of re-running chess.
+    if [ "${REUSE_KERNEL:-0}" = "1" ] && [ -f "${BUILD_DIR}/kernel.o" ]; then
+        echo "[Single-kernel] REUSE_KERNEL=1: keeping ${BUILD_DIR}/kernel.o"
+    else
+        compile_one_kernel "${KERNEL_FUNC_NAME}"
+        if [ $? -ne 0 ]; then
+            echo "Error: kernel build failed"
+            exit 1
+        fi
     fi
     echo "✓ Compiled kernel: ${BUILD_DIR}/kernel.o (func: ${KERNEL_FUNC_NAME})"
     KERNEL_OBJ_LIST="${BUILD_DIR}/kernel.o"
+    # Several megakernels (aiegraph dnn_build's segment planner): aie_modes_cfg_<k>.h next to kernel.cc
+    # -> the same kernel.cc compiled once per mode set, embedded as _binary_kernel_<fn>__mk<k>_*; the
+    # persistent runtime loads the one a segment needs (aiednn_megakernel_select). Same host program,
+    # routing and windows: only the core ELF differs.
+    MK_CFGS=$(ls "${WORKLOCAL_DIR}"/aie_modes_cfg_[0-9]*.h 2>/dev/null | sort -V)
+    if [ -n "$MK_CFGS" ] && [ -f "${WORKLOCAL_DIR}/aie_modes_cfg.h" ]; then
+        # the kernel sources include "aie_modes_cfg.h" (directly or through the spliced kernel file):
+        # each variant swaps that header's contents, then the union's are put back
+        mv -f "${BUILD_DIR}/kernel.o" "${BUILD_DIR}/kernel_union.o"
+        cp -f "${WORKLOCAL_DIR}/aie_modes_cfg.h" "${WORKLOCAL_DIR}/aie_modes_cfg.h.union"
+        [ -f "${BUILD_DIR}/kernel.map" ] && cp -f "${BUILD_DIR}/kernel.map" "${BUILD_DIR}/kernel_union.map"
+        for mkcfg in $MK_CFGS; do
+            mk="${mkcfg##*/aie_modes_cfg_}"
+            mk="${mk%.h}"
+            cp -f "$mkcfg" "${WORKLOCAL_DIR}/aie_modes_cfg.h"
+            echo "[Megakernel] Compiling mk${mk} ($(basename "$mkcfg"))"
+            compile_one_kernel "${KERNEL_FUNC_NAME}__mk${mk}"
+            if [ $? -ne 0 ]; then
+                echo "Error: megakernel mk${mk} build failed"
+                cp -f "${WORKLOCAL_DIR}/aie_modes_cfg.h.union" "${WORKLOCAL_DIR}/aie_modes_cfg.h"
+                exit 1
+            fi
+            mv -f "${BUILD_DIR}/kernel.o" "${BUILD_DIR}/kernel_mk${mk}.o"
+            [ -f "${BUILD_DIR}/kernel.map" ] && cp -f "${BUILD_DIR}/kernel.map" "${BUILD_DIR}/kernel_mk${mk}.map"
+            KERNEL_OBJ_LIST="${KERNEL_OBJ_LIST} ${BUILD_DIR}/kernel_mk${mk}.o"
+            echo "✓ Compiled megakernel mk${mk}: ${BUILD_DIR}/kernel_mk${mk}.o"
+        done
+        cp -f "${WORKLOCAL_DIR}/aie_modes_cfg.h.union" "${WORKLOCAL_DIR}/aie_modes_cfg.h"
+        mv -f "${BUILD_DIR}/kernel_union.o" "${BUILD_DIR}/kernel.o"
+        [ -f "${BUILD_DIR}/kernel_union.map" ] && mv -f "${BUILD_DIR}/kernel_union.map" "${BUILD_DIR}/kernel.map"
+    fi
     popd
 fi
 
@@ -531,9 +561,13 @@ fi
 
 # Check for optional routing.cc (generated by routingtoroutinghw)
 HAS_ROUTING=0
-if [ -f "${WORKLOCAL_DIR}/routing.cc" ]; then
+ROUTING_SRCS=""   # routing.cc, or routing_<kernel>.cc per kernel of a multi-kernel source (template instances)
+for _r in "${WORKLOCAL_DIR}/routing.cc" "${WORKLOCAL_DIR}"/routing_*.cc; do
+    [ -f "$_r" ] && ROUTING_SRCS="${ROUTING_SRCS} $_r"
+done
+if [ -n "${ROUTING_SRCS}" ]; then
     HAS_ROUTING=1
-    echo "Found routing.cc – will compile and link into host app."
+    echo "Found routing source(s):${ROUTING_SRCS} – will compile and link into host app."
 fi
 
 # Source env (XILINX_VITIS, etc.) same as aiehlc.sh
@@ -652,7 +686,14 @@ if [[ "$aie_version" == "1" || "$aie_version" == "2" ]]; then
     AIELIB_APU_NAME="libxaienginea72.a"
     ARCH_APU_LD="${ARCH_DIR}/psv_cortexa72_0/lscript.ld"
     compiler_cpu_flag="-mcpu=cortex-a72"
+    # The psv_cortexa72_0 BSP used to ship a single libxil.a (standalone + timer
+    # folded in). A regenerated (2026-11) workspace BSP splits it into
+    # libxilstandalone.a + libxiltimer.a (Xil_DCacheInvalidateRange, usleep,
+    # XTime_GetTime live there), so link whatever this BSP actually has.
     LINK_EXTRA="-lxil"
+    if [ -f "${ARCH_APU_ALIB}/libxilstandalone.a" ]; then
+        LINK_EXTRA="-lxilstandalone,-lxiltimer"
+    fi
 elif [[ "$aie_version" == "5" ]]; then
     ARCH_APU_ALIB="${ARCH_78_DIR}/lib"
     ARCH_APU_AINC="${ARCH_78_DIR}/include"
@@ -670,6 +711,19 @@ elif [[ "$aie_version" == "5" ]]; then
 else
     echo "Unsupported AIE version: $aie_version"
     exit 1
+fi
+# HOST_LDEXTRA: extra comma-separated linker args, e.g. --defsym=_HEAP_SIZE=0x60000000
+# (the baremetal lscript.ld heap defaults to 1 GB)
+# A --defsym must reach the linker BEFORE -T: lscript.ld reads DEFINED(_HEAP_SIZE) while it is parsed,
+# so a defsym after it (inside the lib group) left the heap at 1 GB while the symbol said otherwise.
+HOST_LDDEFS=""
+if [ -n "${HOST_LDEXTRA:-}" ]; then
+    _rest=""
+    IFS=',' read -ra _ldx <<< "${HOST_LDEXTRA}"
+    for _a in "${_ldx[@]}"; do
+        case "$_a" in --defsym=*) HOST_LDDEFS="${HOST_LDDEFS} -Wl,${_a}" ;; *) _rest="${_rest:+${_rest},}${_a}" ;; esac
+    done
+    [ -n "${_rest}" ] && LINK_EXTRA="${LINK_EXTRA},${_rest}"
 fi
 
 # AIENGINE_LIB_DIR: Vitis BSP build output for aienginev2 (same as aiehlc.sh)
@@ -703,11 +757,23 @@ if [ -d "${XAIE_INCLUDE}" ]; then
 fi
 # User headers are copied to worklocal/ by aiehlc alongside host.cc
 INCLUDE_OPTS="${INCLUDE_OPTS} -I${WORKLOCAL_DIR}"
+# After worklocal (its copies win): the app source's own directory, so a quoted include relative to it
+# ("../common/x.h", from an app split into folders) resolves as in the front end, and the AIE template
+# micro headers (src/aiednn/engine/micro), which host.cc includes along with the kernel's prologue.
+if [ -f "${WORKLOCAL_DIR}/app_source.txt" ]; then
+    _app_src_dir="$(dirname "$(cat "${WORKLOCAL_DIR}/app_source.txt")")"
+    [ -d "${_app_src_dir}" ] && INCLUDE_OPTS="${INCLUDE_OPTS} -I${_app_src_dir}"
+fi
+INCLUDE_OPTS="${INCLUDE_OPTS} -I${AIEHLC_ROOT}/src/aiednn/engine/micro"
 DEFS="-DAIE_GEN=${aie_version} ${EXTRA_DEFS:-}"
-# Gen2: workspace/xparameters.h (included earlier in the chain) lacks this A72
-# timer constant; define it here so xtime_l.h's COUNTS_PER_SECOND resolves.
-if [[ "$aie_version" == "2" ]]; then
-    DEFS="${DEFS} -DXPAR_CPU_CORTEXA72_0_TIMESTAMP_CLK_FREQ=99999908"
+# AIEHLC_AIE_DEVICE=T10: the T10 array (12 columns, one MemTile row, two core rows) in aie_device_map.h
+if [ "${AIEHLC_AIE_DEVICE:-}" = "T10" ]; then
+    DEFS="${DEFS} -DAIEHLC_DEVICE_T10"
+fi
+# Split-layout BSP: per-CPU timestamp name xtime_l.h expects (bspcompat_defs.sh).
+source "${AIEHLC_ROOT}/script/bspcompat_defs.sh"
+if [[ "$aie_version" == "1" || "$aie_version" == "2" ]]; then
+    DEFS="${DEFS} $(bspcompat_defs "${ARCH_APU_AINC}")"
 fi
 if [ "${AIEHLC_PROFILING:-0}" != "0" ]; then
     DEFS="${DEFS} -DAIEHLC_PROFILING=1"
@@ -827,15 +893,15 @@ if [ -n "${_HCA_DIR}" ] && [ "${HOST_ENTRY_KIND}" = "library" ] && [ "${REBUILD}
         case "$1" in
             host)    echo "${TOOL_PREFIX}g++ ${HOST_OPT_FLAGS} -std=c++20 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag}"
                      ${TOOL_PREFIX}g++ ${HOST_OPT_FLAGS} -std=c++20 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${HOST_SRC}" ;;
-            routing) echo "${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag}"
-                     ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${WORKLOCAL_DIR}/routing.cc" ;;
+            routing|routing_*) echo "${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag}"
+                     ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${WORKLOCAL_DIR}/$1.cc" ;;
             *)       echo "${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} $1"
                      ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -E -P "${AIEHLC_ROOT}/src/mlir/runtime/$1.c" ;;
         esac
     }
     _hca_names=(host aie_runtime aie_runtime_debug aie_runtime_stream_debug aie_runtime_common
                 aie_runtime_control_plan aie_runtime_resource aie_ctrlpkt_encode aie_runtime_xaie_seq)
-    [ "${HAS_ROUTING}" -eq 1 ] && _hca_names+=(routing)
+    for _r in ${ROUTING_SRCS}; do _hca_names+=("$(basename "${_r%.cc}")"); done
     _hca_t="$(mktemp -d)"
     for _n in "${_hca_names[@]}"; do
         ( _hca_pp "${_n}" | sed -e "1s#${BUILD_DIR}#<B>#g" -e "1s#${WORKLOCAL_DIR}#<W>#g" | sha1sum > "${_hca_t}/${_n}"
@@ -878,7 +944,7 @@ if [ "${REBUILD}" -eq 1 ] && [ "${_HC_JOBS}" -gt 1 ] 2>/dev/null; then
         local src flags std
         case "$1" in
             host)    src="${HOST_SRC}"; flags="${HOST_OPT_FLAGS}"; std=-std=c++20 ;;
-            routing) src="${WORKLOCAL_DIR}/routing.cc"; flags="${OPT_FLAGS}"; std=-std=c++17 ;;
+            routing|routing_*) src="${WORKLOCAL_DIR}/$1.cc"; flags="${OPT_FLAGS}"; std=-std=c++17 ;;
             *)       src="${AIEHLC_ROOT}/src/mlir/runtime/$1.c"; flags="${OPT_FLAGS}"; std=-std=c++17 ;;
         esac
         if [ "$2" = c ]; then
@@ -919,7 +985,7 @@ if [ "${REBUILD}" -eq 1 ] && [ "${_HC_JOBS}" -gt 1 ] 2>/dev/null; then
     rm -f hc_cachehit.list
     _hc_names=(host aie_runtime aie_runtime_debug aie_runtime_stream_debug aie_runtime_common
                aie_runtime_control_plan aie_runtime_resource aie_ctrlpkt_encode aie_runtime_xaie_seq)
-    [ "${HAS_ROUTING}" -eq 1 ] && _hc_names+=(routing)
+    for _r in ${ROUTING_SRCS}; do _hc_names+=("$(basename "${_r%.cc}")"); done
     echo "Compiling host.cc + runtime (${#_hc_names[@]} objects, ${_HC_JOBS} at a time; HOSTCOMPILE_HOST_JOBS=1 for serial)..."
     _hc_pids=(); _hc_fail=""
     for _i in "${!_hc_names[@]}"; do
@@ -1067,17 +1133,20 @@ fi
 # Compile routing.cc (if present)
 ROUTING_OBJ=""
 if [ "${HAS_ROUTING}" -eq 1 ]; then
-    if [ "${REBUILD}" -eq 1 ] || [ ! -f routing.o ]; then
-        echo "Compiling routing.cc..."
-        ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -c "${WORKLOCAL_DIR}/routing.cc" -o routing.o
-        if [ $? -ne 0 ]; then
-            echo "Error: failed to compile routing.cc"
-            exit 1
+    for _r in ${ROUTING_SRCS}; do
+        _o="$(basename "${_r%.cc}").o"
+        if [ "${REBUILD}" -eq 1 ] || [ ! -f "${_o}" ]; then
+            echo "Compiling $(basename "$_r")..."
+            ${TOOL_PREFIX}g++ ${OPT_FLAGS} -std=c++17 ${DEFS} ${INCLUDE_OPTS} ${compiler_cpu_flag} -c "$_r" -o "${_o}"
+            if [ $? -ne 0 ]; then
+                echo "Error: failed to compile $(basename "$_r")"
+                exit 1
+            fi
+        else
+            echo "Skipping $(basename "$_r") (${_o} exists; pass 'rebuild' or '-rebuild' to force)"
         fi
-    else
-        echo "Skipping routing.cc (routing.o exists; pass 'rebuild' or '-rebuild' to force)"
-    fi
-    ROUTING_OBJ="routing.o"
+        ROUTING_OBJ="${ROUTING_OBJ} ${_o}"
+    done
 fi
 # Must list every runtime object the ELF link below uses: aie_runtime.o calls
 # rt_seq_* (aie_runtime_xaie_seq.o) and the ctrl-pkt encoder, so an archive
@@ -1091,24 +1160,25 @@ if [ "${HOST_ENTRY_KIND}" = "library" ]; then
     # with the library; the final executable still needs the BSP/XAie libs that
     # the link branch below passes, since an archive records no dependencies.
     echo "Archiving host static library (no main() in host.cc)..."
-    # Fold routing.o into the host.o member. The generated host.cc names routing()
-    # only through a WEAK declaration (a host-only build has no routing.cc), and a
-    # weak undefined reference never pulls an archive member: a consumer linking
-    # lib<app>.a got host.o without routing.o, so the partition came up with no
-    # stream-switch routes and the first launch hung (skill aiehlclibraryrouting).
-    # `ld -r` resolves the weak reference inside one object, so pulling host.o now
-    # brings routing() with it -- no --undefined=routing at the consumer's link.
-    _lib_objs="${HOST_OBJS}"
-    if [ -n "${ROUTING_OBJ}" ]; then
-        rm -rf .libmerge && mkdir -p .libmerge
-        if ! ${TOOL_PREFIX}ld -r -o .libmerge/host.o host.o "${ROUTING_OBJ}"; then
-            echo "Error: failed to merge ${ROUTING_OBJ} into host.o for ${HOST_LIB_NAME}"
-            exit 1
-        fi
-        _lib_objs="$(echo " ${HOST_OBJS} " | sed -e 's| host\.o | .libmerge/host.o |' -e "s| ${ROUTING_OBJ} | |")"
-    fi
     set -x
     rm -f "${HOST_LIB_NAME}"
+    # Fold the routing object(s) into the host.o member. The generated host.cc names routing()
+    # only through a WEAK declaration (a host-only build has no routing.cc), and a weak undefined
+    # reference never pulls an archive member: a consumer linking lib<app>.a got host.o without
+    # routing.o, so the partition came up with no stream-switch routes ("routing_init: no routing()
+    # linked") and the first launch hung (skill aiehlclibraryrouting). `ld -r` resolves the weak
+    # reference inside one object, so pulling host.o brings routing() with it.
+    _lib_objs="${HOST_OBJS}"
+    if [ -n "${ROUTING_OBJ// /}" ]; then
+        rm -rf .libmerge && mkdir -p .libmerge
+        if ! ${TOOL_PREFIX}ld -r -o .libmerge/host.o host.o ${ROUTING_OBJ}; then
+            echo "Error: failed to merge${ROUTING_OBJ} into host.o for ${HOST_LIB_NAME}"
+            exit 1
+        fi
+        _lib_objs=" ${HOST_OBJS} "
+        _lib_objs="${_lib_objs/ host.o / .libmerge/host.o }"
+        for _o in ${ROUTING_OBJ}; do _lib_objs="${_lib_objs/ ${_o} / }"; done
+    fi
     ${TOOL_PREFIX}ar rcs "${HOST_LIB_NAME}" ${_lib_objs}
     _ar_rc=$?
     set +x
@@ -1147,7 +1217,7 @@ if [ "${HOST_ENTRY_KIND}" = "library" ]; then
     echo "    ${TOOL_PREFIX}g++ ${OPT_FLAGS} -o app main.o \\"
     echo "        ${BUILD_DIR}/${HOST_LIB_NAME} \\"
     echo "        --specs=nosys.specs -Wl,--defsym,end=__bss_end__ \\"
-    echo "        -Wl,-T -Wl,${ARCH_APU_LD} \\"
+    echo "        ${AIEHLC_HOST_LDFLAGS:-} -Wl,-T -Wl,${ARCH_APU_LD} \\"
     echo "        -L\"${ALIB_LIB_DIR}\" \\"
     echo "        -L\"${AIENGINE_LIB_DIR}\" \\"
     echo "        -L\"${ARCH_APU_ALIB}\" \\"
@@ -1181,17 +1251,24 @@ set -x
 # Link (same libs as aiehlc.sh baremetal host link: -L and -l for XAie_* and BSP)
 # --specs=nosys.specs provides stubs for _exit, _close, _fstat, etc. (baremetal/newlib)
 # -Wl,--defsym,end=__bss_end__ defines 'end' for newlib _sbrk (lscript.ld defines __bss_end__)
+# AIEHLC_HOST_LDFLAGS: extra link flags, before -T so the script's DEFINED() sees a --defsym, e.g. -Wl,--defsym,_HEAP_SIZE=0x20000000 (aiegraph dnn_build sets it)
 echo "Linking host (with embedded kernel binary)..."
+# AIEHLC_HOST_LIBS is comma-separated -l flags inside the group, e.g. -lgpt2lwip.
+# -L for those archives belongs in AIEHLC_HOST_LDFLAGS.
+GROUP_TAIL="${LINK_EXTRA}"
+if [ -n "${AIEHLC_HOST_LIBS:-}" ]; then
+    GROUP_TAIL="${GROUP_TAIL},${AIEHLC_HOST_LIBS}"
+fi
 ${TOOL_PREFIX}g++ ${OPT_FLAGS} -o host host.o aie_runtime.o aie_runtime_debug.o aie_runtime_stream_debug.o aie_runtime_common.o aie_runtime_control_plan.o aie_runtime_resource.o aie_ctrlpkt_encode.o aie_runtime_xaie_seq.o ${ROUTING_OBJ} ${KERNEL_OBJ_LIST} \
     --specs=nosys.specs \
-    -Wl,--defsym,end=__bss_end__ \
-    -Wl,-T -Wl,${ARCH_APU_LD} \
+    -Wl,--defsym,end=__bss_end__ ${HOST_LDDEFS} \
+    ${AIEHLC_HOST_LDFLAGS:-} -Wl,-T -Wl,${ARCH_APU_LD} \
     -L"${ALIB_LIB_DIR}" \
     -L"${AIENGINE_LIB_DIR}" \
     ${SECONDARY_ARCH_APU_ALIB:+-L"${SECONDARY_ARCH_APU_ALIB}"} \
     -L"${ARCH_APU_ALIB}" \
     -L"${AIE_DRIVER_PARENT_DIR}/lib" \
-    -Wl,--start-group,-lm,-l${BAREMETAL_AIENGINE_LIB},-lxil,-lgcc,-lc,-lstdc++,${LINK_EXTRA},--end-group
+    -Wl,--start-group,-lm,-l${BAREMETAL_AIENGINE_LIB},-lxil,-lgcc,-lc,-lstdc++,${GROUP_TAIL},--end-group
 if [ $? -ne 0 ]; then
     echo "Error: link failed (check XILINX_VITIS and BSP libs)"
     exit 1

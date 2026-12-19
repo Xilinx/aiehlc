@@ -42,7 +42,11 @@ static void r2s_run(int8_t *x, int8_t *w, int8_t *z) {
     aieSetDevice(0);
     aieArray device;
     aieMesh mesh = device.partition({R2S_COL0, R2S_COL0 + 3, 0, 6}, 4, 4);
+#if R2S_WRF /* the resident form declares its weights first (the core-memory allocator places them first) */
+    r18_s2_layer<<<mesh>>>(w, x, z);
+#else
     r18_s2_layer<<<mesh>>>(x, w, z);
+#endif
 }
 
 /* output image of variant v before a launch: the golden with every real output byte poisoned */

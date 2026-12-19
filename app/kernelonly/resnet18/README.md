@@ -81,7 +81,7 @@ bash $G run <out> -board <board> -host <farm host>
 # the whole network: 29 members + quantize + tail, batch 128 in launch groups of 32 (the 1838 us program)
 export NET_NPZ_DIR=<npz image 0> R18_STEM_NPZ=<npz image 1> R18_DEPLOYS=<deploy image 0>,<deploy image 1>
 bash $G gen net <out>                             # net_desc.py --net r18 gen4 --layers 0,..,22 --n 32 --b 128
-bash $G build <out>                               #   --per-member-n --check hash; about 25 minutes
+bash $G build <out>                               #   --per-member-n --check hash; about 5 minutes
 bash $G run <out> -board <board> -host <farm host>
 ```
 
@@ -93,6 +93,43 @@ without `-board` and `-host`. A farm board has to be held first (`script/test/hw
 `BOOT_IMAGE=<pdi>` picks the boot image. `emu` compiles the member's kernel file, exactly the text a board build
 takes, against the AIE API x86 emulation and compares every output byte with the golden (single members of the
 families `r18_c3`, `r18_c3x`, `r18_s2`, `r18_stem`; a chain runs its members on one set of buffers).
+
+### The kit form: your own images -> logits, timed with kitbench.h
+
+`R18_KIT_IMAGES=<images.npy>` (float `[K][3][224][224]`, NCHW, already normalized: the ONNX / TVM input) adds a
+kit phase to `gen net`; `--b` after `<out>` sets the images per call (a multiple of the launch group 32, e.g. 32 or
+128). The program first runs the checks above on the TVM images (R18NET PASS), then the kit phase:
+
+- one call = `NET_B` images (image i = kit image i mod K) -> A78 quantize -> the 29 members -> A78 tail -> logits;
+- the timed form (kitbench.h: `kb_begin("r18_e2e", 1.814e9 * NET_B, NET_B, 16, 512)`, 2 warm-up + 10 timed calls,
+  `KITBENCH_SUM`) is pipelined across calls: the staged input and the last layer's buffer are double-buffered, and
+  while the array runs call c the runtime's wait hook (`__Runtime_set_wait_hook`, io-only scope
+  `__Runtime_set_wait_hook_io_only(1)`: these members are persistent kernels, whose Core_Done never comes) quantizes
+  call c + 1's images and runs call c - 1's tail in chunks of 16 rows / 16 feature blocks / 125 logits;
+- `KITLOGITS` (`kb_print_logits`) for kit images 0 .. K - 1, `R18KIT PASS` when every repeat of an image in both
+  buffer slots gave the same bits, and `PERF SUMMARY r18kit B=..: sequential .. array only ..` (the same calls with
+  quantize / array / tail one after the other, and the members alone).
+
+`KITBENCH_H=<path>` copies kitbench.h next to the program (the kit's aiehlc has it on the include path already).
+
+```bash
+export NET_NPZ_DIR=<npz image 0> R18_STEM_NPZ=<npz image 1> R18_DEPLOY=<deploy image 0>
+export R18_DEPLOYS=<deploy image 0>,<deploy image 1> R18_KIT_IMAGES=<images.npy>
+bash $G gen net <out> --b 32        # ~1.3 min (R18_DATA_IMAGES=1: member data generators write test image 0 only)
+bash $G build <out>                 # ~5 min on 64 cores: 29 core programs and their traces 32 at a time
+python3 script/test/apppaltest.py -y --netload <out>.build/host.elf     # (board env as for any run)
+```
+
+Measured 2026-12-12, palmyra-213 (f = 1000 MHz), 8 kit images, logits top-1 = onnxruntime fp32 on all 8 (cos >= 0.99):
+
+| images per call | array only | sequential (quantize + array + tail) | pipelined (KITBENCH_SUM) | %peak |
+|---:|---:|---:|---:|---:|
+| 32 | 1644.0 us | 1950.1 us | 1655.9 us | 13.37 |
+
+What the generate / build time went into before (2026-12-12): the member data generators wrote 32 test images per
+member that net_gen4 then removes (160 s of generator time, 64 s of renaming their C text, 32 s of reading it back),
+the chain goldens propagated all 128 images through the integer model although they are the 2 TVM images in turn
+(~10 min), and the build compiled the 29 core programs 8 at a time, spawning each after ~3.5 s of per-file links.
 
 ### How correctness is checked
 

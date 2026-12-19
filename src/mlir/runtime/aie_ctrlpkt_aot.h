@@ -65,6 +65,18 @@ typedef struct {
     const rt_aot_win_call *calls;
 } rt_aot_window;
 
+/* RP1 route control packets: one recorded route delta (reroute_<A>__<B> or a full route) as control-packet words.
+ * @from / @to are route-state fingerprints (__Runtime_ctrl_route_fingerprint of the full route's packets); the entry
+ * replays only while the runtime's route state is exactly @from. @words is one route segment (it ends with one
+ * write-with-return ack). @sh_key/@sh_val (@nshadow) are the shadow-image registers the delta writes (key =
+ * col<<24 | row<<20 | tile_addr) with their values after it, so a replay keeps the MaskWrite shadow coherent. */
+typedef struct {
+    uint32_t from, to, nwords;
+    const uint32_t *words;
+    uint32_t nshadow;
+    const uint32_t *sh_key, *sh_val;
+} rt_aot_route;
+
 typedef struct {
     uint32_t magic, version, fingerprint;
     uint32_t nwrites;
@@ -72,6 +84,14 @@ typedef struct {
     const rt_aot_shim_bd *shim_bd;
     const rt_aot_plan_ret *plan_ret;
     const rt_aot_window *window;
+    const rt_aot_route *routes; /* RP1 route deltas (may be NULL) */
+    uint32_t nroutes;
+    /* Per-window shim-BD tables (may be NULL): window i of the host's fixed __Runtime_ctrl_shim_bd_begin ..
+     * commit sequence. Each begin starts at the window after the last one replayed; a call that does not match
+     * re-selects the next window that explains every call of this begin so far. NULL: @shim_bd serves every
+     * window. */
+    const rt_aot_shim_bd *const *shim_bd_win;
+    uint32_t nshim_bd_win;
 } rt_aot_table;
 
 static inline uint32_t rt_aot_bd_hash(const int32_t *args, uint32_t n) {

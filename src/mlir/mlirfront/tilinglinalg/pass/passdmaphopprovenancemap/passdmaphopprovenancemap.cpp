@@ -17,6 +17,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -558,6 +559,8 @@ static CommPathEntry processPullOp(dmaphop::pull pullOp, int &counter) {
     CommPathEntry entry;
     entry.id = "pull_" + std::to_string(counter++);
     entry.direction = "pull";
+    if (auto r = pullOp->getAttrOfType<IntegerAttr>("dmaphop.plan_replaced")) // a kept output (share = "out")
+        entry.planReplaced = r.getInt();
 
     // Get data tensor info
     auto dataType = dyn_cast<RankedTensorType>(pullOp.getData().getType());
@@ -972,12 +975,22 @@ void DmaphopProvenanceMapPass::runOnOperation() {
     // routing.cc like the generated flows. dsts = "col,row,s2mm_ch col,row,s2mm_ch ..."
     if (dfplan::activePlan().present) {
         jw.beginArray("plan_routes");
+        // PLIO (AIEHLC_PLAN_PL_COLS): a shim route fed by a PL input port, counted as planroutes.cpp does (the nth
+        // PL-fed shim route through a column takes the nth listed channel); src_pl = that stream-switch SOUTH port
+        std::map<int, int> plNth;
         for (const auto &r : dfplan::activePlan().routes) {
             jw.beginObjectInline();
             jw.keyValue("src_col", (int64_t)r.src.col);
             jw.keyValue("src_row", (int64_t)r.src.row);
             jw.keyValue("src_ch", (int64_t)r.srcCh);
             jw.keyValue("src_kind", StringRef(r.srcShim ? "shim" : "dma"));
+            int pl = -1;
+            if (r.srcShim) {
+                pl = dfplan::planPlChannel(r.src.col, r.arg, plNth[r.src.col]);
+                if (pl >= 0)
+                    plNth[r.src.col]++;
+            }
+            jw.keyValue("src_pl", (int64_t)pl);
             std::string d;
             for (const auto &[t, ch] : r.dsts)
                 d += (d.empty() ? "" : " ") + std::to_string(t.col) + "," + std::to_string(t.row) + "," +

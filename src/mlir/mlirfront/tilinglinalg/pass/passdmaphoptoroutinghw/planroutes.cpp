@@ -145,10 +145,16 @@ void collectUsed(ModuleOp module, Fabric &f) {
                 const DirBank &b = f.rm.tile(r, c).bank(d);
                 for (int m = 0; m < 2; m++) {
                     const auto &v = m ? b.master : b.slave;
+                    // The shim row's SOUTH banks are named as ResourceMgr names them: the MM2S mux is the
+                    // master bank and the S2MM demux the slave bank (occupyport / reserveControlSpinePorts).
+                    // The routinghw ops key them the other way round (EnableExtToAieShimPort = SOUTH slave,
+                    // EnableAieToExtShimPort = SOUTH master), so flip them here. Without the flip the control
+                    // plane's S2MM ch1 (demux port 3) collides with a plan's MM2S ch0 (mux port 3).
+                    const bool keyMaster = (m == 1) != (r == 0 && d == PortDirection::South);
                     for (size_t i = 0; i < v.size(); i++) {
                         PortSlot s = v[i];
                         if (s.used && s.ioId == ResourceMgr::kControlPlaneOwner)
-                            f.take(r, c, m == 1, d, s.getportNum() < 0 ? (int)i : s.getportNum());
+                            f.take(r, c, keyMaster, d, s.getportNum() < 0 ? (int)i : s.getportNum());
                     }
                 }
             }
@@ -308,7 +314,23 @@ LogicalResult lowerDataflowPlanRoutes(ModuleOp module, RoutingTopology &topo, co
         const int sc = r.src.col, sr = r.src.row, ch = r.srcCh;
         In s{PortDirection::DMA, ch};
         const bool shim = r.srcShim;
-        if (shim) {
+        static std::map<std::pair<int, int>, int> plSeen; // (shim col, arg) -> shim routes seen, in route order
+        if (&r == &set.routes.front())
+            plSeen.clear();
+        int &plNth = plSeen[{sc, 0}];
+        const int pl = shim ? dfplan::planPlChannel(sc, r.arg, plNth) : -1;
+        if (pl >= 0)
+            plNth++;
+        if (shim && pl >= 0) {
+            // PLIO: the stream comes from the PDI's PL data mover on the shim's PL input port `pl` (a 128-bit PLIO
+            // takes channels pl and pl + 1; pl is the stream-switch port); the shim DMA channel stays unused.
+            s = {PortDirection::South, pl};
+            auto en = b.create<routinghw::EnableExtToAieShimPort>(loc, b.getI32Type(), e.tile(sr, sc), "SOUTH", pl);
+            en->setAttr("routinghw.pl_width", b.getI32IntegerAttr(128));
+            llvm::outs() << "[DataflowPlan] arg " << r.arg << " shim column " << sc << ": PL input port " << pl
+                         << (dfplan::activePlan().plio.irChannels ? " (routing.pl_channels)" : " (AIEHLC_PLAN_PL_COLS)")
+                         << ", not the shim DMA\n";
+        } else if (shim) {
             // A shim MM2S channel enters the switch on the SOUTH slave port the hardware model lists for it
             // (hwresource.cpp: the shim's SOUTH "mux" list, named from the mux side, e.g. 3 / 7 on AIE2PS).
             std::vector<int> mux = f.ports(sr, sc, true, PortDirection::South);

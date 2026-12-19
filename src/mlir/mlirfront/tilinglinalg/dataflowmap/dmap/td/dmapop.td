@@ -26,8 +26,7 @@ def AiehlcPublicSymbol : NativeOpTrait<"PublicSymbol"> { let cppNamespace = "::a
 def dmap_FuncOp : dmapop<"func",[
     SymbolTable,
     SingleBlock,
-    NoTerminator
-  ]>
+    NoTerminator]>
 {
     let summary = "Defines a function in the Starplat Dialect";
     let description = [{This operation represents a function definiton in the Starplat dialect.
