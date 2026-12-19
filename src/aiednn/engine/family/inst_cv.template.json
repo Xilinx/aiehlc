@@ -1,0 +1,36 @@
+{
+ "schema": 1,
+ "name": "inst_cv",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0"
+   ],
+   "rule": "measured",
+   "note": "while the whole input row and the column's weights fit a core (net_plan_rules.cv_rowb); output channels that are not whole groups of 4 planes are padded"
+  }
+ ],
+ "files": {
+  "kernel": "inst_cv_kernel.cc",
+  "test": "inst_cv_test.cc",
+  "gen": "inst_gen_data.py"
+ },
+ "gen": {
+  "test_only": "INST_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "count_define": "INST_N"
+ },
+ "member": {
+  "test": "inst_cv_test_m.cc",
+  "data_names": [
+   "inst_x",
+   "inst_ref"
+  ],
+  "w3": true,
+  "template": true,
+  "lut_bank": true
+ },
+ "doc": "Narrow 1x1 stride-1 convolution (int8, P8 buffers): the whole input row and the column's weights are held in a core. Padded head layers (output channels that are not groups of 4 planes) run on it with rule cv_pad. Define rule cv_sweep / cv_pad of net_recipes; data generator inst_gen_data.py."
+}

@@ -1,0 +1,62 @@
+{
+ "schema": 1,
+ "name": "conv1d_maxmin",
+ "kind": "kernel",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1d.int8_maxmin",
+   "when": [],
+   "note": "whole-kernel template; instantiated by a program (aiehlc text), not by the network-flow planner"
+  }
+ ],
+ "files": {
+  "kernel": "conv1d_maxmin.cc",
+  "test": "conv1d_maxmin_test.cc"
+ },
+ "function": "conv1d_maxmin",
+ "params": [
+  {
+   "name": "MR",
+   "type": "int",
+   "doc": "mesh rows: each takes FR items of the launch"
+  },
+  {
+   "name": "MC",
+   "type": "int",
+   "doc": "mesh columns (<= 47): each holds one resident weight slab of SC output channels"
+  },
+  {
+   "name": "SC",
+   "type": "int",
+   "doc": "output channels per core: 16 or 32"
+  },
+  {
+   "name": "FR",
+   "type": "int",
+   "default": "31",
+   "doc": "items per mesh row and launch"
+  }
+ ],
+ "perf": [
+  {
+   "what": "conv1d_maxmin_test.cc <2, 4, 32, 2>, % of 512 int8 MAC/cycle/core (AIE cycles per item)",
+   "value": "82.08 %",
+   "board": "palmyra-23, ~/aiehlc/vek385_2/BOOT.BIN",
+   "source": "src/aiednn/README.md"
+  },
+  {
+   "what": "conv1d_maxmin_test.cc <4, 16, 32, 2>, % of 512 int8 MAC/cycle/core",
+   "value": "69.57 %",
+   "board": "palmyra-23, ~/aiehlc/vek385_2/BOOT.BIN",
+   "source": "src/aiednn/README.md"
+  },
+  {
+   "what": "magika scan service 2x4 (<2, 4, 32>), steady files/s end to end",
+   "value": "9,498",
+   "board": "palmyra-23",
+   "source": "src/aiednn/README.md"
+  }
+ ],
+ "doc": "int8 Conv1D (kernel 5, 256 input channels, 512 output positions per item) with the max-pool over all positions fused as the per-channel max and min of the int32 accumulator (a quasi-convex activation after an increasing affine map peaks at one of them, so the host finishes the pool exactly). Each core keeps one resident slab of SC output channels and streams its mesh row's FR items (32 rounds of 16 positions); records per core and item: int32 max[SC], min[SC], two cycle stamps. More output channels = more launches over the same x. Needs #pragma output_tile_major in the program; host offsets conv1d_maxmin_yoff. From the magika app (app/kernelonly/magika, its default kernel). Test conv1d_maxmin_test.cc."
+}

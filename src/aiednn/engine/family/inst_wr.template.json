@@ -1,0 +1,36 @@
+{
+ "schema": 1,
+ "name": "inst_wr",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0",
+    "w == 20"
+   ],
+   "note": "not picked by a planner rule: the layers that carry a table entry of the network description (WR_KNOBS)"
+  }
+ ],
+ "files": {
+  "kernel": "inst_wr_kernel.cc",
+  "test": "inst_w_test.cc",
+  "gen": "inst_w_gen_data.py"
+ },
+ "gen": {
+  "env": {
+   "INSTW_QFORM": "1",
+   "INSTW_WONCE": "1"
+  },
+  "remap": {
+   "inst_w_data.h": "inst_data.h",
+   "inst_w_params.h": "inst_params.h",
+   "inst_w_kernel.cc": "inst_wr_kernel.cc"
+  },
+  "test_only": "INSTW_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "count_define": "INSTW_N"
+ },
+ "member": null,
+ "doc": "Wide 1x1 on 20-px rows with two input rows per weight pass (the column's weights 3 times per image instead of 5). Same ports, data generator and tests as inst_w. A layer is built in it only when the network description has a WR_KNOBS entry for it."
+}

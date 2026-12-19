@@ -1,0 +1,54 @@
+{
+ "schema": 1,
+ "name": "aiednn_s2",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3s2",
+   "when": [
+    "cout % 8 == 0",
+    "ho % 4 == 0",
+    "wo % 4 == 0"
+   ],
+   "rule": "generic",
+   "note": "the build environment of the instance comes from aiednn_s2_gen_data.py --plan on the layer file"
+  },
+  {
+   "class": "stem",
+   "when": [
+    "cout % 8 == 0",
+    "ho % 4 == 0",
+    "wo % 4 == 0"
+   ],
+   "rule": "generic"
+  }
+ ],
+ "files": {
+  "kernel": "aiednn_s2_test.cc",
+  "test": "aiednn_s2_test.cc",
+  "gen": "aiednn_s2_gen_data.py"
+ },
+ "gen": {
+  "form": "npz_out",
+  "test_only": "S2A_\\w+",
+  "direct": true,
+  "count_define": "S2A_N"
+ },
+ "member": {
+  "test": "aiednn_s2_test.cc",
+  "data_names": [
+   null,
+   "chain_out"
+  ],
+  "append_golden": true,
+  "s2": true,
+  "template": true,
+  "api_prefix": "s2s",
+  "extra_names": [
+   "chain_out",
+   "chain_in"
+  ]
+ },
+ "doc": "3x3 stride-2 convolution of any geometry (stem, non-square maps, fused add) as an instance of the AIEDNN stride-2 template (engine/conv3x3_s2.py, engine/conv2d/conv3x3_s2_any_kernel.cc). aiednn_s2_gen_data.py writes the single-member program and prints the build environment the instance needs (--plan). Needs whole output planes and output rows / px in fours."
+}

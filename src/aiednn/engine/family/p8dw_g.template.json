@@ -1,0 +1,56 @@
+{
+ "schema": 1,
+ "name": "p8dw_g",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "dw3x3",
+   "when": [
+    "cb % 4 == 0",
+    "w % 4 == 0",
+    "w == 8 or w >= 16"
+   ],
+   "rule": "generic"
+  },
+  {
+   "class": "dw3x3_add",
+   "when": [
+    "cb % 4 == 0",
+    "w % 4 == 0",
+    "w == 8 or w >= 16"
+   ],
+   "rule": "generic"
+  }
+ ],
+ "files": {
+  "kernel": "p8dw_g_kernel.cc",
+  "test": "p8dw_g_test.cc",
+  "gen": "dw_layer_gen_data.py"
+ },
+ "gen": {
+  "form": "layer_outdir",
+  "env": {
+   "DW_GEOM": "1"
+  },
+  "remap": {
+   "dwg_data.h": "inst_data.h",
+   "dwg_params.h": "inst_params.h"
+  },
+  "test_only": "S1_NONE",
+  "count_define": "P8D_N"
+ },
+ "member": {
+  "test": "p8dw_g_test_m.cc",
+  "data_names": [
+   null,
+   "chain_out"
+  ],
+  "append_golden": true,
+  "api_prefix": "p8d",
+  "extra_names": [
+   "chain_out"
+  ]
+ },
+ "doc": "Depthwise 3x3 stride 1 of any geometry (SiLU table or none, optional fused add): any channel count that is a multiple of 32 and any map (non-square, 8 px or a multiple of 4 px from 16 px on). Sizes and layout strides are the DWL_* literals the data generator writes with DW_GEOM=1."
+}

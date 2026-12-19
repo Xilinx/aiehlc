@@ -1,0 +1,35 @@
+{
+ "schema": 1,
+ "name": "r18_stem",
+ "kind": "family",
+ "registered": "table",
+ "table": "net_r18",
+ "serves": [
+  {
+   "class": "conv_k7s2",
+   "when": [
+    "cin == 3",
+    "cout == 64"
+   ],
+   "note": "the 7x7 stride-2 stem with the 3x3 stride-2 max pool fused"
+  },
+  {
+   "class": "pool",
+   "when": [
+    "s == 2",
+    "k == 3"
+   ],
+   "note": "fused into the stem member"
+  }
+ ],
+ "files": {
+  "kernel": "r18_stem_kernel.cc",
+  "test": "r18_stem_test.cc",
+  "gen": "r18_stem_gen_data.py"
+ },
+ "gen": {
+  "test_only": "R18S_(N|PASSES|COL0)",
+  "count_define": "R18S_N"
+ },
+ "doc": "ResNet 7x7 stride-2 stem with the max pool. Registered by the network module net_r18.families()."
+}

@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>YOLO26 on the AIE — deploy &amp; optimization</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2330; }
+  header { background: #1d2330; color: #fff; padding: 18px 28px; }
+  header h1 { margin: 0; font-size: 22px; }
+  header p { margin: 4px 0 0; color: #b9c2d3; }
+  nav { background: #2a3245; padding: 0 28px; }
+  nav a { color: #cfd6e4; display: inline-block; padding: 10px 14px; text-decoration: none; cursor: pointer; }
+  nav a.on { color: #fff; border-bottom: 3px solid #4f8cff; }
+  main { padding: 20px 28px; }
+  .cards { display: flex; flex-wrap: wrap; gap: 14px; }
+  .card { background: #fff; border-radius: 8px; padding: 14px 16px; min-width: 250px; box-shadow: 0 1px 3px #0002; }
+  .card h3 { margin: 0 0 6px; font-size: 15px; }
+  .big { font-size: 26px; font-weight: 600; }
+  .muted { color: #6b7385; font-size: 12px; }
+  .pass { color: #16803c; font-weight: 600; } .fail { color: #c62828; font-weight: 600; }
+  .bar { position: relative; height: 14px; background: #e6e9ef; border-radius: 3px; margin: 3px 0; }
+  .bar span { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; }
+  .bar .goal { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #c62828; }
+  table { border-collapse: collapse; background: #fff; width: 100%; box-shadow: 0 1px 3px #0002; }
+  th, td { padding: 4px 8px; border-bottom: 1px solid #eceff4; text-align: right; white-space: nowrap; }
+  th { background: #eef1f6; cursor: pointer; position: sticky; top: 0; }
+  td.l, th.l { text-align: left; }
+  .wbar { display: inline-block; height: 10px; background: #4f8cff; vertical-align: middle; }
+  .bbar { display: inline-block; height: 10px; background: #9cc0ff; vertical-align: middle; }
+  .hist { background: #fff; border-radius: 8px; padding: 10px 16px; margin-bottom: 10px; box-shadow: 0 1px 3px #0002; }
+  .hist pre, pre.doc { white-space: pre-wrap; font: 12.5px/1.4 ui-monospace, monospace; margin: 6px 0 0; }
+  pre.doc { background: #fff; padding: 16px; border-radius: 8px; box-shadow: 0 1px 3px #0002; }
+  select, input { font: inherit; padding: 3px 6px; }
+  h2 { font-size: 17px; margin: 22px 0 10px; }
+  .hide { display: none; }
+  code { background: #eef1f6; padding: 1px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>YOLO26 int8 on the Versal AI Engine (VEK385, AIE2PS 4x4)</h1>
+  <p>Every layer on the AIE — conv, depthwise, upsample, SPPF pool, attention — checked bit/hash-exact on the board.
+     Peaks: <span id="peaks"></span></p>
+</header>
+<nav id="nav"></nav>
+<main>
+  <section id="perf"></section>
+  <section id="layers" class="hide"></section>
+  <section id="steps" class="hide"></section>
+  <section id="history" class="hide"></section>
+  <section id="design" class="hide"></section>
+</main>
+<script>
+const TABS = [["perf", "Performance"], ["layers", "Per layer"], ["steps", "Deploy steps"],
+              ["history", "Optimization log"], ["design", "Design"]];
+let R = null, sortKey = "wall", sortDir = -1;
+const f = (x, d = 1) => x == null ? "–" : Number(x).toFixed(d);
+const esc = s => String(s).replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+
+function nav() {
+  document.getElementById("nav").innerHTML = TABS.map(([id, t]) =>
+    `<a data-t="${id}" class="${id === "perf" ? "on" : ""}">${t}</a>`).join("");
+  document.querySelectorAll("nav a").forEach(a => a.onclick = () => {
+    document.querySelectorAll("nav a").forEach(b => b.classList.toggle("on", b === a));
+    TABS.forEach(([id]) => document.getElementById(id).classList.toggle("hide", id !== a.dataset.t));
+  });
+}
+
+function pctBar(p, color) {
+  const w = Math.min(100, p || 0);
+  return `<div class="bar"><span style="width:${w}%;background:${color}"></span>` +
+         `<div class="goal" style="left:30%" title="30 % goal"></div></div>`;
+}
+
+function perf() {
+  const runs = R.runs.map(r => r.summary);
+  let h = `<div class="cards">` + runs.map(s => s.error ? `<div class="card"><h3>${esc(s.name)}</h3>${esc(s.error)}</div>` : `
+    <div class="card"><h3>${esc(s.name)} <span class="muted">B=${s.batch}</span></h3>
+      <div class="big">${f(s.ms, 2)} ms<span class="muted"> / image</span></div>
+      <div>${f(s.tops, 3)} TOPS · ${f(s.gmac, 2)} GMAC · DDR ${f(s.ddr_mb, 0)} MB/img</div>
+      <div class="muted">of ${f(R.peak_doc_tops, 2)} TOPS (repo docs): <b>${f(s.pct_doc)} %</b></div>${pctBar(s.pct_doc, "#4f8cff")}
+      <div class="muted">of ${f(R.peak_hw_tops, 2)} TOPS (512 MAC/cyc, measured): <b>${f(s.pct_hw)} %</b></div>${pctBar(s.pct_hw, "#7c4dff")}
+      <div>isolated <span class="${s.isolated === "FAIL" ? "fail" : "pass"}">${s.isolated || "n/a (hash)"}</span> ·
+           chained <span class="${s.chained === "PASS" ? "pass" : "fail"}">${s.chained}</span> ·
+           <span class="${s.verdict === "PASS" ? "pass" : "fail"}">${s.verdict}</span></div>
+      <div class="muted">${esc(s.note)}</div></div>`).join("") + `</div>`;
+  h += `<h2>Where the time goes (per image, ms) — red line on the bars = 30 % goal</h2><table><tr>
+        <th class="l">run</th><th class="l">kind</th><th>layers</th><th>GMAC</th><th>wall ms</th><th>core busy ms</th><th>MAC eff.</th></tr>`;
+  for (const s of runs) {
+    if (!s.by_kind) continue;
+    for (const [k, v] of Object.entries(s.by_kind).sort((a, b) => b[1].wall - a[1].wall)) {
+      const eff = v.wall ? v.mac / (v.wall * 1e-3) / (16 * 512 * 1e9) * 100 : 0;
+      h += `<tr><td class="l">${esc(s.name)}</td><td class="l">${k}</td><td>${v.n}</td><td>${f(v.mac / 1e9, 2)}</td>
+            <td>${f(v.wall, 2)}</td><td>${f(v.busy, 2)}</td><td>${v.mac ? f(eff) + " %" : "–"}</td></tr>`;
+    }
+  }
+  h += `</table><p class="muted">wall = per-image layer time at the run's batch size (host arm amortized);
+        core busy = cycles inside the compute loops of the reporting core; MAC eff. = MACs / (wall x 16 x 512 MAC/cycle).</p>`;
+  document.getElementById("perf").innerHTML = h;
+}
+
+function layers() {
+  const sel = document.getElementById("lrun") ? document.getElementById("lrun").value : 0;
+  const q = document.getElementById("lq") ? document.getElementById("lq").value.toLowerCase() : "";
+  const run = R.runs[sel] || R.runs[0];
+  let rows = run.layers.filter(x => !q || (x.name + " " + x.kind).toLowerCase().includes(q));
+  rows.sort((a, b) => sortDir * (((a[sortKey] ?? -1) > (b[sortKey] ?? -1)) ? 1 : -1));
+  const mx = Math.max(...run.layers.map(x => x.wall || 0));
+  const cols = [["i", "#"], ["name", "layer"], ["kind", "kind"], ["in", "in"], ["out", "out"], ["plan", "plan"],
+                ["mac", "MMAC"], ["ddr", "DDR KB"], ["wall", "wall us"], ["busy", "busy us"], ["eff", "eff %"]];
+  let h = `<p>Run <select id="lrun">${R.runs.map((r, i) => `<option value="${i}" ${i == sel ? "selected" : ""}>${esc(r.summary.name)}</option>`).join("")}</select>
+           filter <input id="lq" value="${esc(q)}" placeholder="name or kind"> — click a header to sort.
+           Bars: dark = wall, light = core busy.</p><table><tr>` +
+           cols.map(([k, t]) => `<th class="${["name", "kind", "plan", "in", "out"].includes(k) ? "l" : ""}" data-k="${k}">${t}</th>`).join("") + `<th class="l"></th></tr>`;
+  for (const x of rows) {
+    const p = x.plan ? `${x.plan.spatial} ${x.plan.sched} KS${x.plan.KS} CQ${x.plan.CQ} Q${x.plan.Q} R${x.plan.R} ${x.plan.WRES ? "WRES" : "wstr"}` : "";
+    const eff = x.wall && x.mac ? x.mac / (x.wall * 1e-6) / (16 * 512 * 1e9) * 100 : null;
+    h += `<tr><td>${x.i}</td><td class="l">${esc(x.name)}</td><td class="l">${x.kind}${x.k ? " k" + x.k + "s" + x.s : ""}</td>
+          <td class="l">${x.inp.join("x")}</td><td class="l">${x.out.join("x")}</td><td class="l">${p}</td>
+          <td>${f(x.mac / 1e6, 1)}</td><td>${f(x.ddr / 1024, 0)}</td><td>${f(x.wall)}</td><td>${f(x.busy)}</td><td>${f(eff)}</td>
+          <td class="l"><span class="wbar" style="width:${(x.wall || 0) / mx * 180}px"></span><br>
+          <span class="bbar" style="width:${(x.busy || 0) / mx * 180}px"></span></td></tr>`;
+  }
+  document.getElementById("layers").innerHTML = h + "</table>";
+  document.getElementById("lrun").onchange = layers;
+  document.getElementById("lq").oninput = layers;
+  document.querySelectorAll("#layers th[data-k]").forEach(th => th.onclick = () => {
+    const k = th.dataset.k === "eff" ? "wall" : th.dataset.k;
+    sortDir = sortKey === k ? -sortDir : -1; sortKey = k; layers();
+  });
+}
+
+function steps() {
+  document.getElementById("steps").innerHTML = `
+  <h2>Deploy a YOLO26 model on the board</h2>
+  <ol>
+   <li>Environment: <code>worklocal/yolo26</code> with a venv holding ultralytics 8.4.191 and the <code>yolo26{n..x}.pt</code> weights.</li>
+   <li>Generate the engine net (graph → int8 → plans → blob + golden):<br>
+     <code>YOLO_CONFIG_DIR=$PWD/cfg ./venv/bin/python ../../app/kernelonly/yolo/yolo_engine.py --model yolo26x.pt --out ye_x --calib 4 --hash-golden --plan-override x_overrides_full.json</code></li>
+   <li>Build host + 6 kernel variants (each &lt; 16 KB program memory):<br>
+     <code>YE_NET=$PWD/worklocal/yolo26/ye_x EXTRA_DEFS="-DYE_BATCH=6" bash app/kernelonly/yolo/build.sh eng /tmp/claude/ye_x</code></li>
+   <li>Run on the board (netboot, ~2 s load):<br>
+     <code>python3 script/test/apppaltest.py -y --netload --netload-max-run-ms 1200000 /tmp/claude/ye_x/aout/main.elf</code></li>
+   <li>Read the verdict: <code>YE isolated/chained: PASS</code>, <code>YE PASS</code>, <code>PERF SUMMARY ... ms per image</code>, per layer <code>YE time layer</code>.</li>
+  </ol>
+  <h2>Optimize: board tuning of tile plans</h2>
+  <ol>
+   <li>Build a tuning net — the N heaviest layers x M candidate plans, timed on the board (no golden: timing is data independent; keep the ELF &lt; 98 MB):<br>
+     <code>yolo_engine.py ... --tune 30 --tune-m 4 --hash-golden --plan-override x_overrides.json --out ye_xt</code></li>
+   <li>Build + run it as above, then keep each layer's fastest measured plan:<br>
+     <code>python3 app/kernelonly/yolo/tune_pick.py worklocal/yolo26/ye_xt board.log worklocal/yolo26/x_overrides.json</code></li>
+   <li>Regenerate the real net with <code>--plan-override</code>; every full run also times every layer, so the best of two runs is another override set.</li>
+  </ol>
+  <h2>This page</h2>
+  <p><code>python3 app/kernelonly/yolo/web/serve.py --port 8090</code> — runs are listed in <code>worklocal/yolo26/runs.json</code>
+     (<code>name, model, gen, log, batch, note</code>); the page re-reads them when the files change.</p>`;
+}
+
+function history() {
+  document.getElementById("history").innerHTML = `<h2>Step by step (git history of app/kernelonly/yolo, newest first)</h2>` +
+    R.history.map(c => `<div class="hist"><b>${esc(c.subject)}</b> <span class="muted">${c.date} · ${c.hash}</span>
+      ${c.body ? `<pre>${esc(c.body)}</pre>` : ""}</div>`).join("");
+}
+
+function design() {
+  document.getElementById("design").innerHTML = `<pre class="doc">${esc(R.design_md)}</pre>`;
+}
+
+nav();
+fetch("/api/report").then(r => r.json()).then(j => {
+  R = j;
+  document.getElementById("peaks").textContent =
+    `${j.peak_doc_tops.toFixed(2)} TOPS (repo docs, 16x256 MAC/cyc) and ${j.peak_hw_tops.toFixed(2)} TOPS (16x512 MAC/cyc, measured)`;
+  perf(); layers(); steps(); history(); design();
+}).catch(e => document.getElementById("perf").textContent = "report failed: " + e);
+</script>
+</body>
+</html>

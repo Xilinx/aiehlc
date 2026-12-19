@@ -1,0 +1,38 @@
+{
+ "schema": 1,
+ "name": "p8pl",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "pool",
+   "when": [
+    "cin == 256",
+    "nr == 20",
+    "w == 20"
+   ],
+   "rule": "measured"
+  }
+ ],
+ "files": {
+  "kernel": "p8pl_kernel.cc",
+  "test": "p8pl_test.cc",
+  "gen": "p8pl_gen_data.py"
+ },
+ "gen": {
+  "form": "ref_out",
+  "remap": {
+   "p8pl_data.h": "inst_data.h"
+  },
+  "test_only": "P8PL_LAYER",
+  "count_define": "P8PL_N"
+ },
+ "member": {
+  "test": "p8pl_test_m.cc",
+  "data_names": [
+   "p8pl_x0",
+   null
+  ]
+ },
+ "doc": "Max pool 5 / 9 / 13 stride 1 (yolo26m layers 44..46); the family's data is written for 256 channels at 20 x 20 px."
+}

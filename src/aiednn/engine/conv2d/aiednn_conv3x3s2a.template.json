@@ -1,0 +1,176 @@
+{
+ "schema": 1,
+ "name": "aiednn_conv3x3s2a",
+ "kind": "kernel",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3s2",
+   "when": [
+    "cout % 8 == 0",
+    "ho % 4 == 0",
+    "wo % 4 == 0"
+   ],
+   "note": "any geometry; the family aiednn_s2 is its instance per layer"
+  },
+  {
+   "class": "stem",
+   "when": [
+    "cout % 8 == 0",
+    "ho % 4 == 0",
+    "wo % 4 == 0"
+   ],
+   "note": "the 3-channel stem"
+  }
+ ],
+ "files": {
+  "kernel": "conv3x3_s2_any_kernel.cc",
+  "python": [
+   "../conv3x3_s2.py",
+   "../chain_member.py"
+  ],
+  "headers": [
+   "../micro/conv3x3_s2.h",
+   "../micro/conv_epilogue.h"
+  ]
+ },
+ "function": "aiednn_conv3x3s2a",
+ "params": [
+  {
+   "name": "L",
+   "type": "typename",
+   "doc": "the layer record (generated <name>_layer.h): the epilogue policy, its constants and the parameter records"
+  },
+  {
+   "name": "CB",
+   "type": "int",
+   "doc": "input planes (channels / 8; a stem's 3 channels are one plane)"
+  },
+  {
+   "name": "CO",
+   "type": "int",
+   "doc": "output planes (channels / 8)"
+  },
+  {
+   "name": "NR",
+   "type": "int",
+   "doc": "output rows (the input is 2 NR x 2 W px); a multiple of MESH"
+  },
+  {
+   "name": "W",
+   "type": "int",
+   "doc": "output px per row; a multiple of 4"
+  },
+  {
+   "name": "PITCHI",
+   "type": "int",
+   "doc": "row pitch in bytes of the input P8 buffer"
+  },
+  {
+   "name": "PITCHO",
+   "type": "int",
+   "doc": "row pitch in bytes of the output P8 buffer"
+  },
+  {
+   "name": "G",
+   "type": "int",
+   "doc": "input planes per weight block"
+  },
+  {
+   "name": "TG",
+   "type": "int",
+   "doc": "tiles per accumulator group: 1 .. 5, dividing the tiles"
+  },
+  {
+   "name": "PXS",
+   "type": "int",
+   "doc": "1: mesh column pm computes output planes (CO / MESH) pm .. of every px; MESH: every column computes all CO planes of its px strip"
+  },
+  {
+   "name": "XALL",
+   "type": "int",
+   "doc": "how the input rows reach the core: 0 = three padded rows of one plane per block; 1 = the three rows of all CB planes in one block (the fused add's form); 2 = every padded row once, one plane per block"
+  },
+  {
+   "name": "ROWB",
+   "type": "int",
+   "doc": "output rows per stored block (divides NR / MESH)"
+  },
+  {
+   "name": "ADD",
+   "type": "int",
+   "doc": "1: the layer has a fused residual add (port res); 0: none"
+  },
+  {
+   "name": "RING_X",
+   "type": "int",
+   "doc": "MemTile ring depth of the input stream"
+  },
+  {
+   "name": "MESH",
+   "type": "int",
+   "doc": "mesh rows = columns (4)"
+  },
+  {
+   "name": "XS0",
+   "type": "int",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "XS1",
+   "type": "int",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "XD0",
+   "type": "int",
+   "doc": "outer level 0 of the x layout: count"
+  },
+  {
+   "name": "XT0",
+   "type": "int",
+   "doc": "outer level 0 of the x layout: byte step"
+  },
+  {
+   "name": "XD1",
+   "type": "int",
+   "doc": "outer level 1 of the x layout: count"
+  },
+  {
+   "name": "XT1",
+   "type": "int",
+   "doc": "outer level 1 of the x layout: byte step"
+  },
+  {
+   "name": "WCF",
+   "type": "int",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "ZS0",
+   "type": "int",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "ZS1",
+   "type": "int",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "RW",
+   "type": "int",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "PLANEI",
+   "type": "int",
+   "doc": "bytes between two planes of the caller's P8 buffers (input)"
+  },
+  {
+   "name": "PLANEO",
+   "type": "int",
+   "doc": "bytes between two planes of the caller's P8 buffers (output)"
+  }
+ ],
+ "doc": "int8 3x3 stride-2 convolution of any geometry (stem, non-square maps, fused add): the walk `any` of src/aiednn/engine/conv3x3_s2.py (Conv3x3S2AnyLayer). The family aiednn_s2 of the network flow is an instance of it; every argument is derived by conv3x3_s2.py."
+}

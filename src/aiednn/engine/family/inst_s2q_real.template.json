@@ -1,0 +1,48 @@
+{
+ "schema": 1,
+ "name": "inst_s2q_real",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3s2",
+   "when": [
+    "cin == 256 or cin == 512",
+    "cout == 256"
+   ],
+   "rule": "measured"
+  }
+ ],
+ "files": {
+  "kernel": "inst_s2q_kernel.cc",
+  "test": "inst_s2q_test.cc",
+  "gen": "inst_s2q_gen_data.py",
+  "variants": [
+   "inst_s2qg_kernel.cc",
+   "inst_s2qp_kernel.cc",
+   "inst_s2qx_kernel.cc"
+  ]
+ },
+ "gen": {
+  "test_only": "S2Q_\\w+",
+  "direct": true,
+  "env_layer": true,
+  "count_define": "S2Q_N"
+ },
+ "member": {
+  "test": "inst_s2q_test_m.cc",
+  "data_names": [
+   null,
+   "chain_out"
+  ],
+  "append_golden": true,
+  "s2": true,
+  "direct": true,
+  "api_prefix": "s2q",
+  "extra_names": [
+   "chain_out",
+   "chain_in"
+  ]
+ },
+ "doc": "Wide 3x3 stride-2 convolution (256 / 512 input channels -> 256) with the layer's real data. A direct family: kernel and test keep their names. One kernel source per form (plain, G, XP, pass: inst_s2q_kernel.cc, inst_s2qg_kernel.cc, inst_s2qx_kernel.cc, inst_s2qp_kernel.cc), chosen by the S2Q_* knobs."
+}

@@ -1,0 +1,108 @@
+{
+ "schema": 1,
+ "name": "gemm_engine",
+ "kind": "kernel",
+ "registered": "scan",
+ "serves": [
+  {
+   "class": "matmul",
+   "when": [
+    "k == 1",
+    "s == 1",
+    "w == 1",
+    "nr % 128 == 0",
+    "nr <= 8192",
+    "cin % 128 == 0",
+    "cin >= 256",
+    "cin <= 4096",
+    "cout % 128 == 0",
+    "cout >= 256",
+    "cout <= 1024"
+   ],
+   "note": "operator matmul, scheme low_byte: C[M x N] = A[M x K] . B[N x K]^T with M = nr, K = cin, N = cout = 128 x MCOLS; the ring rule ((M / 128) x (K / 128) divisible by 2 x RING, RING 2 .. 10) and the layer file's formula are checked by gemm_engine_gen_data.py --plan"
+  }
+ ],
+ "serve_script": "gemm_engine_gen_data.py",
+ "files": {
+  "kernel": "gemm_engine.cc",
+  "test": "gemm_engine_test.cc",
+  "gen": "gemm_engine_gen_data.py",
+  "headers": [
+   "../micro/gemm_plan_tile.h"
+  ],
+  "host": [
+   "gemm_engine_test.h"
+  ]
+ },
+ "gen": {
+  "form": "npz_out",
+  "test_only": "GEF_\\w+",
+  "direct": true,
+  "count_define": "GEF_FLOW_N"
+ },
+ "function": "gemm_engine",
+ "params": [
+  {
+   "name": "MDIM",
+   "type": "int",
+   "doc": "rows of A and C; a multiple of 128"
+  },
+  {
+   "name": "NDIM",
+   "type": "int",
+   "doc": "rows of B = columns of C; 2 x MCOLS x 64"
+  },
+  {
+   "name": "KDIM",
+   "type": "int",
+   "doc": "K; a multiple of 128, at least 256"
+  },
+  {
+   "name": "MCOLS",
+   "type": "int",
+   "doc": "mesh columns (the mesh is 4 x MCOLS); at least 2"
+  },
+  {
+   "name": "RING",
+   "type": "int",
+   "doc": "A's MemTile FIFO ring in buffers of 2 chunks; 2..10, divides (MDIM / 128) x (KDIM / 128) / 2"
+  },
+  {
+   "name": "KEEP",
+   "type": "int",
+   "doc": "1: B held in the MemTiles across launches (its slice NDIM / MCOLS x KDIM at most 512 KB); 0: B loaded every launch"
+  },
+  {
+   "name": "PARTS",
+   "type": "int",
+   "doc": "2: the two row halves of a chunk in different core memory banks; 1: one part"
+  }
+ ],
+ "perf": [
+  {
+   "what": "gemm_engine<7680, 512, 2560, 4, 10, 1, 2>, one launch with B kept: % of the int8 peak (steady 1.133-1.135 ms per launch)",
+   "value": "86.6-86.8 %",
+   "board": "vek385-6",
+   "source": "app/kernelonly/gemm_plan/template/README.md"
+  },
+  {
+   "what": "gemm_engine<4096, 512, 4096, 4, 8, 1, 2>, one launch with B kept: % of the int8 peak (steady 0.969 ms per launch)",
+   "value": "86.6 %",
+   "board": "vek385-6",
+   "source": "app/kernelonly/gemm_plan/template/README.md"
+  },
+  {
+   "what": "network-flow family, one matmul layer 7680 x 512 x 2560 (gemm_engine<7680, 512, 2560, 4, 10, 1, 2>), steady 1.132 ms per launch: % of the 16-core int8 peak",
+   "value": "86.81 %",
+   "board": "VEK385",
+   "source": "app/kernelonly/mlp/README.md"
+  },
+  {
+   "what": "network-flow family, mlp layer 1, 512 x 512 x 512 (gemm_engine<512, 512, 512, 4, 8, 1, 2>), steady 0.030 ms per launch: % of the 16-core int8 peak",
+   "value": "43.20 %",
+   "board": "VEK385",
+   "source": "app/kernelonly/mlp/README.md"
+  }
+ ],
+ "doc": "int8 GEMM C[M x N] = A[M x K] . B[N x K]^T (int32 accumulate, the low byte of every sum out) in the 2 x 8 shared-operand dataflow on a 4 x MCOLS mesh: A / B chunk streams hosted in one core and read by its neighbour, staged through the MemTiles, B weight-resident. The limits are static_asserts of the template. How to use it and a complete program: app/kernelonly/gemm_plan/template/ (gemm_template.cc, README.md). As a family of the network flow (registered by this file): one `matmul` layer of a network description (scheme low_byte) is one instance; gemm_engine_gen_data.py derives the template arguments from the layer's shape (--plan), computes the golden output in numpy and writes the member beside the program gemm_engine_test.cc; KEEP is always 1 and PARTS 2 there. Example network: app/kernelonly/mlp."
+}

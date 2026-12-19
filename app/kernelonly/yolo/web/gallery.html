@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>YOLO26 on the AIE — live detection</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 0; background: #11151d; color: #dde3ee; }
+  header { padding: 12px 20px; background: #1b2130; display: flex; flex-wrap: wrap; gap: 26px; align-items: baseline; }
+  header h1 { font-size: 18px; margin: 0; color: #fff; }
+  .stat b { color: #7fb2ff; font-size: 17px; }
+  .err { color: #ff8a80; font-size: 12px; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; padding: 12px 20px; }
+  .cell { background: #1b2130; border-radius: 6px; overflow: hidden; transition: box-shadow .4s; }
+  .cell.new { box-shadow: 0 0 0 2px #4f8cff; }
+  .cell img { width: 100%; height: 150px; object-fit: contain; background: #000; display: block; }
+  .cap { padding: 4px 6px; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .muted { color: #8a93a6; }
+  .models button { font: inherit; padding: 4px 12px; margin-right: 6px; border-radius: 4px; border: 1px solid #4f8cff;
+                   background: transparent; color: #cfe0ff; cursor: pointer; }
+  .models button.on { background: #4f8cff; color: #fff; }
+  .models button:disabled { opacity: .5; cursor: wait; }
+  #switching { color: #ffd479; }
+  .cell img { cursor: zoom-in; }
+  #zoom { position: fixed; inset: 0; background: rgba(5, 8, 14, .92); display: none; flex-direction: column;
+          align-items: center; justify-content: center; cursor: zoom-out; z-index: 10; }
+  #zoom.on { display: flex; }
+  #zoom img { max-width: 96vw; max-height: 88vh; object-fit: contain; box-shadow: 0 4px 30px #000; }
+  #zoomcap { margin-top: 10px; color: #dde3ee; font-size: 14px; text-align: center; }
+  .tag { display: inline-block; padding: 0 5px; border-radius: 3px; background: #2e3a55; color: #9fc2ff; margin-right: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>YOLO26 int8 · every layer on the Versal AI Engine</h1>
+  <span class="models" id="models"></span>
+  <span id="switching"></span>
+  <span class="stat">images detected <b id="done">0</b></span>
+  <span class="stat">AIE inference <b id="aie">–</b> ms</span>
+  <span class="stat">round trip <b id="rt">–</b> ms</span>
+  <span class="stat">throughput <b id="fps">–</b> img/s</span>
+  <span class="stat">errors <b id="errs">0</b></span>
+  <span class="err" id="lasterr"></span>
+</header>
+<div id="grid"></div>
+<div id="zoom" title="click to close"><img id="zoomimg" alt=""><div id="zoomcap"></div></div>
+<script>
+const N = 100, seen = new Array(N).fill(0), grid = document.getElementById("grid");
+for (let i = 0; i < N; i++)
+  grid.insertAdjacentHTML("beforeend",
+    `<div class="cell" id="c${i}"><img id="i${i}" alt=""><div class="cap" id="t${i}"><span class="muted">waiting…</span></div></div>`);
+// click a picture: enlarge it (a still, the slot keeps refreshing behind); click again / Esc: back
+const zoom = document.getElementById("zoom");
+grid.addEventListener("click", e => {
+  const img = e.target.closest(".cell img");
+  if (!img || !img.src) return;
+  const i = +img.id.slice(1);
+  document.getElementById("zoomimg").src = `/img/${i}?big=1&s=${seen[i]}`;
+  document.getElementById("zoomcap").innerHTML = document.getElementById("t" + i).innerHTML;
+  zoom.classList.add("on");
+});
+zoom.addEventListener("click", () => zoom.classList.remove("on"));
+document.addEventListener("keydown", e => { if (e.key === "Escape") zoom.classList.remove("on"); });
+async function tick() {
+  try {
+    const s = await (await fetch("/api/state")).json(), st = s.stats;
+    document.getElementById("done").textContent = st.done;
+    document.getElementById("aie").textContent = st.aie_ms.toFixed(1);
+    document.getElementById("rt").textContent = st.rt_ms.toFixed(0);
+    document.getElementById("fps").textContent = st.fps.toFixed(1);
+    document.getElementById("errs").textContent = st.errors;
+    document.getElementById("lasterr").textContent = st.last_error || "";
+    document.getElementById("switching").textContent = st.switching || "";
+    const mdl = document.getElementById("models");
+    if (mdl.dataset.v !== st.models.join() + st.model + !!st.switching) {
+      mdl.dataset.v = st.models.join() + st.model + !!st.switching;
+      mdl.innerHTML = st.models.map(m => `<button class="${m === st.model ? "on" : ""}" ${st.switching ? "disabled" : ""}
+        onclick="fetch('/api/model?name=${m}')">${m}</button>`).join("");
+    }
+    s.slots.forEach((x, i) => {
+      if (!x || x.seq === seen[i]) return;
+      seen[i] = x.seq;
+      document.getElementById("i" + i).src = `/img/${i}?s=${x.seq}`;
+      document.getElementById("t" + i).innerHTML =
+        `<span class="tag">${x.model}</span>#${x.seq} ${x.name} · ${x.ndet} det · ${x.aie_ms.toFixed(1)} ms<br><span class="muted">${x.labels.join(", ") || "–"}</span>`;
+      const c = document.getElementById("c" + i);
+      c.classList.add("new"); setTimeout(() => c.classList.remove("new"), 800);
+    });
+  } catch (e) { document.getElementById("lasterr").textContent = "gallery server unreachable"; }
+  setTimeout(tick, 700);
+}
+tick();
+</script>
+</body>
+</html>

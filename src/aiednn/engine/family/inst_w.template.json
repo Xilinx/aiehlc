@@ -1,0 +1,41 @@
+{
+ "schema": 1,
+ "name": "inst_w",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1",
+   "when": [
+    "add == 0",
+    "cout % 32 == 0"
+   ],
+   "rule": "measured",
+   "note": "the 1x1 layers the narrow kernel does not hold"
+  }
+ ],
+ "files": {
+  "kernel": "inst_w_kernel.cc",
+  "test": "inst_w_test.cc",
+  "gen": "inst_w_gen_data.py"
+ },
+ "gen": {
+  "remap": {
+   "inst_w_data.h": "inst_data.h",
+   "inst_w_params.h": "inst_params.h"
+  },
+  "test_only": "INSTW_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "count_define": "INSTW_N"
+ },
+ "member": {
+  "test": "inst_w_test_m.cc",
+  "data_names": [
+   "inst_x",
+   "inst_ref"
+  ],
+  "w3": true,
+  "template": true,
+  "lut_bank": true
+ },
+ "doc": "Wide 1x1 stride-1 convolution in the row form: weights and input arrive as chunks. Needs output planes in groups of 4. With a fused add the planner takes inst_wa; a WR_KNOBS entry takes inst_wr."
+}

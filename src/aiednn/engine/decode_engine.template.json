@@ -1,0 +1,84 @@
+{
+ "schema": 1,
+ "name": "decode_engine",
+ "kind": "kernel",
+ "registered": "scan",
+ "serves": [
+  {
+   "class": "decode_gemv",
+   "when": [
+    "k == 1",
+    "s == 1",
+    "w == 1",
+    "nr == 4",
+    "cin % 2048 == 0",
+    "cin <= 4096",
+    "cout % 256 == 0",
+    "cout <= 4096"
+   ],
+   "note": "operator decode_gemv, scheme q4g64_fp32: y[4][R] fp32 = W[R][K] int4 (bf16 scale per row and 64 K) . x[4][K] int8 (fp32 scale per token and 64 K), with K = cin, R = cout = 256 x UB on the 4 x 4 mesh; GEMV mode only (MODES = 1). The attention mode and the persistent multi-launch use (app/kernelonly/qwen) are not layers of the flow"
+  }
+ ],
+ "serve_script": "decode_engine_gen_data.py",
+ "files": {
+  "kernel": "decode_engine.cc",
+  "test": "decode_engine_test.cc",
+  "gen": "decode_engine_gen_data.py",
+  "host": [
+   "decode_engine_test.h"
+  ]
+ },
+ "gen": {
+  "form": "npz_out",
+  "test_only": "DGF_\\w+",
+  "direct": true,
+  "count_define": "DGF_FLOW_N"
+ },
+ "function": "decode_engine",
+ "params": [
+  {
+   "name": "MODES",
+   "type": "int",
+   "doc": "1 GEMV only, 2 attention only, 3 both (the launch header picks); modes left out are not compiled"
+  },
+  {
+   "name": "KDIM",
+   "type": "int",
+   "doc": "K of one launch; a multiple of 2048"
+  },
+  {
+   "name": "MROWS",
+   "type": "int",
+   "doc": "mesh rows"
+  },
+  {
+   "name": "MCOLS",
+   "type": "int",
+   "doc": "mesh columns"
+  },
+  {
+   "name": "UB",
+   "type": "int",
+   "doc": "row blocks of 16 rows per core"
+  },
+  {
+   "name": "CMAJ",
+   "type": "int",
+   "doc": "1: cores numbered down each mesh column"
+  }
+ ],
+ "perf": [
+  {
+   "what": "Qwen decode, default configuration (--mesh 4x8): one 4096 x 4096 GEMV launch",
+   "value": "0.268 ms",
+   "source": "app/kernelonly/qwen/README.md"
+  },
+  {
+   "what": "network-flow family, one decode_gemv layer 4096 x 4096, M = 4 (decode_engine<1, 4096, 4, 4, 16, 0>): steady per launch (median of launches 2-8), GOLDEN PASS within 1e-3",
+   "value": "0.355 ms",
+   "board": "VEK385",
+   "source": "app/kernelonly/mlp/README.md"
+  }
+ ],
+ "doc": "Persistent LLM-decode kernel with two modes picked per launch by the launch header: GEMV y = W . x with int4 weights (Q4G64) and int8 x for M = 4 tokens, and attention softmax(q . K) V of a head over an int8 K / V cache. Used by app/kernelonly/qwen (qwen_common.cc). As a family of the network flow (registered by this file): one `decode_gemv` layer of a network description (scheme q4g64_fp32) is one GEMV launch of decode_engine<1, K, 4, 4, R / 256, 0>; decode_engine_gen_data.py packs the layer's weights and x into the kernel's chunk layout, computes the fp32 golden in numpy and writes the member beside the program decode_engine_test.cc. Example network: app/kernelonly/mlp (gen/gemv.net.json)."
+}

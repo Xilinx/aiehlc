@@ -1,0 +1,16 @@
+_entry_point _main_init
+_symbol _main _after  _main_init
+_symbol _main_init 0
+_symbol p2_lut_ab 0x71c00
+_symbol p2_lut_cd 0x72000
+_symbol p2_a 0x72400
+_symbol p2_b 0x74400
+_symbol p2_out 0x76000
+_symbol p2_stage 0x7a000
+_symbol p2_big 0x7a400
+_symbol p2_res 0x7c000
+_stack DM_stack 0x70000 0x1000
+_reserved DMb 0x0 0x40000
+_reserved DMb 0x40000 0x10000
+_reserved DMb 0x50000 0x20000
+_reserved DMb 0x80000 0x80000

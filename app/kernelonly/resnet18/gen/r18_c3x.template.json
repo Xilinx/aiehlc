@@ -1,0 +1,31 @@
+{
+ "schema": 1,
+ "name": "r18_c3x",
+ "kind": "family",
+ "registered": "table",
+ "table": "net_r18",
+ "serves": [
+  {
+   "class": "conv3x3",
+   "when": [],
+   "note": "ResNet recorded plan: the 14 px and 7 px layers"
+  },
+  {
+   "class": "conv3x3_add",
+   "when": [],
+   "note": "as conv3x3"
+  }
+ ],
+ "files": {
+  "kernel": "inst_c3_kernel.cc",
+  "test": "r18_c3x_test.cc",
+  "gen": "r18_c3x_gen_data.py",
+  "derive": "r18_c3x_derive.py"
+ },
+ "gen": {
+  "test_only": "INST3_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "strip_add": true,
+  "count_define": "INST3_N"
+ },
+ "doc": "ResNet 3x3 stride-1 convolution for the small maps (its own test r18_c3x_test.cc, kernel derived from inst_c3_kernel.cc by r18_c3x_derive.py). Registered by the network module net_r18.families()."
+}

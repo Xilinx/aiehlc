@@ -1,0 +1,37 @@
+{
+ "schema": 1,
+ "name": "p8dw_s1",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "dw3x3",
+   "when": [
+    "nr == w",
+    "cin == 256",
+    "w == 80"
+   ],
+   "note": "yolo26m layer 99 only (the recorded plan); the planner rule gives such a layer p8dw_dl"
+  }
+ ],
+ "files": {
+  "kernel": "p8dw_s1_kernel.cc",
+  "test": "p8dw_s1_test.cc",
+  "gen": "dwg_gen_data.py",
+  "gen_pre": "dw1_gen_data.py"
+ },
+ "gen": {
+  "pre_args": [
+   "--dw1"
+  ],
+  "form": "outdir",
+  "remap": {
+   "dwg_data.h": "inst_data.h",
+   "dwg_params.h": "inst_params.h"
+  },
+  "test_only": "S1_NONE",
+  "count_define": "P8D_N"
+ },
+ "member": null,
+ "doc": "Depthwise 3x3 stride 1, the first form (yolo26m layer 99): dwg_gen_data.py reads the layer's tensors back from the headers dw1_gen_data.py writes first."
+}

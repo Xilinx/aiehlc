@@ -1,0 +1,30 @@
+{
+ "schema": 1,
+ "name": "r18_s2",
+ "kind": "family",
+ "registered": "table",
+ "table": "net_r18",
+ "serves": [
+  {
+   "class": "conv3x3s2",
+   "when": [],
+   "note": "ResNet-18 recorded plan"
+  },
+  {
+   "class": "conv_k1s2",
+   "when": [],
+   "note": "the 1x1 stride-2 downsample convolution, fused"
+  }
+ ],
+ "files": {
+  "kernel": "r18_s2_kernel.cc",
+  "test": "r18_s2_test.cc",
+  "gen": "r18_s2_gen_data.py"
+ },
+ "gen": {
+  "test_only": "R2S_(N|PASSES|COL0)",
+  "direct": true,
+  "count_define": "R2S_N"
+ },
+ "doc": "ResNet stride-2 3x3 convolution with the 1x1 stride-2 downsample branch. A direct family. Registered by the network module net_r18.families()."
+}

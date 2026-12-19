@@ -1,0 +1,122 @@
+{
+ "schema": 1,
+ "name": "aiednn_conv3x3s2",
+ "kind": "kernel",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3s2",
+   "when": [],
+   "note": "the pass form (walk of the family inst_s2q); conv3x3_s2.py picks the walk"
+  }
+ ],
+ "files": {
+  "kernel": "conv3x3_s2_kernel.cc",
+  "python": [
+   "../conv3x3_s2.py"
+  ],
+  "headers": [
+   "../micro/conv3x3_s2.h",
+   "../micro/conv_epilogue.h"
+  ]
+ },
+ "function": "aiednn_conv3x3s2",
+ "params": [
+  {
+   "name": "L",
+   "type": "typename",
+   "doc": "the layer record (generated <name>_layer.h): the epilogue policy, its constants and the parameter records"
+  },
+  {
+   "name": "CB",
+   "type": "int",
+   "doc": "input planes (channels / 8)"
+  },
+  {
+   "name": "CO",
+   "type": "int",
+   "doc": "output planes (channels / 8)"
+  },
+  {
+   "name": "NR",
+   "type": "int",
+   "doc": "output rows (the input is 2 NR x 2 W px)"
+  },
+  {
+   "name": "W",
+   "type": "int",
+   "doc": "output px per row: 20 or 24 (rows of three 8-px tiles)"
+  },
+  {
+   "name": "PITCHI",
+   "type": "int",
+   "doc": "row pitch in bytes of the input P8 buffer"
+  },
+  {
+   "name": "PITCHO",
+   "type": "int",
+   "doc": "row pitch in bytes of the output P8 buffer"
+  },
+  {
+   "name": "G",
+   "type": "int",
+   "default": "2",
+   "doc": "input planes per weight block: 1 or 2"
+  },
+  {
+   "name": "RING_X",
+   "type": "int",
+   "default": "2",
+   "doc": "MemTile ring depth of the input stream"
+  },
+  {
+   "name": "MESH",
+   "type": "int",
+   "default": "4",
+   "doc": "mesh rows = columns (4)"
+  },
+  {
+   "name": "OPC",
+   "type": "int",
+   "default": "CO / MESH",
+   "doc": "CO / MESH output planes per mesh column: 2, 4 or 8"
+  },
+  {
+   "name": "XR",
+   "type": "int",
+   "default": "2 * NR + 2",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "XW",
+   "type": "int",
+   "default": "CB * PITCHI",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "WCF",
+   "type": "int",
+   "default": "CB * OPC * 576",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "ZW",
+   "type": "int",
+   "default": "CO * W * 8",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "PLANEI",
+   "type": "int",
+   "default": "XR * PITCHI",
+   "doc": "bytes between two planes of the caller's P8 buffers (input)"
+  },
+  {
+   "name": "PLANEO",
+   "type": "int",
+   "default": "(NR + 2) * PITCHO",
+   "doc": "bytes between two planes of the caller's P8 buffers (output)"
+  }
+ ],
+ "doc": "int8 3x3 stride-2 convolution (padding 1) in the pass form: per channel group of G input planes, the rows in pairs. src/aiednn/engine/conv3x3_s2.py derives the arguments and picks between this form, the row form and the any-geometry form."
+}

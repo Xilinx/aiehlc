@@ -1,0 +1,40 @@
+{
+ "schema": 1,
+ "name": "inst_wa",
+ "kind": "family",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv1x1_add",
+   "when": [
+    "cout % 32 == 0"
+   ],
+   "rule": "measured"
+  }
+ ],
+ "files": {
+  "kernel": "inst_wa_kernel.cc",
+  "test": "inst_wa_test.cc",
+  "gen": "inst_wa_gen_data.py"
+ },
+ "gen": {
+  "env": {
+   "INSTW_ADD": "1"
+  },
+  "remap": {
+   "inst_w_data.h": "inst_data.h",
+   "inst_w_params.h": "inst_params.h"
+  },
+  "test_only": "INSTW_(N|PASSES|COL0|ROW0|ROW1|ROT_STEP|GAP)",
+  "count_define": "INSTW_N"
+ },
+ "member": {
+  "test": "inst_wa_test_m.cc",
+  "data_names": [
+   "inst_x",
+   "inst_ref"
+  ],
+  "w3": true
+ },
+ "doc": "Wide 1x1 stride-1 convolution with the fused residual add (the wide kernel's add form). Data generator inst_wa_gen_data.py with INSTW_ADD=1."
+}

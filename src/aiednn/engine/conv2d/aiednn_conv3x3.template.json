@@ -1,0 +1,219 @@
+{
+ "schema": 1,
+ "name": "aiednn_conv3x3",
+ "kind": "kernel",
+ "registered": "table",
+ "serves": [
+  {
+   "class": "conv3x3",
+   "when": [],
+   "note": "the band form; instantiated by conv3x3_band.py (not a program member of the network flow)"
+  },
+  {
+   "class": "conv3x3_add",
+   "when": [],
+   "note": "aiednn_conv3x3_add: the band form with the fused add"
+  }
+ ],
+ "files": {
+  "kernel": "conv3x3_band_kernel.cc",
+  "python": [
+   "../conv3x3_band.py"
+  ],
+  "headers": [
+   "../micro/conv3x3_band.h",
+   "../micro/conv_epilogue.h"
+  ]
+ },
+ "function": "aiednn_conv3x3",
+ "params": [
+  {
+   "name": "L",
+   "type": "typename",
+   "doc": "the layer record (generated <name>_layer.h): the epilogue policy, its constants and the parameter records"
+  },
+  {
+   "name": "CB",
+   "type": "int",
+   "doc": "input planes (channels / 8)"
+  },
+  {
+   "name": "CO",
+   "type": "int",
+   "doc": "output planes (channels / 8)"
+  },
+  {
+   "name": "NR",
+   "type": "int",
+   "doc": "output rows"
+  },
+  {
+   "name": "W",
+   "type": "int",
+   "doc": "px per row"
+  },
+  {
+   "name": "ROWB",
+   "type": "int",
+   "doc": "output rows per stored block (divides NR / MESH; 2 ROWB (CO / MESH) 8 W <= 16 KB)"
+  },
+  {
+   "name": "NQ",
+   "type": "int",
+   "doc": "weight blocks per plane (a block 9 (CB / NQ) 64 B is at most 8 KB)"
+  },
+  {
+   "name": "BAND2",
+   "type": "int",
+   "doc": "1: two static band rows, the newest padded row is used in its DMA window (W a multiple of 8); 0: three band slots, shifted down one row per output row"
+  },
+  {
+   "name": "RING_X",
+   "type": "int",
+   "doc": "MemTile ring depth of the input stream"
+  },
+  {
+   "name": "MESH",
+   "type": "int",
+   "default": "4",
+   "doc": "mesh rows = columns (4)"
+  },
+  {
+   "name": "XR",
+   "type": "int",
+   "default": "NR + 2",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "XW",
+   "type": "int",
+   "default": "CB * (W + 2) * 8",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "ZW",
+   "type": "int",
+   "default": "CO * W * 8",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "WCF",
+   "type": "int",
+   "default": "(NR / MESH) * (CO / MESH) * 9 * CB * 64",
+   "doc": "derived port shape (the generator passes a literal)"
+  },
+  {
+   "name": "PITCH",
+   "type": "int",
+   "default": "(W + 2) * 8",
+   "doc": "the P8 row pitch in bytes"
+  },
+  {
+   "name": "PLANE",
+   "type": "int",
+   "default": "XR * PITCH",
+   "doc": "bytes between two planes of the caller's P8 buffers"
+  }
+ ],
+ "variants_of": [
+  {
+   "function": "aiednn_conv3x3_add",
+   "params": [
+    {
+     "name": "L",
+     "type": "typename",
+     "doc": "the layer record (generated <name>_layer.h): the epilogue policy, its constants and the parameter records"
+    },
+    {
+     "name": "CB",
+     "type": "int",
+     "doc": "input planes (channels / 8)"
+    },
+    {
+     "name": "CO",
+     "type": "int",
+     "doc": "output planes (channels / 8)"
+    },
+    {
+     "name": "NR",
+     "type": "int",
+     "doc": "output rows"
+    },
+    {
+     "name": "W",
+     "type": "int",
+     "doc": "px per row"
+    },
+    {
+     "name": "ROWB",
+     "type": "int",
+     "doc": "output rows per stored block (divides NR / MESH; 2 ROWB (CO / MESH) 8 W <= 16 KB)"
+    },
+    {
+     "name": "NQ",
+     "type": "int",
+     "doc": "weight blocks per plane (a block 9 (CB / NQ) 64 B is at most 8 KB)"
+    },
+    {
+     "name": "BAND2",
+     "type": "int",
+     "doc": "1: two static band rows, the newest padded row is used in its DMA window (W a multiple of 8); 0: three band slots, shifted down one row per output row"
+    },
+    {
+     "name": "RING_X",
+     "type": "int",
+     "doc": "MemTile ring depth of the input stream"
+    },
+    {
+     "name": "ADDCOPY",
+     "type": "int",
+     "doc": "(aiednn_conv3x3_add) 1: each addend row is copied out of its rider window and released in its round; 0: this row's and the next row's addend windows are held until the row is computed"
+    },
+    {
+     "name": "MESH",
+     "type": "int",
+     "default": "4",
+     "doc": "mesh rows = columns (4)"
+    },
+    {
+     "name": "XR",
+     "type": "int",
+     "default": "NR + 2",
+     "doc": "derived port shape (the generator passes a literal)"
+    },
+    {
+     "name": "XW",
+     "type": "int",
+     "default": "CB * (W + 2) * 8",
+     "doc": "derived port shape (the generator passes a literal)"
+    },
+    {
+     "name": "ZW",
+     "type": "int",
+     "default": "CO * W * 8",
+     "doc": "derived port shape (the generator passes a literal)"
+    },
+    {
+     "name": "WCF",
+     "type": "int",
+     "default": "(NR / MESH) * (CO / MESH) * 9 * CB * 64",
+     "doc": "derived port shape (the generator passes a literal)"
+    },
+    {
+     "name": "PITCH",
+     "type": "int",
+     "default": "(W + 2) * 8",
+     "doc": "the P8 row pitch in bytes"
+    },
+    {
+     "name": "PLANE",
+     "type": "int",
+     "default": "XR * PITCH",
+     "doc": "bytes between two planes of the caller's P8 buffers"
+    }
+   ],
+   "doc": "the band form with the fused residual add"
+  }
+ ],
+ "doc": "int8 3x3 stride-1 convolution in the band form (the walk of the family inst_c3); aiednn_conv3x3_add is the same with the fused residual add. src/aiednn/engine/conv3x3_band.py derives the arguments from a layer descriptor."
+}
