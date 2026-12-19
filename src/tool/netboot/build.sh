@@ -19,7 +19,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "${HERE}/../../.." && pwd)"
 # NETBOOT_OUT: output dir (apppaltest builds the VEK385 variant into build/vek385).
 OUT="${NETBOOT_OUT:-${HERE}/build}"
-VITIS="${VITIS:-/proj/custbuilds/SWIP/2026.1_0616_1700/installs/lin64/2026.1/Vitis}"
+VITIS="${VITIS:-${XILINX_VITIS:-/proj/custbuilds/SWIP/2026.1_0616_1700/installs/lin64/2026.1/Vitis}}"
 LWIP="${LWIP_SRC:-${VITIS}/data/embeddedsw/ThirdParty/sw_services/lwip220_v1_4/src/lwip-2.2.0}"
 PORT="${LWIP}/contrib/ports/xilinx"
 BSP="${REPO}/thirdparty/arch/cortexa78_0/bsp"

@@ -408,7 +408,7 @@ void __Runtime_pmap_print_cycles(unsigned long long *cyc, unsigned int *lines) {
 static int s_core_perf_probe_valid = 0;
 static XAie_LocType s_core_perf_probe_tile;
 static XAie_DevInst *s_core_perf_probe_dev = NULL;
-#define RT_CORE_PERF_MAX_TILES 64
+#define RT_CORE_PERF_MAX_TILES 144
 static XAie_LocType s_core_perf_tiles[RT_CORE_PERF_MAX_TILES];
 static int s_core_perf_ntiles = 0;
 /* M3.1.1 counter window (launch window). The core counters (0 ACTIVE / 2 STREAM_STALL / 3 LOCK_STALL, armed
@@ -2706,7 +2706,7 @@ static XAie_MemInst *__vaddr_to_mem_offset(void *vaddr, uint64_t *offset_out) {
 static XAie_MemInst *__vaddr_to_mem(void *vaddr) { return __vaddr_to_mem_offset(vaddr, NULL); }
 
 /** Static buffer for kernel group tiles so kg.tiles/event.tiles outlive __Runtime_load_kernel_group_*. */
-#define MAX_KERNEL_TILES 32
+#define MAX_KERNEL_TILES 144 /* the full AIE2PS array: 36 columns x 4 rows */
 static XAie_LocType s_kernel_tiles[MAX_KERNEL_TILES];
 
 /* ---------------------------------------------------------------------------
@@ -9434,6 +9434,32 @@ struct_kernel_group __Runtime_load_kernel_group_32t_ctrl(
     XAie_LocType t28, XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n, int32_t bd_id, int32_t mm2s_ch) {
     XAie_LocType tiles[] = {t0,  t1,  t2,  t3,  t4,  t5,  t6,  t7,  t8,  t9,  t10, t11, t12, t13, t14, t15,
                             t16, t17, t18, t19, t20, t21, t22, t23, t24, t25, t26, t27, t28, t29, t30, t31};
+    return rt_ctrl_load_kernel_group_nt(dev, fab, tiles, n, bd_id, mm2s_ch);
+}
+
+struct_kernel_group __Runtime_load_kernel_group_va(XAie_DevInst *dev, int n, ...) {
+    XAie_LocType tiles[MAX_KERNEL_TILES];
+    if (n > MAX_KERNEL_TILES) {
+        printf("[aie_runtime] WARNING: tile count %d exceeds MAX_KERNEL_TILES %d, clamping\n", n, MAX_KERNEL_TILES);
+        n = MAX_KERNEL_TILES;
+    }
+    va_list ap;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++)
+        tiles[i] = va_arg(ap, XAie_LocType);
+    va_end(ap);
+    return __Runtime_load_kernel_group_nt(dev, tiles, n);
+}
+
+struct_kernel_group __Runtime_load_kernel_group_va_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab, int n,
+                                                        int32_t bd_id, int32_t mm2s_ch, ...) {
+    XAie_LocType tiles[MAX_KERNEL_TILES];
+    int m = n > 0 && n <= MAX_KERNEL_TILES ? n : 0; /* out of range: the load reports the error */
+    va_list ap;
+    va_start(ap, mm2s_ch);
+    for (int i = 0; i < m; i++)
+        tiles[i] = va_arg(ap, XAie_LocType);
+    va_end(ap);
     return rt_ctrl_load_kernel_group_nt(dev, fab, tiles, n, bd_id, mm2s_ch);
 }
 

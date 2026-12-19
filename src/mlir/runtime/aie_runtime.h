@@ -389,6 +389,10 @@ struct_kernel_group __Runtime_load_kernel_group_32t_ctrl(
     XAie_LocType t22, XAie_LocType t23, XAie_LocType t24, XAie_LocType t25, XAie_LocType t26, XAie_LocType t27,
     XAie_LocType t28, XAie_LocType t29, XAie_LocType t30, XAie_LocType t31, int n, int32_t bd_id, int32_t mm2s_ch);
 
+struct_kernel_group __Runtime_load_kernel_group_va(XAie_DevInst *dev, int n, ...);
+struct_kernel_group __Runtime_load_kernel_group_va_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab, int n,
+                                                        int32_t bd_id, int32_t mm2s_ch, ...);
+
 struct_event __Runtime_launch_kernel_group(XAie_DevInst *dev, struct_kernel_group kg);
 struct_event __Runtime_launch_kernel_group_ctrl(XAie_DevInst *dev, __Runtime_CtrlRowFabric *fab,
                                                 struct_kernel_group kg, int32_t bd_id, int32_t mm2s_ch);

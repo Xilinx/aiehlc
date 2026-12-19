@@ -190,8 +190,7 @@ std::vector<PortSpace> routingSpaces(const RoutingPlan &plan, const RoutingHints
         // Halo plans read the activation through the DMA im2col path.
         s.im2col = (!rp.output && plan.halo) ? 1 : 0;
         if (rp.output) {
-            // Gather: every core writes its own block, merged left to right.
-            s.layout = "Row";
+            s.layout = !rp.dims.empty() && rp.dims[0].mesh_axis == 1 ? "Col" : "Row";
             s.merge_order = "LeftToRight";
             for (size_t d = 0; d < rp.dims.size(); d++) {
                 if (rp.dims[d].mesh_axis == 0 && s.group1_dim < 0)

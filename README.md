@@ -1,16 +1,71 @@
 # AIEHLC
 
-AIEHLC (AIE High-Level Compiler) compiles **one C++ file** -- a host `main()` plus a `__global__`
-AIE kernel -- into an ELF that runs on an AMD Versal AI Engine array: VCK190 (AIE), VEK280 (AIE-ML),
-VEK385 (AIE2PS); bare metal or Linux.
+AIEHLC (AIE High-Level Compiler) turns one C++ file -- host code plus an AIE kernel -- into a
+program that runs on an AMD Versal AI Engine array. You write what each core computes; the compiler
+works out the data movement.
 
-**Get started** (setup guide `doc/setup.md`): 1. with Vitis (full flow) ·
-2. without Vitis (open-source tools, reduced flow) · 3. developer setup (build aiehlc itself)
+## Setup
+
+You need an **AMD account**, a free **AI Engine tools license** (for the `xchesscc` kernel
+compiler) and **Vitis** (yours, or the setup script installs it).
+
+### 1. Get the AI Engine tools license (once)
+
+Steps from [Riallto](https://riallto.ai/prerequisites-aie-license.html) and
+[mlir-aie](https://github.com/Xilinx/mlir-aie/blob/main/docs/Building.md):
+
+1. Find your MAC address: `ip -brief link show` (use your main network interface).
+2. Go to <https://www.xilinx.com/getlicense> (AMD account required), select the
+   **AI Engine Tools License** and press **Generate Node-Locked License**.
+3. Press **Select a host** and enter your computer's hostname and the MAC address.
+4. Under the **Manage Licenses** tab, select the license and download it (`Xilinx.lic`).
+5. Copy it to your preferred location, e.g. `/opt/Xilinx.lic`, and set the path:
+
+   ```bash
+   export LM_LICENSE_FILE=/opt/Xilinx.lic
+   ```
+
+A license already set up for Vitis (`XILINXD_LICENSE_FILE`, a license server, or `~/.Xilinx`)
+works as it is.
+
+### 2. Vitis
+
+**Already have Vitis (2026.1 or newer, with the Versal devices)?** Nothing to do if it is in
+the AMD default location (`/tools/Xilinx/<version>/Vitis`) or in `/opt/Xilinx` / `~/Xilinx`: step 3
+finds the newest one. Anywhere else, source it first:
+
+```bash
+source <your Vitis install>/settings64.sh
+```
+
+**No Vitis?** From <https://www.xilinx.com/support/download.html>, download the
+**Linux Self Extracting Web Installer**
+(`FPGAs_AdaptiveSoCs_Unified_SDI_<ver>_<build>_Lin64.bin`) and put it in `download/` in this
+checkout. Step 3 offers to install Vitis from it.
+
+### 3. Run the setup script
+
+```bash
+cd <your aiehlc checkout>
+source script/setup.sh
+```
+
+It uses the Vitis you sourced (or one in `/tools/Xilinx`, `/opt/Xilinx`, `~/Xilinx`); with none it
+asks: install it, enter the path to your `settings64.sh`, or continue without Vitis. It then test
+compiles with `xchesscc`; if that finds no license it shows the steps above and asks for your
+`Xilinx.lic`. In every new shell, run `source script/setup.sh` again; that takes seconds.
+
+Each build (`source script/aiehlc.sh ...`) writes its output to `aout/` in the directory you run it
+from: `aout/main.elf` is the host program with the AIE kernel embedded.
 
 > The documentation under `doc/` (setup guide, reference pages, design documents) is kept in a
 > separate repository. `bash script/loadclaudemd.sh <git repo>` clones it into `claudemd/` and
 > links `doc/` (and `docs/`, `CLAUDE.md`, `.cursor/`, `.claude/`) into this checkout; the `doc/...`
 > paths below are files of that tree.
+
+## Features
+
+Targets VCK190 (AIE), VEK280 (AIE-ML) and VEK385 (AIE2PS), bare metal or Linux.
 
 - **No DMA, routing or scheduling to write.** The kernel says what each core computes and which block
   of each tensor it reads and writes (`aie::load_buffer` / `aie::store_buffer`, indexed by
@@ -87,7 +142,7 @@ board); [tutorial 1b](tutorial/aieprogram/01_contraction/conv2d.md) walks throug
 
 ## Quick start
 
-After setup (`doc/setup.md`):
+After [Setup](#setup):
 
 ```bash
 source script/setup.sh

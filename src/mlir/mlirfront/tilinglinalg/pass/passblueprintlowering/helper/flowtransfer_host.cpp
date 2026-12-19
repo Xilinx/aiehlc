@@ -416,19 +416,25 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
                 kbBlockBytes *= d;
         }
         const int64_t kIterWrapMax = dfplan::planTarget().bdMaxIterWrap; // the BD iteration counter
+        const bool kbWide = kbBlockBytes % 64 == 0;
+        const bool kbRun = !kbWide && kbBlockBytes % 4 == 0 && kbBlockBytes / 4 <= dfplan::planTarget().shimBdMaxWrap;
         if (kbRounds > 1 && kbRounds <= kIterWrapMax && kbRounds == c.ooNumIterations &&
-            kbBlockBytes == c.perRoundBytes && kbBlockBytes % 64 == 0) {
+            kbBlockBytes == c.perRoundBytes && (kbWide || kbRun)) {
             // the descriptor the rest of the gather reads (BD length, round loop), as the GEMM tile-major one
             c.outDesc = OutputTileDescriptor();
             c.outDesc.bdLenBytes = kbBlockBytes;
-            c.outDesc.bdDims = {{4, 16}, {64, kbBlockBytes / 64}};
+            if (kbWide)
+                c.outDesc.bdDims = {{4, 16}, {64, kbBlockBytes / 64}};
+            else
+                c.outDesc.bdDims = {{4, kbBlockBytes / 4}};
             c.outDesc.iterStep = (int32_t)kbBlockBytes;
             c.outDesc.iterWrap = (int32_t)kbRounds;
             c.outDesc.totalRounds = 1;
             c.outDesc.roundDims.push_back({1, 0});
             c.outDesc.perTileStrideBytes = kbRounds * kbBlockBytes;
-            c.perTileDimStrides = rewriter.getI32ArrayAttr({4, 64});
-            c.perTileDimWraps = rewriter.getI32ArrayAttr({16, (int32_t)(kbBlockBytes / 64)});
+            c.perTileDimStrides = kbWide ? rewriter.getI32ArrayAttr({4, 64}) : rewriter.getI32ArrayAttr({4});
+            c.perTileDimWraps = kbWide ? rewriter.getI32ArrayAttr({16, (int32_t)(kbBlockBytes / 64)})
+                                       : rewriter.getI32ArrayAttr({(int32_t)(kbBlockBytes / 4)});
             c.oooIterStepSize = (int32_t)kbBlockBytes;
             c.oooIterWrap = (int32_t)kbRounds;
             c.oooMRounds = 1;
@@ -588,6 +594,89 @@ void FlowTransferConversion::emitShimBdOoo(FlowLoweringCtx &c) const {
                      << " d1_wrap=" << rowsPerRound << "\n";
     }
     c.lastShimBdHandle = c.shimBdHandles[0];
+}
+
+static int64_t kernelBlockWordOffset(routing::KernelBlockAttr kb, int64_t eb, int64_t k, int64_t w) {
+    ArrayRef<int64_t> shape = kb.getShape(), tensor = kb.getTensorShape();
+    SmallVector<int64_t> pitch(tensor.size(), eb);
+    for (int d = (int)tensor.size() - 2; d >= 0; --d)
+        pitch[d] = pitch[d + 1] * tensor[d + 1];
+    const int64_t roundsJ = std::max<int64_t>(kb.getRoundsJ(), 1);
+    const int64_t i = k / roundsJ, j = k % roundsJ;
+    int64_t off = 0;
+    for (size_t d = 0; d < tensor.size(); ++d) {
+        if (d < kb.getStepI().size())
+            off += i * kb.getStepI()[d] * pitch[d];
+        if (d < kb.getStepJ().size())
+            off += j * kb.getStepJ()[d] * pitch[d];
+    }
+    int64_t e = w * 4 / eb;
+    for (int d = (int)shape.size() - 1; d >= 0; --d) {
+        off += (e % shape[d]) * pitch[d];
+        e /= shape[d];
+    }
+    return off;
+}
+
+static int64_t shimBdWordOffset(ArrayAttr strides, ArrayAttr wraps, int64_t iterStep, int64_t k, int64_t w) {
+    int64_t off = k * iterStep;
+    if (!strides || strides.empty())
+        return off + 4 * w;
+    for (size_t d = 0; d < strides.size() && d < wraps.size(); ++d) {
+        const int64_t wrap = std::max<int64_t>(cast<IntegerAttr>(wraps[d]).getInt(), 1);
+        const int64_t stride = cast<IntegerAttr>(strides[d]).getInt();
+        off += (w % wrap) * stride;
+        w /= wrap;
+    }
+    return w == 0 ? off : -1;
+}
+
+LogicalResult FlowTransferConversion::checkOooGather(FlowLoweringCtx &c) const {
+    const int argIdx = traceFlowConfigToFuncArgIndex(c.shimFlowConfig);
+    std::string tensorTy;
+    llvm::raw_string_ostream(tensorTy) << c.memrefType;
+    const int64_t iterMax = dfplan::planTarget().bdMaxIterWrap;
+    if (c.oooIterWrap > iterMax) {
+        c.op->emitError() << "kernel argument " << argIdx << " (" << tensorTy << "): the shim BD walks "
+                          << c.oooIterWrap << " blocks per core with its iteration counter, which holds at most "
+                          << iterMax << " -- every block would land on the first slot. Use at most " << iterMax
+                          << " store_buffer / load_buffer blocks per core per launch (larger blocks)";
+        return failure();
+    }
+    if (c.shimIsSender || c.usedMRounds3D || c.oooMRounds > 1 || c.perRoundBytes <= 0 || c.perRoundBytes % 4)
+        return success();
+    const routing::TensorRoutingInfo *ti = routing::lookupTensorRoutingInfo(passState->tensorInfo, argIdx);
+    if (!ti || !ti->kernelBlock || ti->halo)
+        return success();
+    routing::KernelBlockAttr kb = ti->kernelBlock;
+    if (kb.getShape().empty() || kb.getShape().size() != kb.getTensorShape().size())
+        return success();
+    const int64_t eb = std::max<int64_t>(c.ooElementSizeBytes, 1);
+    int64_t blockBytes = eb;
+    for (int64_t v : kb.getShape())
+        blockBytes *= v;
+    const int64_t rounds = std::max<int64_t>(kb.getRoundsI(), 1) * std::max<int64_t>(kb.getRoundsJ(), 1);
+    const int64_t bdRounds = std::max<int64_t>(c.oooIterWrap, 1);
+    if (blockBytes != c.perRoundBytes || rounds != bdRounds || (kb.getShape().back() * eb) % 4)
+        return success();
+    const int64_t words = c.perRoundBytes / 4;
+    for (int64_t k = 0; k < rounds; ++k)
+        for (int64_t w = 0; w < words; ++w) {
+            const int64_t got = shimBdWordOffset(c.perTileDimStrides, c.perTileDimWraps, c.oooIterStepSize, k, w);
+            if (got < 0)
+                return success();
+            const int64_t want = kernelBlockWordOffset(kb, eb, k, w);
+            if (got == want)
+                continue;
+            c.op->emitError() << "kernel argument " << argIdx << " (" << tensorTy << "): the shim gather BD writes "
+                              << "block " << k << " byte " << 4 * w << " at +" << got << " B, but the kernel stores "
+                              << "it at +" << want << " B (" << kb << "): the output rounds of one core cannot be "
+                              << "walked by one BD in the kernel's order. Make each core's blocks one walk (e.g. "
+                              << "one block per output row covering all its planes, as cv2's {4, 384}), or add "
+                              << "#pragma output_tile_major";
+            return failure();
+        }
+    return success();
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 #include "conv_desugar.h"
 #include "kernel_static.h"
 #include "trace_routing.h"
+#include "text_cond.h"
 
 #include <algorithm>
 #include <deque>
@@ -230,8 +231,8 @@ std::vector<TraceKernel> findKernels(const std::string &src, const std::map<std:
 // The #define lines of the .cc itself (what the kernel TU sees), with the preprocessor conditionals around
 // them -- a `#ifndef X` / `#define X default` / `#endif` keeps a value an including file set first.
 std::string sourceDefines(const std::string &src) {
-    std::istringstream is(src);
-    std::string line, out;
+    std::istringstream is(src), bis(blankComments(src));
+    std::string line, bline, out;
     bool cont = false;
     auto starts = [](const std::string &t, const char *d) {
         if (t.empty() || t[0] != '#')
@@ -240,12 +241,12 @@ std::string sourceDefines(const std::string &src) {
         return p != std::string::npos && t.compare(p, strlen(d), d) == 0 &&
                (p + strlen(d) == t.size() || !isalnum((unsigned char)t[p + strlen(d)]));
     };
-    while (std::getline(is, line)) {
-        std::string t = trim(line);
+    while (std::getline(is, line) && std::getline(bis, bline)) {
+        std::string t = trim(bline);
         if (cont || starts(t, "define") || starts(t, "if") || starts(t, "ifdef") || starts(t, "ifndef") ||
             starts(t, "elif") || starts(t, "else") || starts(t, "endif")) {
             out += line + "\n";
-            cont = !line.empty() && line.back() == '\\';
+            cont = !bline.empty() && bline.back() == '\\';
         }
     }
     return out;

@@ -28,6 +28,7 @@ aierepo_download_check() {
     # later kill) the caller's interactive shell. Failures return non-zero.
     local AIE_REPO="$1"
     local AIE_BRANCH="${2:-${AIE_RT_BRANCH:-${AIE_RT_PRIMARY_BRANCH}}}"
+    local optional="${3:-}"
     if [ -z "$AIE_REPO" ]; then
          echo "AIE_REPO is $AIE_REPO set to empty exit"
          return 1
@@ -46,6 +47,10 @@ aierepo_download_check() {
     fi
 
     if [ ! -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] ; then
+        if [ -n "$optional" ] && ! GIT_TERMINAL_PROMPT=0 git ls-remote --heads "$AIE_REPO" "$AIE_BRANCH" >/dev/null 2>&1; then
+            echo "aie-rt: $AIE_REPO is not accessible from here (needs AMD GitHub access)."
+            return 1
+        fi
         if ! GIT_TERMINAL_PROMPT=0 git clone --branch "$AIE_BRANCH" "$AIE_REPO" "$AIE_DRIVER_PARENT_DIR/aie-rt"; then
             rm -rf "$AIE_DRIVER_PARENT_DIR/aie-rt"
             echo "ERROR: failed to clone aie-rt (branch $AIE_BRANCH) from $AIE_REPO."
@@ -78,7 +83,7 @@ aierepo_clone_default() {
         return
     fi
     echo "Installing aie-rt headers from ${AIE_RT_PRIMARY_REPO} (branch ${AIE_RT_PRIMARY_BRANCH})"
-    aierepo_download_check "${AIE_RT_PRIMARY_REPO}" "${AIE_RT_PRIMARY_BRANCH}" && return 0
+    aierepo_download_check "${AIE_RT_PRIMARY_REPO}" "${AIE_RT_PRIMARY_BRANCH}" optional && return 0
     [ -d "$AIE_DRIVER_PARENT_DIR/aie-rt/driver/src" ] && return 1
     echo "Falling back to ${AIE_RT_FALLBACK_REPO} (branch ${AIE_RT_FALLBACK_BRANCH})"
     aierepo_download_check "${AIE_RT_FALLBACK_REPO}" "${AIE_RT_FALLBACK_BRANCH}"
@@ -178,7 +183,8 @@ else
         _aiehlc_local=$(ls -1 "$_aiehlc_vitis_dest"/*/Vitis/settings64.sh \
                               /tools/Xilinx/*/Vitis/settings64.sh /tools/Xilinx/Vitis/*/settings64.sh \
                               /opt/Xilinx/*/Vitis/settings64.sh "$HOME"/Xilinx/*/Vitis/settings64.sh \
-                              2>/dev/null | sort -V | tail -1)
+                              2>/dev/null \
+                       | sed -nE 's#^(.*/([0-9]{4}\.[0-9.]+)/.*)$#\2 \1#p' | sort -V -k1,1 | tail -1 | cut -d' ' -f2-)
         if [ -n "$_aiehlc_local" ]; then
             echo "No Vitis at ${VITIS_SETTINGS_PATH}; using local install ${_aiehlc_local}"
             VITIS_SETTINGS_PATH="$_aiehlc_local"
@@ -287,7 +293,10 @@ if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     done
     unset _llvm_cand _aiehlc_main _gcd
 fi
-if [ -z "${LLVM_INSTALL_DIR:-}" ]; then
+if [ -z "${LLVM_INSTALL_DIR:-}" ] && [ ! -x "${AIEHLC_DIR%/}/build/aiehlc" ] && \
+   [ -x "${AIEHLC_DIR%/}/release/prebuild/aiehlc" ]; then
+    echo "LLVM: not needed -- using the prebuilt release/prebuild/aiehlc (LLVM 24+ is only needed to build aiehlc yourself)"
+elif [ -z "${LLVM_INSTALL_DIR:-}" ]; then
     echo "WARNING: LLVM_INSTALL_DIR not set and no LLVM 24+ build found; run: bash script/llvm/build.sh"
 else
     echo "LLVM_INSTALL_DIR: $LLVM_INSTALL_DIR"

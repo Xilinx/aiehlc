@@ -2118,6 +2118,9 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
         } else if (numTiles <= 32) {
             padTo = 32;
             funcName = "__Runtime_load_kernel_group_32t";
+        } else if (numTiles <= 144) {
+            padTo = 0;
+            funcName = "__Runtime_load_kernel_group_va";
         } else {
             llvm::errs() << "  ERROR: too many tiles (" << numTiles << ") for load_kernel_group\n";
             return failure();
@@ -2135,6 +2138,23 @@ struct LoadKernelGroupInnerPattern : public OpConversionPattern<dfschedule::Load
                 emitc::OpaqueAttr::get(rewriter.getContext(), "&" + state.controlKernelFabric));
             callOperands.push_back(fabVal.getResult());
             funcName += "_ctrl";
+        }
+        if (padTo == 0) {
+            callOperands.push_back(numTilesConst.getResult());
+            if (state.controlKernelOps) {
+                callOperands.push_back(
+                    rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(RT_RES_CTRL_BD_LO))
+                        .getResult());
+                callOperands.push_back(
+                    rewriter.create<emitc::ConstantOp>(loc, i32Type, rewriter.getI32IntegerAttr(state.controlMm2sCh))
+                        .getResult());
+            }
+            callOperands.append(tiles.begin(), tiles.end());
+            auto vaCall =
+                rewriter.create<emitc::CallOpaqueOp>(loc, kernelGroupType, funcName, nullptr, nullptr, callOperands);
+            llvm::errs() << "  ✓ Created " << funcName << " call (" << numTiles << " tiles)\n";
+            rewriter.replaceOp(op, vaCall.getResult(0));
+            return success();
         }
         callOperands.append(tiles.begin(), tiles.end());
         // Pad with last tile to fill the positional slots
