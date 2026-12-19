@@ -2859,7 +2859,7 @@ struct ExternCallInnerPattern : public OpConversionPattern<dfschedule::ExternCal
             SmallVector<Attribute> a;
             for (unsigned i = 0; i < operands.size(); i++)
                 a.push_back(rewriter.getIndexAttr(i));
-            for (Attribute x : *op.getArgs()) {
+            for (Attribute x : op.getArgs()->getValue()) {
                 std::string t;
                 if (auto ia = dyn_cast<IntegerAttr>(x))
                     t = std::to_string(ia.getValue().getSExtValue());

@@ -1016,7 +1016,7 @@ std::vector<RouteOp> routeOps(ModuleOp routing) {
         r.fn = call.getCallee().str();
         if (!call.getArgs())
             return;
-        for (Attribute a : *call.getArgs()) {
+        for (Attribute a : call.getArgs()->getValue()) {
             if (auto i = dyn_cast<IntegerAttr>(a)) {
                 if (!i.getType().isIndex())
                     r.args.push_back(std::to_string(i.getInt()));
@@ -1043,7 +1043,7 @@ void setPort(RouteOp &r, int at, const std::string &port, int index) {
     int k = -1; // position among the non-device, non-tile arguments
     bool tile = false;
     MLIRContext *ctx = r.op->getContext();
-    for (Attribute x : *r.op.getArgs()) {
+    for (Attribute x : r.op.getArgs()->getValue()) {
         auto i = dyn_cast<IntegerAttr>(x);
         auto o = dyn_cast<emitc::OpaqueAttr>(x);
         if ((i && i.getType().isIndex()) || (o && !tile && o.getValue().starts_with("XAie_TileLoc("))) {
@@ -1420,7 +1420,7 @@ bool cutResidentRoutes(ModuleOp routing, std::string &why) {
         tmpl->op->getBlock()->getOperations().insertAfter(Block::iterator(tmpl->op.getOperation()),
                                                           n.op.getOperation());
         SmallVector<Attribute> a;
-        for (Attribute x : *n.op.getArgs()) {
+        for (Attribute x : n.op.getArgs()->getValue()) {
             auto o = dyn_cast<emitc::OpaqueAttr>(x);
             a.push_back(
                 o && o.getValue().starts_with("XAie_TileLoc(")

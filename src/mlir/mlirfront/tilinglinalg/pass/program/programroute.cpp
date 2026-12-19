@@ -155,7 +155,7 @@ void collectRouteFacts(ModuleOp routingModule) {
         RouteCall rc;
         rc.fn = call.getCallee().str();
         bool tile = false;
-        for (Attribute a : *call.getArgs()) {
+        for (Attribute a : call.getArgs()->getValue()) {
             if (auto i = dyn_cast<IntegerAttr>(a)) {
                 if (i.getType().isIndex())
                     continue; // an operand position (the device)
